@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="https://github.com/GBMe-Build/sdxl-lora-studio.git"
+REPO_URL="https://github.com/GBMe-Build/plinth.git"
 if [ -n "${STUDIO_REPO_URL:-}" ]; then REPO_URL="$STUDIO_REPO_URL"; fi
 STUDIO_DIR="/workspace/sdxl-lora-studio"
 LOG_DIR="/workspace/logs"
 
-mkdir -p /workspace/models/checkpoints /workspace/models/vae /workspace/models/loras /workspace/lora "$LOG_DIR"
+mkdir -p /workspace/models/checkpoints /workspace/models/vae /workspace/models/text_encoder /workspace/models/loras /workspace/lora /workspace/plinth/presets "$LOG_DIR"
 
 echo "[Plinth] Ensuring uv is available..."
 if ! command -v uv >/dev/null 2>&1; then

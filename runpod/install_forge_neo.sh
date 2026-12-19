@@ -4,7 +4,7 @@ set -euo pipefail
 FORGE_DIR="/workspace/forge-neo"
 MODELS_ROOT="/workspace/models"
 LOG_DIR="/workspace/logs"
-mkdir -p "$MODELS_ROOT/checkpoints" "$MODELS_ROOT/vae" "$MODELS_ROOT/loras" "$LOG_DIR"
+mkdir -p "$MODELS_ROOT/checkpoints" "$MODELS_ROOT/vae" "$MODELS_ROOT/text_encoder" "$MODELS_ROOT/loras" "$LOG_DIR"
 
 echo "[Forge Neo] Ensuring uv is installed..."
 if ! command -v uv >/dev/null 2>&1; then
@@ -56,6 +56,7 @@ link_model_dir() {
 link_model_dir "Stable-diffusion" "$MODELS_ROOT/checkpoints"
 link_model_dir "Lora" "$MODELS_ROOT/loras"
 link_model_dir "VAE" "$MODELS_ROOT/vae"
+link_model_dir "text_encoder" "$MODELS_ROOT/text_encoder"
 
 echo "[Forge Neo] Installing Python dependencies into Forge Neo venv..."
 export VIRTUAL_ENV="$FORGE_DIR/.venv"

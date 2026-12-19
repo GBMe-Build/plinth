@@ -21,7 +21,7 @@
         </div>
         <div>
           <div class="brand-title">Plinth</div>
-          <div class="brand-sub">Generate · LoRA Trainer · PNG Info</div>
+          <div class="brand-sub">Generate · LoRA Trainer · Merge · PNG Info</div>
         </div>
       </div>
     </div>
@@ -30,7 +30,12 @@
     <nav class="primary-nav" aria-label="Workspace Mode">
       <button type="button" class="nav-mode-btn active" data-mode="generate">Generate</button>
       <button type="button" class="nav-mode-btn" data-mode="trainer">LoRA Trainer</button>
+      <button type="button" class="nav-mode-btn" data-mode="merge">Merge</button>
       <button type="button" class="nav-mode-btn" data-mode="png-info">PNG Info</button>
+      <button type="button" id="mergeIndicatorPill" class="training-indicator-pill merge-indicator-pill hidden" title="Merge job is running — open Merge tab">
+        <span class="training-indicator-dot" aria-hidden="true"></span>
+        <span id="mergeIndicatorLabel">Merging…</span>
+      </button>
       <button type="button" id="trainingIndicatorPill" class="training-indicator-pill hidden" title="Training is running — open LoRA Trainer">
         <span class="training-indicator-dot" aria-hidden="true"></span>
         <span id="trainingIndicatorLabel">Training…</span>
@@ -141,7 +146,7 @@
 
             <div class="form-row-2" style="margin-top: 12px;">
               <label class="field compact">
-                <span>VAE</span>
+                <span>VAE <span class="muted">(Primary)</span></span>
                 <select id="genVaeSelect">
                   <option value="Automatic">Automatic</option>
                   <option value="None">None</option>
@@ -155,6 +160,16 @@
                   <option value="2" selected>2</option>
                 </select>
               </label>
+            </div>
+            <div class="field" style="margin-top: 10px;">
+              <span>VAE / Text Encoder Overrides <span class="muted">(multi-select: VAE, CLIP-L, CLIP-G)</span></span>
+              <div class="lora-picker-row">
+                <select id="genExtraModuleSelect">
+                  <option value="">Attach an external VAE or Text Encoder…</option>
+                </select>
+                <button type="button" class="btn secondary sm" id="genAddModuleBtn">+ Attach</button>
+              </div>
+              <div id="genActiveModules" class="lora-chips-list"></div>
             </div>
           </div>
 
@@ -993,6 +1008,437 @@
         </div>
       </div>
     </section>
+
+    <!-- ================================================================ -->
+    <!-- MODE 4: MERGE & LORA TOOLS                                       -->
+    <!-- ================================================================ -->
+    <section id="view-merge" class="mode-view">
+      <div class="page-head">
+        <div>
+          <h1>Merge &amp; LoRA Tools</h1>
+          <p class="muted">Clean-room streaming checkpoint merger, LoRA bake-in, LoRA merge/extract, active-model assembly, and safetensors inspector — zero VRAM overhead.</p>
+        </div>
+        <div class="row-actions">
+          <button type="button" class="btn secondary sm" id="mergeRefreshModelsBtn">Refresh Models</button>
+        </div>
+      </div>
+
+      <!-- Active Merge Job Banner (survives tab switches & page reloads) -->
+      <div id="mergeJobBanner" class="card merge-job-banner hidden">
+        <div class="card-head-row">
+          <div>
+            <strong id="mergeJobTitle">Merge Job</strong>
+            <span id="mergeJobStatusBadge" class="badge cobalt" style="margin-left:8px;">Running</span>
+          </div>
+          <div class="row-actions">
+            <button type="button" class="btn danger sm" id="mergeJobCancelBtn">Cancel Job</button>
+            <button type="button" class="btn ghost sm hidden" id="mergeJobDismissBtn">Dismiss</button>
+          </div>
+        </div>
+        <div class="progress-wrap" style="margin-top:10px;">
+          <div class="progress-meta">
+            <span id="mergeJobMsg">Working…</span>
+            <span id="mergeJobPct">0%</span>
+          </div>
+          <div class="progress-track lg"><div class="progress-fill" id="mergeJobBar" style="width:0%"></div></div>
+        </div>
+        <div id="mergeJobSummary" class="merge-job-summary hidden"></div>
+      </div>
+
+      <!-- Merge Sub-Tabs -->
+      <div class="merge-subtabs" role="tablist" aria-label="Merge Tools">
+        <button type="button" class="merge-subtab active" data-merge-tab="ckpt" role="tab" aria-selected="true">Checkpoint Merge</button>
+        <button type="button" class="merge-subtab" data-merge-tab="bake" role="tab" aria-selected="false">LoRA Bake-in</button>
+        <button type="button" class="merge-subtab" data-merge-tab="lora-merge" role="tab" aria-selected="false">LoRA Merge</button>
+        <button type="button" class="merge-subtab" data-merge-tab="extract" role="tab" aria-selected="false">LoRA Extract</button>
+        <button type="button" class="merge-subtab" data-merge-tab="save-active" role="tab" aria-selected="false">Save Active Model</button>
+        <button type="button" class="merge-subtab" data-merge-tab="inspect" role="tab" aria-selected="false">Model Inspector</button>
+      </div>
+
+      <!-- SUB-TAB 1: CHECKPOINT MERGE -->
+      <div id="merge-panel-ckpt" class="merge-panel active">
+        <div class="merge-grid">
+          <div class="stack">
+            <div class="card">
+              <div class="card-head-row">
+                <h2 class="card-title">Models</h2>
+                <span id="ckptArchBadge" class="badge slate">Select Model A</span>
+              </div>
+              <label class="field" style="margin-top:8px;">
+                <span>Model A <span class="muted">(Base checkpoint)</span></span>
+                <select id="mergeModelA"></select>
+              </label>
+              <label class="field" style="margin-top:10px;">
+                <span>Model B <span class="muted">(Primary donor)</span></span>
+                <select id="mergeModelB"></select>
+              </label>
+              <label class="field hidden" id="mergeModelCWrap" style="margin-top:10px;">
+                <span>Model C <span class="muted">(Reference base for Add / Train Difference)</span></span>
+                <select id="mergeModelC"></select>
+              </label>
+
+              <div id="mergeExtraDonorsWrap" style="margin-top:10px;">
+                <div class="card-head-row">
+                  <span class="muted small">Extra Donors (up to 4 total)</span>
+                  <button type="button" class="btn ghost sm" id="mergeAddDonorBtn">+ Add Donor</button>
+                </div>
+                <div id="mergeExtraDonorsList" class="stack" style="margin-top:6px;"></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2 class="card-title">Merge Method &amp; Plain-English Guide</h2>
+              <label class="field" style="margin-top:8px;">
+                <span>Method</span>
+                <select id="mergeMethodSelect"></select>
+              </label>
+
+              <!-- Plain-English Method Explanation Card -->
+              <div id="mergeMethodCard" class="method-card" style="margin-top:10px;">
+                <div class="method-card-head">
+                  <strong id="methodCardName">Weighted Sum</strong>
+                  <code id="methodCardFormula" class="formula-pill">(1 − α)·A + α·B</code>
+                </div>
+                <p id="methodCardTagline" class="method-tagline"></p>
+                <p id="methodCardPlain" class="muted small" style="margin-top:6px;"></p>
+                <div class="method-when" style="margin-top:8px;">
+                  <span class="badge cobalt">When to use</span>
+                  <span id="methodCardWhen" class="small"></span>
+                </div>
+              </div>
+
+              <div class="field" style="margin-top:14px;">
+                <div class="slider-label-row">
+                  <span>Global Alpha</span>
+                  <strong id="mergeAlphaVal">0.50</strong>
+                </div>
+                <input type="range" id="mergeAlphaSlider" min="0" max="1" step="0.01" value="0.5" />
+              </div>
+
+              <!-- Method-Specific Tuning Parameters -->
+              <div id="mergeTuningWrap" class="form-row-2 hidden" style="margin-top:10px;">
+                <label class="field compact hidden" id="mergeDensityWrap">
+                  <span>Density (keep fraction)</span>
+                  <input type="number" id="mergeDensityInput" min="0.01" max="1" step="0.05" value="0.5" />
+                </label>
+                <label class="field compact hidden" id="mergeEpsilonWrap">
+                  <span>Epsilon (DELLA rank spread)</span>
+                  <input type="number" id="mergeEpsilonInput" min="0" max="0.49" step="0.01" value="0.1" />
+                </label>
+                <label class="field compact hidden" id="mergeGammaWrap">
+                  <span>Gamma (outlier trim)</span>
+                  <input type="number" id="mergeGammaInput" min="0" max="0.49" step="0.01" value="0.01" />
+                </label>
+                <label class="checkbox-label hidden" id="mergeRowwiseWrap" style="margin-top:18px;">
+                  <input type="checkbox" id="mergeRowwiseToggle" />
+                  <span>NuSLERP Row-wise</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2 class="card-title">Output &amp; Options</h2>
+              <div class="form-row-2" style="margin-top:8px;">
+                <label class="field compact">
+                  <span>Output Precision</span>
+                  <select id="mergePrecisionSelect">
+                    <option value="fp16" selected>FP16 (recommended)</option>
+                    <option value="bf16">BF16</option>
+                    <option value="fp32">FP32</option>
+                  </select>
+                </label>
+                <label class="field compact">
+                  <span>Optional VAE Swap</span>
+                  <select id="mergeVaeSelect">
+                    <option value="">Keep Model A VAE</option>
+                  </select>
+                </label>
+              </div>
+              <label class="field" style="margin-top:10px;">
+                <span>Output Filename <span class="muted">(saved to /workspace/models/checkpoints)</span></span>
+                <input type="text" id="mergeOutputName" placeholder="Leave blank to auto-name…" />
+              </label>
+              <div class="row-actions" style="margin-top:10px; gap:16px; flex-wrap:wrap;">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="mergeNormClampToggle" />
+                  <span>Norm Clamp <span class="muted">(prevent weight spikes)</span></span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="mergeSaveMetaToggle" checked />
+                  <span>Embed merge recipe metadata</span>
+                </label>
+              </div>
+              <div id="mergePreflightBox" class="alert amber hidden" style="margin-top:10px;"></div>
+              <div class="row-actions" style="margin-top:14px;">
+                <button type="button" class="btn secondary" id="mergePreflightBtn">Check Preflight</button>
+                <button type="button" class="btn primary" id="mergeRunBtn">Start Checkpoint Merge</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right Column: Shared Slider Widget + Presets -->
+          <div class="stack">
+            <div class="card">
+              <div class="card-head-row">
+                <h2 class="card-title">Presets</h2>
+              </div>
+              <div class="lora-picker-row" style="margin-top:8px;">
+                <select id="mergePresetSelect">
+                  <option value="">— Select a saved preset —</option>
+                </select>
+                <button type="button" class="btn secondary sm" id="mergeLoadPresetBtn">Load</button>
+                <button type="button" class="btn ghost sm" id="mergeDeletePresetBtn">Delete</button>
+              </div>
+              <div class="lora-picker-row" style="margin-top:8px;">
+                <input type="text" id="mergePresetNameInput" placeholder="Preset name (e.g. Realism Face Blend)…" />
+                <button type="button" class="btn secondary sm" id="mergeSavePresetBtn">Save Preset</button>
+              </div>
+            </div>
+
+            <div class="card" id="ckptSliderCard">
+              <div id="ckptSliderHost"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- SUB-TAB 2: LORA BAKE-IN -->
+      <div id="merge-panel-bake" class="merge-panel">
+        <div class="merge-grid">
+          <div class="stack">
+            <div class="card">
+              <div class="card-head-row">
+                <h2 class="card-title">Bake LoRA into Checkpoint</h2>
+                <span id="bakeArchBadge" class="badge slate">Select Checkpoint</span>
+              </div>
+              <p class="muted small" style="margin-top:4px;">Supports standard Kohya/PEFT LoRA, DoRA, and LoKr files with full Easy or 20-block + Text Encoder slider control.</p>
+              <label class="field" style="margin-top:10px;">
+                <span>Target Checkpoint</span>
+                <select id="bakeCheckpointSelect"></select>
+              </label>
+              <label class="field" style="margin-top:10px;">
+                <span>LoRA / DoRA / LoKr File</span>
+                <select id="bakeLoraSelect"></select>
+              </label>
+              <div class="field" style="margin-top:12px;">
+                <div class="slider-label-row">
+                  <span>Global Strength</span>
+                  <strong id="bakeStrengthVal">1.00</strong>
+                </div>
+                <input type="range" id="bakeStrengthSlider" min="-2" max="2" step="0.05" value="1.0" />
+              </div>
+              <div class="form-row-2" style="margin-top:10px;">
+                <label class="field compact">
+                  <span>Output Precision</span>
+                  <select id="bakePrecisionSelect">
+                    <option value="fp16" selected>FP16</option>
+                    <option value="bf16">BF16</option>
+                    <option value="fp32">FP32</option>
+                  </select>
+                </label>
+                <label class="field compact">
+                  <span>Optional VAE Swap</span>
+                  <select id="bakeVaeSelect">
+                    <option value="">Keep Checkpoint VAE</option>
+                  </select>
+                </label>
+              </div>
+              <label class="field" style="margin-top:10px;">
+                <span>Output Filename</span>
+                <input type="text" id="bakeOutputName" placeholder="Leave blank to auto-name…" />
+              </label>
+              <div id="bakeDryRunReport" class="dry-run-box hidden" style="margin-top:10px;"></div>
+              <div class="row-actions" style="margin-top:14px;">
+                <button type="button" class="btn secondary" id="bakeDryRunBtn">Dry Run (Check Match)</button>
+                <button type="button" class="btn primary" id="bakeRunBtn">Bake LoRA into Checkpoint</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="stack">
+            <div class="card" id="bakeSliderCard">
+              <div id="bakeSliderHost"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- SUB-TAB 3: LORA MERGE -->
+      <div id="merge-panel-lora-merge" class="merge-panel">
+        <div class="card" style="max-width:760px;">
+          <h2 class="card-title">Merge Two LoRAs (LoRA + LoRA)</h2>
+          <p class="muted small" style="margin-top:4px;">Combines two LoRAs by exact rank concatenation so both styles/subjects remain crisp without SVD loss.</p>
+          <div class="form-row-2" style="margin-top:12px;">
+            <label class="field">
+              <span>LoRA A</span>
+              <select id="loraMergeA"></select>
+            </label>
+            <label class="field">
+              <span>Weight A</span>
+              <input type="number" id="loraMergeWeightA" min="-2" max="2" step="0.05" value="0.5" />
+            </label>
+          </div>
+          <div class="form-row-2" style="margin-top:10px;">
+            <label class="field">
+              <span>LoRA B</span>
+              <select id="loraMergeB"></select>
+            </label>
+            <label class="field">
+              <span>Weight B</span>
+              <input type="number" id="loraMergeWeightB" min="-2" max="2" step="0.05" value="0.5" />
+            </label>
+          </div>
+          <div class="form-row-2" style="margin-top:10px;">
+            <label class="field compact">
+              <span>Precision</span>
+              <select id="loraMergePrecision">
+                <option value="fp16" selected>FP16</option>
+                <option value="bf16">BF16</option>
+                <option value="fp32">FP32</option>
+              </select>
+            </label>
+            <label class="field compact">
+              <span>Output Filename <span class="muted">(saved to /workspace/models/loras)</span></span>
+              <input type="text" id="loraMergeOutputName" placeholder="Leave blank to auto-name…" />
+            </label>
+          </div>
+          <div class="row-actions" style="margin-top:14px;">
+            <button type="button" class="btn primary" id="loraMergeRunBtn">Merge LoRAs</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- SUB-TAB 4: LORA EXTRACT -->
+      <div id="merge-panel-extract" class="merge-panel">
+        <div class="card" style="max-width:760px;">
+          <h2 class="card-title">Extract LoRA (Fine-tuned − Base → LoRA)</h2>
+          <p class="muted small" style="margin-top:4px;">Uses truncated SVD to extract the difference between a fine-tuned checkpoint and its base into a reusable Kohya-format LoRA.</p>
+          <div class="form-row-2" style="margin-top:12px;">
+            <label class="field">
+              <span>Fine-tuned Checkpoint</span>
+              <select id="extractFinetunedSelect"></select>
+            </label>
+            <label class="field">
+              <span>Base Checkpoint</span>
+              <select id="extractBaseSelect"></select>
+            </label>
+          </div>
+          <div class="form-row-3" style="margin-top:10px;">
+            <label class="field compact">
+              <span>Linear Rank</span>
+              <input type="number" id="extractRankInput" min="1" max="256" step="1" value="16" />
+            </label>
+            <label class="field compact">
+              <span>Conv Rank</span>
+              <input type="number" id="extractConvRankInput" min="1" max="128" step="1" value="8" />
+            </label>
+            <label class="field compact">
+              <span>Clamp Quantile</span>
+              <input type="number" id="extractClampInput" min="0" max="1" step="0.01" value="0.99" />
+            </label>
+          </div>
+          <div class="form-row-2" style="margin-top:10px;">
+            <label class="field compact">
+              <span>Precision</span>
+              <select id="extractPrecisionSelect">
+                <option value="fp16" selected>FP16</option>
+                <option value="bf16">BF16</option>
+                <option value="fp32">FP32</option>
+              </select>
+            </label>
+            <label class="field compact">
+              <span>Output Filename</span>
+              <input type="text" id="extractOutputName" placeholder="Leave blank to auto-name…" />
+            </label>
+          </div>
+          <label class="checkbox-label" style="margin-top:10px;">
+            <input type="checkbox" id="extractIncludeTeToggle" checked />
+            <span>Include Text Encoders (CLIP-L / CLIP-G)</span>
+          </label>
+          <div class="row-actions" style="margin-top:14px;">
+            <button type="button" class="btn primary" id="extractRunBtn">Extract LoRA</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- SUB-TAB 5: SAVE CURRENT ACTIVE MODEL -->
+      <div id="merge-panel-save-active" class="merge-panel">
+        <div class="card" style="max-width:860px;">
+          <div class="card-head-row">
+            <div>
+              <h2 class="card-title">Save Current Active Model</h2>
+              <p class="muted small">Bake your active Generate checkpoint together with external VAE and Text Encoder (CLIP-L / CLIP-G) overrides into one standalone checkpoint on CPU.</p>
+            </div>
+            <button type="button" class="btn secondary sm" id="saveActiveRefreshBtn">Read Active Model</button>
+          </div>
+
+          <div id="saveActiveDetectedBanner" class="alert slate" style="margin-top:10px;">
+            Checking active model in Generate / Forge Neo…
+          </div>
+
+          <label class="field" style="margin-top:12px;">
+            <span>Base Checkpoint</span>
+            <select id="saveActiveCheckpointSelect"></select>
+          </label>
+
+          <div class="field" style="margin-top:12px;">
+            <span>Overrides to Bake In <span class="muted">(at most 1 VAE + 1 CLIP-L + 1 CLIP-G; auto-detected by hidden size)</span></span>
+            <div class="lora-picker-row">
+              <select id="saveActiveOverrideSelect">
+                <option value="">Select a VAE or Text Encoder to add…</option>
+              </select>
+              <button type="button" class="btn secondary sm" id="saveActiveAddOverrideBtn">+ Add</button>
+            </div>
+            <div id="saveActiveOverridesList" class="lora-chips-list" style="margin-top:6px;"></div>
+          </div>
+
+          <div class="form-row-2" style="margin-top:12px;">
+            <label class="field compact">
+              <span>Output Precision</span>
+              <select id="saveActivePrecisionSelect">
+                <option value="auto" selected>Match Source Checkpoint (recommended)</option>
+                <option value="fp16">FP16</option>
+                <option value="bf16">BF16</option>
+                <option value="fp32">FP32</option>
+              </select>
+            </label>
+            <label class="field compact">
+              <span>Output Filename</span>
+              <input type="text" id="saveActiveOutputName" placeholder="Leave blank to auto-name…" />
+            </label>
+          </div>
+
+          <div id="saveActiveDryRunReport" class="dry-run-box hidden" style="margin-top:12px;"></div>
+
+          <div class="row-actions" style="margin-top:14px;">
+            <button type="button" class="btn secondary" id="saveActiveDryRunBtn">Dry Run Preview</button>
+            <button type="button" class="btn primary" id="saveActiveRunBtn">Save Assembled Checkpoint</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- SUB-TAB 6: MODEL INSPECTOR -->
+      <div id="merge-panel-inspect" class="merge-panel">
+        <div class="card">
+          <h2 class="card-title">Safetensors Model Inspector</h2>
+          <p class="muted small" style="margin-top:4px;">Reads headers instantly without loading weights — view architecture, dtype breakdown, trigger words, Kohya training stats, and merge recipes.</p>
+          <div class="lora-picker-row" style="margin-top:12px;">
+            <select id="inspectModelSelect"></select>
+            <button type="button" class="btn primary sm" id="inspectRunBtn">Inspect</button>
+            <button type="button" class="btn secondary sm" id="inspectClearMetaBtn" disabled>Save Clean Copy (Clear Metadata)</button>
+          </div>
+          <div id="inspectResultArea" class="hidden" style="margin-top:16px;">
+            <div id="inspectStatCards" class="stat-pills"></div>
+            <div id="inspectTriggersWrap" class="hidden" style="margin-top:12px;">
+              <strong class="small">Detected Trigger Words / Top Tags</strong>
+              <div id="inspectTriggersList" class="tag-chips" style="margin-top:6px;"></div>
+            </div>
+            <div id="inspectDetailsGrid" class="inspector-grid" style="margin-top:14px;"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
   </main>
 
   <!-- Fullscreen Image Lightbox (Generate gallery + Quick Epoch Compare) -->
@@ -1015,5 +1461,6 @@
   </div>
 
   <script src="/static/app.js"></script>
+  <script src="/static/merge.js"></script>
 </body>
 </html>

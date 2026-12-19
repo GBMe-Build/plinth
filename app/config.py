@@ -60,8 +60,10 @@ def get_paths() -> dict[str, Path]:
         "models": root / "models",
         "checkpoints": root / "models" / "checkpoints",
         "vae": root / "models" / "vae",
+        "text_encoder": root / "models" / "text_encoder",
         "loras": root / "models" / "loras",
         "projects": root / "lora",
+        "presets": root / "plinth" / "presets",
     }
     for path in paths.values():
         path.mkdir(parents=True, exist_ok=True)
