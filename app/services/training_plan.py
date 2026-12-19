@@ -159,6 +159,20 @@ def evaluate_dataset_readiness(goal: str, image_count: int) -> dict[str, Any]:
     }
 
 
+def trigger_keep_tokens(trigger_word: str) -> int:
+    """Return Kohya keep_tokens for a trigger written as the leading comma-separated prefix."""
+    segments = [seg for seg in (trigger_word or "").split(",") if seg.strip()]
+    return max(1, len(segments))
+
+
+def is_pony_checkpoint(model_family: str = "", checkpoint_name: str = "") -> bool:
+    """Detect Pony-based checkpoints (Pony needs score_9/score_8_up/score_7_up quality tags)."""
+    if (model_family or "").lower() == "pony":
+        return True
+    low = (checkpoint_name or "").lower()
+    return any(k in low for k in ("pony", "realtastic"))
+
+
 def calculate_training_plan(
     project: dict[str, Any],
     image_count: int,
@@ -191,7 +205,7 @@ def calculate_training_plan(
             "network_dim": 32,
             "network_alpha": 16,
             "unet_lr": 1e-4,
-            "text_encoder_lr": 5e-5,
+            "text_encoder_lr": 1e-5,
             "min_snr_gamma": 5.0,
             "target_steps": 2200,
             "use_locon": False,
@@ -202,7 +216,7 @@ def calculate_training_plan(
             "network_dim": 32,
             "network_alpha": 16,
             "unet_lr": 7e-5,
-            "text_encoder_lr": 1e-5,
+            "text_encoder_lr": 5e-6,
             "min_snr_gamma": 5.0,
             "target_steps": 2600,
             "use_locon": True,
@@ -213,7 +227,7 @@ def calculate_training_plan(
             "network_dim": 32,
             "network_alpha": 16,
             "unet_lr": 8e-5,
-            "text_encoder_lr": 3e-5,
+            "text_encoder_lr": 1e-5,
             "min_snr_gamma": 5.0,
             "target_steps": 2800,
             "use_locon": False,
@@ -224,7 +238,7 @@ def calculate_training_plan(
             "network_dim": 32,
             "network_alpha": 16,
             "unet_lr": 9e-5,
-            "text_encoder_lr": 4e-5,
+            "text_encoder_lr": 1.5e-5,
             "min_snr_gamma": 5.0,
             "target_steps": 2200,
             "use_locon": False,
@@ -258,9 +272,13 @@ def calculate_training_plan(
     unet_lr = round(base["unet_lr"] * lr_scale, 7)
     te_lr = round(base["text_encoder_lr"] * lr_scale, 7)
 
-    # Trigger word token count for keep_tokens
+    # Kohya keep_tokens counts comma-separated caption segments, NOT words.
+    # The trigger is always written as the first comma-delimited prefix ("<trigger>, ..."),
+    # so keep exactly the trigger's own comma-separated segments (normally 1) — even when the
+    # trigger phrase contains spaces (e.g. "holly hendrix"). Counting words used to lock the
+    # following pose/framing tags in place and caused pose lock.
     trigger = (project.get("trigger_word") or "ohwx").strip()
-    keep_tokens = max(1, min(3, len(trigger.split())))
+    keep_tokens = trigger_keep_tokens(trigger)
 
     plan: dict[str, Any] = {
         "goal": goal,
@@ -275,8 +293,8 @@ def calculate_training_plan(
         "batch_size": batch_size,
         "unet_lr": unet_lr,
         "text_encoder_lr": te_lr,
-        "lr_scheduler": "cosine_with_restarts",
-        "lr_scheduler_num_cycles": 3,
+        "lr_scheduler": "cosine",
+        "lr_scheduler_num_cycles": 1,
         "lr_warmup_percent": 10,
         "network_dim": base["network_dim"],
         "network_alpha": base["network_alpha"],
@@ -285,6 +303,10 @@ def calculate_training_plan(
         "conv_alpha": base["conv_alpha"],
         "min_snr_gamma": base["min_snr_gamma"],
         "keep_tokens": keep_tokens,
+        "max_token_length": 225,
+        "noise_offset": 0.03,
+        "caption_dropout_rate": 0.05,
+        "caption_tag_dropout_rate": 0.0,
         "resolution_width": snap_to_64(project.get("target_width", 832)),
         "resolution_height": snap_to_64(project.get("target_height", 1152)),
         "enable_bucket": bool(mixed_orientations or project.get("keep_full_resolution", False)),
@@ -311,12 +333,29 @@ def calculate_training_plan(
             plan["conv_dim"] = 0
             plan["conv_alpha"] = 0
 
+    # Migrate legacy saved overrides: older Plinth versions set keep_tokens = number of words in
+    # the trigger. If a stored override matches that old word count, drop it back to the correct
+    # comma-segment count so existing projects don't keep locking pose/framing tags.
+    legacy_word_count = max(1, min(3, len(trigger.split())))
+    if (
+        overrides
+        and overrides.get("keep_tokens") is not None
+        and legacy_word_count > keep_tokens
+        and int(plan["keep_tokens"]) == legacy_word_count
+    ):
+        plan["keep_tokens"] = keep_tokens
+        plan["keep_tokens_migrated_from"] = legacy_word_count
+
     steps_per_epoch = math.ceil((max(1, image_count) * plan["repeats"]) / max(1, plan["batch_size"]))
     total_steps = steps_per_epoch * plan["epochs"]
     saved_checkpoints = max(1, plan["epochs"] // max(1, plan["save_every_n_epochs"]))
 
     plan["steps_per_epoch"] = steps_per_epoch
     plan["total_steps"] = total_steps
+    warmup_pct = float(plan.get("lr_warmup_percent", 0) or 0)
+    plan["lr_warmup_steps"] = (
+        max(1, round(total_steps * (warmup_pct / 100.0))) if warmup_pct > 0 else 0
+    )
     plan["saved_checkpoints"] = saved_checkpoints
     plan["summary_text"] = (
         f"{image_count} photos × {plan['repeats']} repeats × {plan['epochs']} epochs "
@@ -337,31 +376,79 @@ def build_default_sample_prompts(
     focus_note: str = "",
     width: int = 832,
     height: int = 1152,
+    checkpoint_name: str = "",
 ) -> list[str]:
-    """Generate default RealTastic Pro v2.0 / SDXL per-epoch preview prompts."""
+    """Generate default RealTastic Pro v2.0 / SDXL per-epoch preview prompts.
+
+    Uses diverse poses, angles, and framing so epoch previews reveal whether the LoRA kept
+    pose freedom (pose lock shows up as every preview snapping to a dataset pose).
+    """
     w = snap_to_64(width)
     h = snap_to_64(height)
     steps = DEFAULT_CHECKPOINT["default_steps"]
     cfg = DEFAULT_CHECKPOINT["default_cfg"]
     neg = "cartoon, anime, 3d render, plastic skin, blurry, deformed, bad anatomy, watermark"
 
-    prefix = f"{trigger_word}, photo, realistic" if model_family == "pony" else f"{trigger_word}, photorealistic photograph"
+    pony = is_pony_checkpoint(model_family, checkpoint_name)
+    score = "score_9, score_8_up, score_7_up, " if pony else ""
+    trigger = (trigger_word or "").strip()
+    lead = f"{trigger}, " if trigger else ""
+    prefix = f"{lead}{score}photo, realistic" if pony else f"{lead}photorealistic photograph"
     note_part = f", {focus_note.strip()}" if focus_note.strip() else ""
+    tail = f" --n {neg} --w {w} --h {h} --s {steps} --l {cfg}"
+    lw, lh = (max(w, h), min(w, h))
+    land_tail = f" --n {neg} --w {lw} --h {lh} --s {steps} --l {cfg}"
 
     if training_goal == "detail":
-        p1 = f"{prefix}{note_part}, close-up portrait, natural window light, sharp focus, 85mm lens --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1001"
-        p2 = f"{prefix}{note_part}, medium shot, outdoor overcast light, candid expression, fine texture --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1002"
+        bodies = [
+            (f"{prefix}{note_part}, close-up portrait, natural window light, sharp focus, 85mm lens", tail, 1001),
+            (f"{prefix}{note_part}, three-quarter view, head tilted slightly, outdoor overcast light, candid expression, fine texture", tail, 1002),
+            (f"{prefix}{note_part}, profile view from the side, soft studio lighting, fine texture", tail, 1003),
+        ]
     elif training_goal == "style":
-        p1 = f"{prefix}{note_part}, portrait of a woman in a cozy cafe, natural candid moment --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1001"
-        p2 = f"{prefix}{note_part}, city street at golden hour, cinematic depth of field --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1002"
+        bodies = [
+            (f"{prefix}{note_part}, portrait of a woman in a cozy cafe, natural candid moment", tail, 1001),
+            (f"{prefix}{note_part}, city street at golden hour, cinematic depth of field", land_tail, 1002),
+            (f"{prefix}{note_part}, full body shot of a man walking down a rainy street at night", tail, 1003),
+        ]
     elif training_goal == "pose":
-        p1 = f"{prefix}{note_part}, full body shot, studio neutral background, soft directional light --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1001"
-        p2 = f"{prefix}{note_part}, medium wide shot, natural daylight outdoors, candid photo --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1002"
+        bodies = [
+            (f"{prefix}{note_part}, full body shot, studio neutral background, soft directional light", tail, 1001),
+            (f"{prefix}{note_part}, medium wide shot, natural daylight outdoors, candid photo", land_tail, 1002),
+            (f"{prefix}{note_part}, three-quarter view, looking over shoulder, indoor ambient light", tail, 1003),
+        ]
     else:
-        p1 = f"{prefix}{note_part}, waist-up portrait, soft natural window lighting, looking at camera, 85mm lens --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1001"
-        p2 = f"{prefix}{note_part}, candid outdoor photo in golden hour sunlight, casual outfit, shallow depth of field --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1002"
+        bodies = [
+            (f"{prefix}{note_part}, waist-up portrait, soft natural window lighting, looking at camera, 85mm lens", tail, 1001),
+            (f"{prefix}{note_part}, full body shot, walking on a city sidewalk, side view, candid outdoor photo, daylight", tail, 1002),
+            (f"{prefix}{note_part}, sitting at a cafe table, three-quarter view, looking away, head tilted, warm indoor lighting", land_tail, 1003),
+            (f"{prefix}{note_part}, close-up profile view from the side, gentle smile, golden hour sunlight", tail, 1004),
+        ]
 
-    return [p1, p2]
+    return [f"{body}{t} --d {seed}" for body, t, seed in bodies]
+
+
+def upgrade_legacy_sample_prompts(prompts: list[str], model_family: str = "pony", checkpoint_name: str = "") -> list[str]:
+    """Add Pony score tags to preview prompts saved by older Plinth versions that lack them."""
+    if not is_pony_checkpoint(model_family, checkpoint_name):
+        return list(prompts)
+    upgraded: list[str] = []
+    for p in prompts:
+        if "score_9" in p.lower():
+            upgraded.append(p)
+            continue
+        parts = [seg.strip() for seg in p.split(",")]
+        # Insert score tags right after the trigger (first segment) so the trigger stays first.
+        if len(parts) > 1:
+            parts = [parts[0], "score_9", "score_8_up", "score_7_up"] + parts[1:]
+            upgraded.append(", ".join(parts))
+        else:
+            upgraded.append(p)
+    return upgraded
+
+
+# Schedulers whose shape depends on lr_scheduler_num_cycles (plain "cosine" does not).
+CYCLIC_SCHEDULERS = {"cosine_with_restarts"}
 
 
 def _toml_str(value: str) -> str:
@@ -381,6 +468,8 @@ def generate_dataset_toml(
     repeats = int(plan["repeats"])
     keep_tokens = int(plan["keep_tokens"])
     batch_size = int(plan["batch_size"])
+    caption_dropout = float(plan.get("caption_dropout_rate", 0.05) or 0.0)
+    tag_dropout = float(plan.get("caption_tag_dropout_rate", 0.0) or 0.0)
 
     lines = [
         "[general]",
@@ -401,6 +490,8 @@ def generate_dataset_toml(
         f"  image_dir = {_toml_str(str(subset_dir))}",
         f"  num_repeats = {repeats}",
         f"  keep_tokens = {keep_tokens}",
+        f"  caption_dropout_rate = {caption_dropout}",
+        f"  caption_tag_dropout_rate = {tag_dropout}",
         "",
     ]
     return "\n".join(lines)
@@ -438,7 +529,7 @@ def generate_training_toml(
         f"text_encoder_lr = {plan['text_encoder_lr']}",
         f"learning_rate = {plan['unet_lr']}",
         f"lr_scheduler = {_toml_str(plan['lr_scheduler'])}",
-        f"lr_scheduler_num_cycles = {int(plan['lr_scheduler_num_cycles'])}",
+        f"max_token_length = {int(plan.get('max_token_length', 225))}",
         f"optimizer_type = {_toml_str(plan['optimizer_type'])}",
         f"min_snr_gamma = {float(plan['min_snr_gamma'])}",
         f"sdpa = {'true' if plan.get('sdpa', True) else 'false'}",
@@ -450,6 +541,18 @@ def generate_training_toml(
         "persistent_data_loader_workers = true",
         "seed = 42",
     ]
+
+    scheduler = str(plan["lr_scheduler"])
+    if scheduler in CYCLIC_SCHEDULERS:
+        lines.append(f"lr_scheduler_num_cycles = {int(plan.get('lr_scheduler_num_cycles', 1))}")
+
+    warmup_steps = int(plan.get("lr_warmup_steps", 0) or 0)
+    if warmup_steps > 0:
+        lines.append(f"lr_warmup_steps = {warmup_steps}")
+
+    noise_offset = float(plan.get("noise_offset", 0.0) or 0.0)
+    if noise_offset > 0:
+        lines.append(f"noise_offset = {noise_offset}")
 
     if vae_mode != "baked" and vae_path:
         lines.append(f"vae = {_toml_str(vae_path)}")

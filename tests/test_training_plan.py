@@ -87,5 +87,5 @@ def test_toml_generation_with_and_without_vae(tmp_path: Path):
 
 def test_default_sample_prompts():
     prompts = build_default_sample_prompts("ohwx woman", "pony", "person", "", 832, 1152)
-    assert len(prompts) == 2
-    assert all("ohwx woman" in p and "--w 832 --h 1152 --s 24 --l 4.5" in p for p in prompts)
+    assert len(prompts) == 4
+    assert all("ohwx woman" in p and "--s 24 --l 4.5" in p and ("--w 832 --h 1152" in p or "--w 1152 --h 832" in p) for p in prompts)

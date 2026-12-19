@@ -84,12 +84,36 @@
         <strong>Forge Neo is not reachable yet:</strong> <span id="forgeOfflineDetail">Waiting for port 7860…</span>
       </div>
 
+      <!-- Top Generate Action Bar: always visible without scrolling -->
+      <div class="gen-top-action-bar" id="genTopActionBar">
+        <div class="gen-preset-group" role="group" aria-label="Model Type preset">
+          <span class="gen-top-label">Model Type</span>
+          <div class="preset-chips" id="genModelPresetPills">
+            <button type="button" class="chip active" data-preset="sdxl">SDXL / Pony</button>
+            <button type="button" class="chip" data-preset="sd15">SD 1.5</button>
+            <button type="button" class="chip" data-preset="flux">Flux</button>
+          </div>
+        </div>
+        <div class="gen-top-actions">
+          <span id="forgeStatusBadgeTop" class="badge slate">Checking Forge Neo…</span>
+          <button type="button" class="btn danger lg hidden" id="genInterruptBtn">Stop</button>
+          <button type="button" class="btn primary lg" id="genRunBtn">Generate</button>
+        </div>
+        <div id="genTopProgressWrap" class="progress-wrap gen-top-progress hidden">
+          <div class="progress-meta">
+            <span id="genProgressText">Generating…</span>
+            <span id="genProgressPct">0%</span>
+          </div>
+          <div class="progress-track lg"><div class="progress-fill" id="genProgressBar"></div></div>
+        </div>
+      </div>
+
       <div class="gen-layout">
         <!-- Left Column: Generation Controls -->
         <div class="stack">
           <div class="card">
             <div class="card-head-row">
-              <h2 class="card-title">Checkpoint &amp; LoRAs</h2>
+              <h2 class="card-title">Checkpoint, LoRAs &amp; VAE</h2>
               <span id="genModelLoadingBadge" class="badge cobalt hidden">Loading checkpoint…</span>
             </div>
 
@@ -109,6 +133,24 @@
                 <button type="button" class="btn secondary sm" id="genAddLoraBtn">+ Add</button>
               </div>
               <div id="genActiveLoras" class="lora-chips-list"></div>
+            </div>
+
+            <div class="form-row-2" style="margin-top: 12px;">
+              <label class="field compact">
+                <span>VAE</span>
+                <select id="genVaeSelect">
+                  <option value="Automatic">Automatic</option>
+                  <option value="None">None</option>
+                </select>
+              </label>
+              <label class="field compact">
+                <span>CLIP Skip</span>
+                <select id="genClipSkipSelect">
+                  <option value="auto">Auto</option>
+                  <option value="1">1</option>
+                  <option value="2" selected>2</option>
+                </select>
+              </label>
             </div>
           </div>
 
@@ -148,7 +190,7 @@
                 <span>Scheduler</span>
                 <select id="genSchedulerSelect">
                   <option value="Automatic">Automatic</option>
-                  <option value="Karras">Karras</option>
+                  <option value="Karras" selected>Karras</option>
                   <option value="Exponential">Exponential</option>
                   <option value="Polyexponential">Polyexponential</option>
                   <option value="SGM Uniform">SGM Uniform</option>
@@ -162,6 +204,7 @@
               <span>Resolution</span>
               <div class="preset-chips gen-res-pills" id="genResPills">
                 <button type="button" class="chip active" data-w="832" data-h="1152">832×1152</button>
+                <button type="button" class="chip" data-w="512" data-h="768">512×768</button>
                 <button type="button" class="chip" data-w="1152" data-h="832">1152×832</button>
                 <button type="button" class="chip" data-w="1024" data-h="1024">1024×1024</button>
                 <button type="button" class="chip" data-w="896" data-h="1152">896×1152</button>
@@ -182,11 +225,11 @@
             <div class="form-row-4" style="margin-top: 12px;">
               <label class="field compact">
                 <span>Steps</span>
-                <input type="number" id="genSteps" value="24" min="1" max="150" />
+                <input type="number" id="genSteps" value="28" min="1" max="150" />
               </label>
               <label class="field compact">
                 <span>CFG Scale</span>
-                <input type="number" id="genCfg" value="4.5" step="0.5" min="1" max="30" />
+                <input type="number" id="genCfg" value="6.5" step="0.5" min="1" max="30" />
               </label>
               <label class="field compact">
                 <span>Batch</span>
@@ -199,6 +242,13 @@
                   <button type="button" class="btn ghost sm icon-only" id="genRandomSeedBtn" title="Random seed (-1)">🎲</button>
                   <button type="button" class="btn ghost sm icon-only" id="genReuseSeedBtn" title="Reuse last generated seed">♻</button>
                 </div>
+              </label>
+            </div>
+
+            <div class="form-row-2 hidden" id="genDistilledCfgWrap" style="margin-top: 12px;">
+              <label class="field compact">
+                <span>Distilled CFG Scale <span class="muted">(Flux)</span></span>
+                <input type="number" id="genDistilledCfg" value="3.5" step="0.5" min="0" max="30" />
               </label>
             </div>
           </div>
@@ -243,19 +293,6 @@
             </div>
           </div>
 
-          <!-- Generate Action Bar -->
-          <div class="gen-actions-bar">
-            <button type="button" class="btn primary lg" id="genRunBtn" style="flex: 1;">Generate</button>
-            <button type="button" class="btn danger lg hidden" id="genInterruptBtn">Stop</button>
-          </div>
-
-          <div id="genProgressWrap" class="progress-wrap hidden">
-            <div class="progress-meta">
-              <span id="genProgressText">Generating…</span>
-              <span id="genProgressPct">0%</span>
-            </div>
-            <div class="progress-track lg"><div class="progress-fill" id="genProgressBar"></div></div>
-          </div>
         </div>
 
         <!-- Right Column: Generated Gallery + Quick Epoch Compare -->
@@ -909,6 +946,25 @@
       </div>
     </section>
   </main>
+
+  <!-- Fullscreen Image Lightbox (Generate gallery + Quick Epoch Compare) -->
+  <div id="imageLightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Image review">
+    <button type="button" class="lightbox-close" id="lightboxCloseBtn" title="Close (Esc)">×</button>
+    <button type="button" class="lightbox-nav lightbox-prev" id="lightboxPrevBtn" title="Previous (←)">‹</button>
+    <button type="button" class="lightbox-nav lightbox-next" id="lightboxNextBtn" title="Next (→)">›</button>
+    <div class="lightbox-stage" id="lightboxStage">
+      <img id="lightboxImg" alt="Full screen review" />
+    </div>
+    <div class="lightbox-bottom-bar">
+      <span id="lightboxLabel" class="lightbox-label"></span>
+      <span id="lightboxCounter" class="lightbox-counter"></span>
+      <div class="lightbox-actions">
+        <a id="lightboxDownloadBtn" class="btn ghost sm" href="#" download>Download</a>
+        <button type="button" class="btn primary sm" id="lightboxHiresBtn">Apply Hires Fix</button>
+        <button type="button" class="btn secondary sm" id="lightboxPngInfoBtn">Send to PNG Info</button>
+      </div>
+    </div>
+  </div>
 
   <script src="/static/app.js"></script>
 </body>

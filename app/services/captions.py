@@ -93,6 +93,34 @@ def strip_tags_for_goal(
     return kept, stripped
 
 
+def split_caption_clauses(text: str) -> list[str]:
+    """Split a JoyCaption description into clean comma-separated clauses."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    clauses: list[str] = []
+    for raw in re.split(r"[,;\n]", cleaned):
+        clause = raw.strip().strip(".").strip()
+        clause = re.sub(r"^(and|with)\s+", "", clause, flags=re.IGNORECASE).strip()
+        if clause:
+            clauses.append(clause)
+    return clauses
+
+
+def ensure_trigger_prefix(caption: str, trigger_word: str) -> str:
+    """Normalize a caption so it starts with exactly one "<trigger>, " prefix."""
+    trigger = (trigger_word or "").strip().strip(",").strip()
+    tokens = [t.strip() for t in (caption or "").split(",") if t.strip()]
+    if not trigger:
+        return ", ".join(tokens)
+    tokens = [t for t in tokens if t.lower() != trigger.lower()]
+    return ", ".join([trigger] + tokens)
+
+
+def limit_caption_segments(caption: str, max_segments: int = 40) -> str:
+    """Keep captions comfortably inside max_token_length = 225 by capping segment count."""
+    tokens = [t.strip() for t in (caption or "").split(",") if t.strip()]
+    return ", ".join(tokens[:max_segments])
+
+
 def assemble_caption(
     trigger_word: str,
     model_family: str,
@@ -103,27 +131,23 @@ def assemble_caption(
 ) -> str:
     """Assemble the final Kohya .txt caption string for Pony, Standard SDXL, or Illustrious."""
     parts: list[str] = []
-    trigger = trigger_word.strip()
+    # Always lead with the trigger as its own comma-separated segment ("<trigger>, ...") so
+    # Kohya shuffle_caption + keep_tokens = 1 protects ONLY the trigger.
+    trigger = trigger_word.strip().strip(",").strip()
+    if trigger:
+        parts.append(trigger)
 
     if model_family == "pony":
         if use_pony_score_tags:
             parts.extend(["score_9", "score_8_up", "score_7_up"])
-        if trigger:
-            parts.append(trigger)
         parts.extend(["photo", "realistic"])
         if rating:
             parts.append(rating.strip())
-    elif model_family == "illustrious":
-        if trigger:
-            parts.append(trigger)
-    else:
-        # Standard SDXL
-        if trigger:
-            parts.append(trigger)
 
-    clean_sentence = re.sub(r"\s+", " ", (sentence or "").strip()).rstrip(".")
-    if clean_sentence:
-        parts.append(clean_sentence)
+    # JoyCaption output is split into comma-separated clauses so caption shuffling works and a
+    # whole sentence never becomes one giant unshuffleable segment.
+    for clause in split_caption_clauses(sentence):
+        parts.append(clause)
 
     existing_lower = {p.lower() for p in parts}
     for tag in tags:
@@ -136,7 +160,7 @@ def assemble_caption(
             existing_lower.add(t.lower())
             parts.append(t)
 
-    return ", ".join(parts)
+    return limit_caption_segments(ensure_trigger_prefix(", ".join(parts), trigger))
 
 
 def write_caption_file(subset_dir: Path, image_filename: str, caption_text: str) -> Path:
@@ -167,7 +191,8 @@ def apply_bulk_caption_edit(
             tokens = [t for t in tokens if t.lower() != target_low]
         elif action == "prepend_tag":
             if not any(t.lower() == val.lower() for t in tokens):
-                tokens.insert(0, val)
+                # Keep the leading trigger-word segment first so keep_tokens = 1 still protects it.
+                tokens.insert(1 if len(tokens) > 1 else 0, val)
         elif action == "append_tag":
             if not any(t.lower() == val.lower() for t in tokens):
                 tokens.append(val)
@@ -251,7 +276,16 @@ class CaptionJobManager:
 
         thread = threading.Thread(
             target=self._run_worker,
-            args=(slug, targets, subset_dir, use_pony_score_tags, strip_goal_tags, rating_default, mock_mode),
+            args=(
+                slug,
+                targets,
+                subset_dir,
+                use_pony_score_tags,
+                strip_goal_tags,
+                rating_default,
+                mock_mode,
+                project.get("training_goal", "person"),
+            ),
             daemon=True,
         )
         thread.start()
@@ -266,6 +300,7 @@ class CaptionJobManager:
         strip_goal_tags: bool,
         rating_default: str,
         mock_mode: bool,
+        training_goal: str = "person",
     ) -> None:
         worker_script = Path(__file__).resolve().parent / "joycaption_worker.py"
         python_exe = sys.executable if mock_mode else _pick_joycaption_python()
@@ -282,6 +317,7 @@ class CaptionJobManager:
             "--default-rating",
             rating_default,
         ]
+        cmd.extend(["--training-goal", training_goal or "person"])
         if mock_mode:
             cmd.append("--mock")
 
@@ -371,6 +407,15 @@ class CaptionJobManager:
             final_tags, stripped_tags = strip_tags_for_goal(tags, goal, focus_note)
         else:
             final_tags, stripped_tags = tags, []
+
+        # Normalize captions saved by older versions (e.g. Pony score tags ahead of the trigger)
+        # so keep_tokens = 1 always protects exactly the trigger segment.
+        for img in project.get("images", []):
+            if img.get("id") != image_id and img.get("caption_raw") and img.get("cropped_filename"):
+                normalized = ensure_trigger_prefix(img["caption_raw"], trigger)
+                if normalized != img["caption_raw"]:
+                    img["caption_raw"] = normalized
+                    write_caption_file(subset_dir, img["cropped_filename"], normalized)
 
         raw_caption = assemble_caption(
             trigger_word=trigger,

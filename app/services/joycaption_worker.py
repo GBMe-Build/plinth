@@ -18,15 +18,32 @@ from typing import Any
 MODEL_ID = "fancyfeast/llama-joycaption-beta-one-hf-llava"
 
 SENTENCE_PROMPT = (
-    "Write a single concise, objective, plain-English sentence describing what is in this image "
-    "(subject, clothing, pose, expression, setting, lighting). Do not mention image quality or camera."
+    "Write a concise, objective description of this image as comma-separated descriptive phrases "
+    "(no full sentences, no numbering). Describe the exact pose, body position, head tilt, gaze "
+    "direction, camera angle, framing and shot distance, facial expression, outfit and clothing, "
+    "lighting, and background or setting. Do not mention image quality."
+)
+
+PERSON_SENTENCE_PROMPT = (
+    "Write a concise, objective description of this image as comma-separated descriptive phrases "
+    "(no full sentences, no numbering). Describe the exact pose, body position, head tilt, gaze "
+    "direction, camera angle, framing and shot distance, facial expression, outfit and clothing, "
+    "lighting, and background or setting. Do NOT describe the person's fixed identity traits: omit "
+    "hair color, hair style, eye color, skin tone, ethnicity, age, and facial structure. Keep it "
+    "under 60 words. Do not mention image quality."
 )
 
 TAGS_PROMPT = (
-    "Write a comma-separated list of concise booru tags describing this image objectively. "
+    "Write a comma-separated list of concise booru tags describing this image objectively, including "
+    "pose, camera angle, framing, expression, clothing, lighting, and background. "
     "Include exactly one content rating tag: rating_safe, rating_questionable, or rating_explicit. "
     "Output only the comma-separated tags."
 )
+
+
+def sentence_prompt_for_goal(training_goal: str) -> str:
+    """Pick the JoyCaption description prompt for the project's Training Goal."""
+    return PERSON_SENTENCE_PROMPT if (training_goal or "person") == "person" else SENTENCE_PROMPT
 
 
 def emit(payload: dict[str, Any]) -> None:
@@ -58,11 +75,11 @@ def parse_tags_and_rating(raw_text: str, default_rating: str = "rating_safe") ->
     return tags, rating
 
 
-def run_mock(items: list[dict[str, Any]], default_rating: str) -> None:
+def run_mock(items: list[dict[str, Any]], default_rating: str, training_goal: str = "person") -> None:
     total = len(items)
     for idx, item in enumerate(items, start=1):
         stem = Path(item["path"]).stem.replace("_", " ")
-        sentence = f"A candid natural-light photograph featuring {stem} in a softly lit indoor setting"
+        sentence = f"standing, facing camera, waist-up framing, slight smile, casual shirt, softly lit indoor setting, {stem}"
         tags = [
             "1girl",
             "solo",
@@ -89,7 +106,7 @@ def run_mock(items: list[dict[str, Any]], default_rating: str) -> None:
         )
 
 
-def run_joycaption(items: list[dict[str, Any]], default_rating: str) -> None:
+def run_joycaption(items: list[dict[str, Any]], default_rating: str, training_goal: str = "person") -> None:
     import torch
     from PIL import Image
     from transformers import AutoProcessor, BitsAndBytesConfig, LlavaForConditionalGeneration
@@ -138,9 +155,9 @@ def run_joycaption(items: list[dict[str, Any]], default_rating: str) -> None:
         img_path = Path(item["path"])
         with Image.open(img_path) as im:
             rgb = im.convert("RGB")
-            sentence = ask(rgb, SENTENCE_PROMPT, max_new_tokens=90)
+            sentence = ask(rgb, sentence_prompt_for_goal(training_goal), max_new_tokens=110)
             sentence = re.sub(r"\s+", " ", sentence).strip().rstrip(".")
-            raw_tags = ask(rgb, TAGS_PROMPT, max_new_tokens=160)
+            raw_tags = ask(rgb, TAGS_PROMPT, max_new_tokens=120)
             tags, rating = parse_tags_and_rating(raw_tags, default_rating=default_rating)
 
         emit(
@@ -166,6 +183,7 @@ def main() -> int:
     parser.add_argument("--manifest", required=True, help="Path to JSON file listing images")
     parser.add_argument("--default-rating", default="rating_safe")
     parser.add_argument("--mock", action="store_true", help="Run deterministic mock tagger (CPU/dev)")
+    parser.add_argument("--training-goal", default="person", help="Training goal (person, detail, style, pose)")
     args = parser.parse_args()
 
     items = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
@@ -173,9 +191,9 @@ def main() -> int:
 
     try:
         if args.mock:
-            run_mock(items, args.default_rating)
+            run_mock(items, args.default_rating, args.training_goal)
         else:
-            run_joycaption(items, args.default_rating)
+            run_joycaption(items, args.default_rating, args.training_goal)
         emit({"type": "done", "count": len(items)})
         return 0
     except Exception as exc:

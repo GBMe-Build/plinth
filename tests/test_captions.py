@@ -61,7 +61,7 @@ def test_assemble_caption_by_model_family():
         rating="rating_safe",
         use_pony_score_tags=True,
     )
-    assert pony_scored.startswith("score_9, score_8_up, score_7_up, ohwx woman, photo, realistic, rating_safe")
+    assert pony_scored.startswith("ohwx woman, score_9, score_8_up, score_7_up, photo, realistic, rating_safe")
 
     sdxl = assemble_caption(
         trigger_word="ohwx woman",
@@ -82,7 +82,7 @@ def test_bulk_caption_edits():
     assert removed == ["ohwx woman, park", "ohwx woman, beach"]
 
     prepended = apply_bulk_caption_edit(removed, "prepend_tag", "photo")
-    assert all(c.startswith("photo, ") for c in prepended)
+    assert all(c.startswith("ohwx woman, photo, ") for c in prepended)
 
     appended = apply_bulk_caption_edit(removed, "append_tag", "candid")
     assert all(c.endswith(", candid") for c in appended)

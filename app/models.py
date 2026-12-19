@@ -137,6 +137,9 @@ class TrainingOverrides(BaseModel):
     enable_bucket: Optional[bool] = None
     save_every_n_epochs: Optional[int] = Field(default=None, ge=1, le=10)
     sample_every_n_epochs: Optional[int] = Field(default=None, ge=0, le=10)
+    noise_offset: Optional[float] = Field(default=None, ge=0.0, le=0.5)
+    caption_dropout_rate: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    lr_warmup_percent: Optional[float] = Field(default=None, ge=0.0, le=50.0)
 
 
 class SamplePromptsRequest(BaseModel):

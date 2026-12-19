@@ -36,6 +36,8 @@ const state = {
   genProgressTimer: null,
   compareProjects: [],
   compareRunning: false,
+  genModelPreset: "sdxl",
+  lightbox: null,
   // PNG Info state
   pngInfoData: null,
 };
@@ -1772,11 +1774,19 @@ async function refreshForgeState() {
     if (st.online) {
       badge.textContent = "Forge Neo Online";
       badge.className = "badge emerald";
+      if ($("forgeStatusBadgeTop")) {
+        $("forgeStatusBadgeTop").textContent = "Forge Neo Online";
+        $("forgeStatusBadgeTop").className = "badge emerald";
+      }
       banner.classList.add("hidden");
       await loadForgeCatalogs(st.current_model || "");
     } else {
       badge.textContent = "Forge Neo Offline";
       badge.className = "badge amber";
+      if ($("forgeStatusBadgeTop")) {
+        $("forgeStatusBadgeTop").textContent = "Forge Neo Offline";
+        $("forgeStatusBadgeTop").className = "badge amber";
+      }
       detail.textContent = st.detail || "Forge Neo is still starting up on port 7860.";
       banner.classList.remove("hidden");
       // Still load local trained project LoRAs even while Forge boots
@@ -1784,6 +1794,10 @@ async function refreshForgeState() {
     }
   } catch (err) {
     state.forgeOnline = false;
+    if ($("forgeStatusBadgeTop")) {
+      $("forgeStatusBadgeTop").textContent = "Forge Neo Offline";
+      $("forgeStatusBadgeTop").className = "badge amber";
+    }
     badge.textContent = "Forge Neo Offline";
     badge.className = "badge amber";
     detail.textContent = err.message;
@@ -1818,6 +1832,7 @@ async function loadForgeCatalogs(currentModel) {
     api("/api/forge/samplers"),
     api("/api/forge/schedulers"),
     api("/api/forge/upscalers"),
+    loadForgeVaes(),
   ]);
 
   if (modelsRes.status === "fulfilled" && Array.isArray(modelsRes.value)) {
@@ -1944,7 +1959,20 @@ function readGeneratePayload(overrides = {}) {
     hr_scale: Number($("genHrScale").value) || 1.5,
     hr_second_pass_steps: Number($("genHrSteps").value) || 12,
     denoising_strength: Number($("genHrDenoising").value) || 0.35,
+    model_preset: state.genModelPreset || "sdxl",
   };
+  if (state.genModelPreset === "flux" && $("genDistilledCfg")) {
+    payload.distilled_cfg_scale = Number($("genDistilledCfg").value) || 3.5;
+  }
+  const overrideSettings = {};
+  const clipSkip = $("genClipSkipSelect") ? $("genClipSkipSelect").value : "auto";
+  if (clipSkip && clipSkip !== "auto") overrideSettings.CLIP_stop_at_last_layers = Number(clipSkip);
+  const vae = $("genVaeSelect") ? $("genVaeSelect").value : "Automatic";
+  if (vae && vae !== "Automatic") overrideSettings.sd_vae = vae;
+  if (Object.keys(overrideSettings).length) {
+    payload.override_settings = overrideSettings;
+    payload.override_settings_restore_afterwards = true;
+  }
   return payload;
 }
 
@@ -1955,7 +1983,7 @@ function startForgeProgressPolling() {
     try {
       const p = await api("/api/forge/progress");
       const pct = Math.round((Number(p.progress) || 0) * 100);
-      $("genProgressWrap").classList.remove("hidden");
+      $("genTopProgressWrap").classList.remove("hidden");
       $("genProgressPct").textContent = pct + "%";
       $("genProgressBar").style.width = pct + "%";
       const stepInfo = p.state && p.state.sampling_steps
@@ -1979,7 +2007,7 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
   $("genRunBtn").disabled = true;
   $("genRunBtn").textContent = labelPrefix ? labelPrefix + "…" : "Generating…";
   $("genInterruptBtn").classList.remove("hidden");
-  $("genProgressWrap").classList.remove("hidden");
+  $("genTopProgressWrap").classList.remove("hidden");
   $("genProgressText").textContent = labelPrefix || "Starting generation…";
   $("genProgressPct").textContent = "0%";
   $("genProgressBar").style.width = "0%";
@@ -2019,7 +2047,7 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
     $("genRunBtn").disabled = false;
     $("genRunBtn").textContent = "Generate";
     $("genInterruptBtn").classList.add("hidden");
-    $("genProgressWrap").classList.add("hidden");
+    $("genTopProgressWrap").classList.add("hidden");
   }
 }
 
@@ -2040,6 +2068,9 @@ function renderGenGallery() {
     const img = document.createElement("img");
     img.src = item.dataUrl;
     img.alt = "Generated seed " + item.seed;
+    img.title = "Click to view full screen";
+    imgWrap.classList.add("lightbox-clickable");
+    imgWrap.onclick = () => openLightbox("gallery", state.genGallery.indexOf(item));
     imgWrap.appendChild(img);
 
     const badge = document.createElement("span");
@@ -2188,10 +2219,15 @@ async function runEpochCompare() {
       const b64 = (res.images || [])[0];
       if (b64) {
         const card = document.createElement("div");
-        card.className = "compare-card";
+        card.className = "compare-card lightbox-clickable";
         const img = document.createElement("img");
         img.src = b64.startsWith("data:") ? b64 : "data:image/png;base64," + b64;
         img.alt = epochStem;
+        img.title = "Click to view full screen";
+        card.dataset.label = epochStem + " (w=" + weight.toFixed(2) + ", seed " + sharedSeed + ")";
+        card.dataset.seed = String(sharedSeed);
+        card._plinthParams = { ...payload, seed: sharedSeed, n_iter: 1 };
+        card.onclick = () => openLightbox("compare", Array.from(grid.querySelectorAll(".compare-card")).indexOf(card));
         const lbl = document.createElement("div");
         lbl.className = "compare-card-label";
         lbl.textContent = epochStem + " (w=" + weight.toFixed(2) + ", seed " + sharedSeed + ")";
@@ -2345,6 +2381,9 @@ function sendPngInfoToGenerate() {
   }
 
   if (p.steps != null) $("genSteps").value = String(p.steps);
+  if (p.clip_skip != null && $("genClipSkipSelect")) {
+    ensureSelectOption($("genClipSkipSelect"), String(p.clip_skip));
+  }
   if (p.cfg_scale != null) $("genCfg").value = String(p.cfg_scale);
   if (p.seed != null) $("genSeed").value = String(p.seed);
 
@@ -2555,4 +2594,215 @@ function wirePlinthEvents() {
 }
 
 document.addEventListener("DOMContentLoaded", init);
+document.addEventListener("DOMContentLoaded", initLightboxAndPresets);
 
+/* ========================================================================
+   MODEL TYPE PRESETS + CLIP SKIP + VAE (Forge Neo parity)
+   ======================================================================== */
+
+const MODEL_PRESETS = {
+  sdxl: { label: "SDXL / Pony", width: 832, height: 1152, cfg: 6.5, steps: 28, clipSkip: "2", sampler: "Euler a", scheduler: "Karras" },
+  sd15: { label: "SD 1.5", width: 512, height: 768, cfg: 7.0, steps: 25, clipSkip: "2", sampler: "Euler a", scheduler: "Automatic" },
+  flux: { label: "Flux", width: 896, height: 1152, cfg: 1.0, distilledCfg: 3.5, steps: 20, clipSkip: "auto", sampler: "Euler", scheduler: "Simple" },
+};
+
+function ensureSelectOption(selectEl, value) {
+  if (!selectEl || !value) return;
+  if (!Array.from(selectEl.options).some((o) => o.value === value)) {
+    const opt = document.createElement("option");
+    opt.value = value;
+    opt.textContent = value;
+    selectEl.appendChild(opt);
+  }
+  selectEl.value = value;
+}
+
+function applyModelPreset(presetId, announce = true) {
+  const preset = MODEL_PRESETS[presetId] || MODEL_PRESETS.sdxl;
+  state.genModelPreset = MODEL_PRESETS[presetId] ? presetId : "sdxl";
+  document.querySelectorAll("#genModelPresetPills .chip").forEach((c) => {
+    c.classList.toggle("active", c.dataset.preset === state.genModelPreset);
+  });
+  $("genWidth").value = String(preset.width);
+  $("genHeight").value = String(preset.height);
+  updateGenResPillHighlight(preset.width, preset.height);
+  $("genCfg").value = String(preset.cfg);
+  $("genSteps").value = String(preset.steps);
+  $("genClipSkipSelect").value = preset.clipSkip;
+  ensureSelectOption($("genSamplerSelect"), preset.sampler);
+  ensureSelectOption($("genSchedulerSelect"), preset.scheduler);
+  const distilledWrap = $("genDistilledCfgWrap");
+  if (distilledWrap) distilledWrap.classList.toggle("hidden", state.genModelPreset !== "flux");
+  if (state.genModelPreset === "flux" && $("genDistilledCfg")) {
+    $("genDistilledCfg").value = String(preset.distilledCfg);
+  }
+  try {
+    localStorage.setItem("plinthGenPreset", state.genModelPreset);
+  } catch {
+    // ignore storage errors
+  }
+  if (announce) showToast(preset.label + " preset applied — you can still tweak any field.");
+}
+
+async function loadForgeVaes() {
+  const sel = $("genVaeSelect");
+  if (!sel) return;
+  try {
+    const res = await api("/api/forge/vaes");
+    const prev = sel.value || "Automatic";
+    const vaes = (res && res.vaes) || [];
+    if (!vaes.length) return;
+    sel.innerHTML = "";
+    vaes.forEach((v) => {
+      const opt = document.createElement("option");
+      opt.value = v.model_name;
+      opt.textContent = v.label || v.model_name;
+      sel.appendChild(opt);
+    });
+    if (Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
+  } catch {
+    // keep Automatic / None fallback options
+  }
+}
+
+/* ========================================================================
+   FULLSCREEN IMAGE LIGHTBOX (Generate gallery + Quick Epoch Compare)
+   ======================================================================== */
+
+function collectCompareLightboxItems() {
+  return Array.from(document.querySelectorAll("#epochCompareGrid .compare-card")).map((card) => {
+    const img = card.querySelector("img");
+    return {
+      dataUrl: img ? img.src : "",
+      label: card.dataset.label || (img ? img.alt : ""),
+      seed: card.dataset.seed || "",
+      params: card._plinthParams || null,
+      source: "compare",
+    };
+  });
+}
+
+function openLightbox(source, index) {
+  const items = source === "compare"
+    ? collectCompareLightboxItems()
+    : state.genGallery.map((g) => ({
+        dataUrl: g.dataUrl,
+        label: (g.label || "Generated") + " · Seed " + g.seed + (g.isHires ? " · Hires" : ""),
+        seed: g.seed,
+        params: g.params,
+        galleryItem: g,
+        source: "gallery",
+      }));
+  if (!items.length) return;
+  state.lightbox = { items, index: Math.max(0, Math.min(index, items.length - 1)), source };
+  renderLightbox();
+  const lb = $("imageLightbox");
+  lb.classList.remove("hidden");
+  document.body.classList.add("lightbox-open");
+  $("lightboxCloseBtn").focus();
+}
+
+function closeLightbox() {
+  const lb = $("imageLightbox");
+  if (!lb || lb.classList.contains("hidden")) return;
+  lb.classList.add("hidden");
+  document.body.classList.remove("lightbox-open");
+  state.lightbox = null;
+}
+
+function stepLightbox(delta) {
+  if (!state.lightbox) return;
+  const n = state.lightbox.items.length;
+  state.lightbox.index = (state.lightbox.index + delta + n) % n;
+  renderLightbox();
+}
+
+function currentLightboxItem() {
+  return state.lightbox ? state.lightbox.items[state.lightbox.index] : null;
+}
+
+function renderLightbox() {
+  const item = currentLightboxItem();
+  if (!item) return;
+  $("lightboxImg").src = item.dataUrl;
+  $("lightboxLabel").textContent = item.label || (item.seed !== "" ? "Seed " + item.seed : "");
+  $("lightboxCounter").textContent = (state.lightbox.index + 1) + " / " + state.lightbox.items.length;
+  const dl = $("lightboxDownloadBtn");
+  dl.href = item.dataUrl;
+  dl.download = "plinth_" + (item.seed !== "" && item.seed != null ? item.seed : "image") + ".png";
+  const multi = state.lightbox.items.length > 1;
+  $("lightboxPrevBtn").classList.toggle("hidden", !multi);
+  $("lightboxNextBtn").classList.toggle("hidden", !multi);
+  $("lightboxHiresBtn").classList.toggle("hidden", !item.params);
+}
+
+async function sendLightboxToPngInfo() {
+  const item = currentLightboxItem();
+  if (!item) return;
+  try {
+    const blob = await (await fetch(item.dataUrl)).blob();
+    const file = new File([blob], "plinth_" + (item.seed || "image") + ".png", { type: blob.type || "image/png" });
+    closeLightbox();
+    setWorkspaceMode("png-info");
+    await inspectPngInfoFile(file);
+  } catch (err) {
+    showToast("Could not open image in PNG Info: " + err.message);
+  }
+}
+
+function applyLightboxHiresFix() {
+  const item = currentLightboxItem();
+  if (!item || !item.params) return;
+  const hrPayload = {
+    ...item.params,
+    n_iter: 1,
+    enable_hr: true,
+    hr_upscaler: $("genHrUpscaler").value || "Latent",
+    hr_scale: Number($("genHrScale").value) || 1.5,
+    hr_second_pass_steps: Number($("genHrSteps").value) || 12,
+    denoising_strength: Number($("genHrDenoising").value) || 0.35,
+  };
+  closeLightbox();
+  setWorkspaceMode("generate");
+  runForgeGenerate(hrPayload, "Applying Hires Fix");
+}
+
+function initLightboxAndPresets() {
+  document.querySelectorAll("#genModelPresetPills .chip").forEach((chip) => {
+    chip.onclick = () => applyModelPreset(chip.dataset.preset);
+  });
+  let savedPreset = "sdxl";
+  try {
+    savedPreset = localStorage.getItem("plinthGenPreset") || "sdxl";
+  } catch {
+    savedPreset = "sdxl";
+  }
+  applyModelPreset(savedPreset, false);
+
+  const lb = $("imageLightbox");
+  if (!lb) return;
+  $("lightboxCloseBtn").onclick = closeLightbox;
+  $("lightboxPrevBtn").onclick = (e) => { e.stopPropagation(); stepLightbox(-1); };
+  $("lightboxNextBtn").onclick = (e) => { e.stopPropagation(); stepLightbox(1); };
+  $("lightboxStage").onclick = (e) => {
+    if (e.target === $("lightboxStage")) closeLightbox();
+  };
+  lb.onclick = (e) => {
+    if (e.target === lb) closeLightbox();
+  };
+  $("lightboxPngInfoBtn").onclick = sendLightboxToPngInfo;
+  $("lightboxHiresBtn").onclick = applyLightboxHiresFix;
+  document.addEventListener("keydown", (e) => {
+    if (!state.lightbox) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeLightbox();
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      stepLightbox(-1);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      stepLightbox(1);
+    }
+  });
+}

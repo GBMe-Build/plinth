@@ -43,6 +43,7 @@ from app.services.captions import (
     apply_bulk_caption_edit,
     assemble_caption,
     caption_job_manager,
+    ensure_trigger_prefix,
     write_caption_file,
 )
 from app.services.downloader import download_manager, list_local_models
@@ -70,6 +71,7 @@ from app.services.checkpoint_sanitizer import prepare_checkpoint_for_kohya
 from app.services.training_plan import (
     DATASET_GUIDES,
     build_default_sample_prompts,
+    upgrade_legacy_sample_prompts,
     calculate_training_plan,
     evaluate_dataset_readiness,
     generate_dataset_toml,
@@ -220,6 +222,7 @@ def api_create_or_update_project(body: ProjectSetupRequest) -> dict[str, Any]:
             focus_note=project.get("focus_note", ""),
             width=project["target_width"],
             height=project["target_height"],
+            checkpoint_name=Path(project.get("base_model_path") or "").name,
         )
         project = project_store.save_project(project["slug"], project)
 
@@ -853,6 +856,7 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
             focus_note=project.get("focus_note", ""),
             width=project.get("target_width", 832),
             height=project.get("target_height", 1152),
+            checkpoint_name=Path(project.get("base_model_path") or "").name,
         )
 
     project_store.save_project(slug, project)
@@ -866,6 +870,33 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
         mixed_orientations=_has_mixed_orientations(images),
     )
 
+    # Older projects saved preview prompts without Pony score tags; add them for Pony checkpoints.
+    project["sample_prompts"] = upgrade_legacy_sample_prompts(
+        project["sample_prompts"],
+        model_family=project.get("model_family", "pony"),
+        checkpoint_name=Path(project.get("base_model_path") or "").name,
+    )
+    project_store.save_project(slug, project)
+
+    # Make sure every caption starts with "<trigger>, " so keep_tokens = 1 protects only the
+    # trigger (older Pony captions could have score tags ahead of it).
+    trigger_word = project.get("trigger_word", "ohwx")
+    normalized_count = 0
+    for img in images:
+        raw_cap = img.get("caption_raw")
+        if not raw_cap:
+            continue
+        fixed_cap = ensure_trigger_prefix(raw_cap, trigger_word)
+        if fixed_cap != raw_cap:
+            img["caption_raw"] = fixed_cap
+            normalized_count += 1
+        if img.get("cropped_filename"):
+            write_caption_file(Path(subset_dir_str), img["cropped_filename"], img["caption_raw"])
+    if normalized_count:
+        startup_caption_note = f"[Plinth] Moved the trigger word to the front of {normalized_count} caption(s)."
+    else:
+        startup_caption_note = ""
+
     sample_prompts_path = dirs["config"] / "sample_prompts.txt"
     sample_prompts_path.write_text("\n".join(project["sample_prompts"]) + "\n", encoding="utf-8")
 
@@ -876,6 +907,8 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
     # Auto-sanitize checkpoints with incompatible ".wrapped." CLIP keys
     # (e.g. RealTastic) into <checkpoint_dir>/.kohya_cache/ before Kohya starts.
     startup_messages: list[str] = []
+    if startup_caption_note:
+        startup_messages.append(startup_caption_note)
     base_model_path = (project.get("base_model_path") or "").strip()
     kohya_model_path = base_model_path
     if base_model_path:
@@ -978,10 +1011,19 @@ async def api_forge_sd_models() -> Any:
 
 
 @app.get("/api/forge/loras")
-async def api_forge_loras() -> dict[str, Any]:
-    """Return LoRAs from Forge Neo merged with locally trained Plinth project epochs."""
+async def api_forge_loras(refresh: bool = True) -> dict[str, Any]:
+    """Return LoRAs from Forge Neo merged with locally trained Plinth project epochs.
+
+    Asks Forge Neo to rescan its LoRA folders first (refresh=true, the default) so newly
+    symlinked project epoch LoRAs in /workspace/models/loras/<slug>/ are discoverable.
+    """
     forge_loras: list[dict[str, Any]] = []
     forge_online = True
+    if refresh:
+        try:
+            await forge_request("POST", "/sdapi/v1/refresh-loras", timeout=20.0)
+        except ForgeOfflineError:
+            pass
     try:
         raw = await forge_request("GET", "/sdapi/v1/loras", timeout=15.0)
         if isinstance(raw, list):
@@ -1068,6 +1110,33 @@ async def api_forge_schedulers() -> Any:
         raise _handle_forge_error(exc) from exc
 
 
+@app.get("/api/forge/vaes")
+async def api_forge_vaes(refresh: bool = False) -> dict[str, Any]:
+    """List VAEs known to Forge Neo (/sdapi/v1/sd-vae), always offering Automatic and None."""
+    vaes: list[dict[str, str]] = [
+        {"model_name": "Automatic", "label": "Automatic"},
+        {"model_name": "None", "label": "None"},
+    ]
+    online = True
+    if refresh:
+        try:
+            await forge_request("POST", "/sdapi/v1/refresh-vae", timeout=20.0)
+        except ForgeOfflineError:
+            pass
+    try:
+        raw = await forge_request("GET", "/sdapi/v1/sd-vae", timeout=15.0)
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("model_name") or item.get("name") or "").strip()
+                if name and name.lower() not in {"automatic", "none"}:
+                    vaes.append({"model_name": name, "label": name, "file_name": str(item.get("filename") or "")})
+    except ForgeOfflineError:
+        online = False
+    return {"online": online, "vaes": vaes}
+
+
 @app.get("/api/forge/upscalers")
 async def api_forge_upscalers() -> Any:
     try:
@@ -1096,8 +1165,46 @@ async def api_forge_set_options(body: ForgeOptionsRequest) -> Any:
         raise _handle_forge_error(exc) from exc
 
 
+def normalize_txt2img_overrides(payload: dict[str, Any]) -> dict[str, Any]:
+    """Clean Plinth Generate overrides before forwarding to Forge Neo txt2img.
+
+    - clip_skip ("auto" | 1 | 2) -> override_settings.CLIP_stop_at_last_layers (dropped when auto)
+    - override_settings.sd_vae "Automatic"/empty is dropped so Forge keeps its current VAE
+    - override_settings_restore_afterwards defaults to true whenever overrides are sent
+    - distilled_cfg_scale is only forwarded for Flux preset requests
+    """
+    body = dict(payload)
+    overrides = dict(body.get("override_settings") or {})
+
+    clip_skip = body.pop("clip_skip", None)
+    if clip_skip is not None and str(clip_skip).strip().lower() not in ("", "auto", "automatic"):
+        try:
+            overrides["CLIP_stop_at_last_layers"] = int(clip_skip)
+        except (TypeError, ValueError):
+            pass
+    if str(overrides.get("CLIP_stop_at_last_layers", "")).strip().lower() in ("", "auto", "automatic", "none"):
+        overrides.pop("CLIP_stop_at_last_layers", None)
+
+    vae = overrides.get("sd_vae")
+    if vae is None or str(vae).strip() == "" or str(vae).strip().lower() == "automatic":
+        overrides.pop("sd_vae", None)
+
+    preset = str(body.pop("model_preset", "") or "").lower()
+    if preset and preset != "flux":
+        body.pop("distilled_cfg_scale", None)
+
+    if overrides:
+        body["override_settings"] = overrides
+        body.setdefault("override_settings_restore_afterwards", True)
+    else:
+        body.pop("override_settings", None)
+        body.pop("override_settings_restore_afterwards", None)
+    return body
+
+
 @app.post("/api/forge/txt2img")
 async def api_forge_txt2img(payload: dict[str, Any] = Body(...)) -> Any:
+    payload = normalize_txt2img_overrides(payload)
     try:
         res = await forge_request("POST", "/sdapi/v1/txt2img", json_body=payload, timeout=300.0)
     except ForgeOfflineError as exc:
