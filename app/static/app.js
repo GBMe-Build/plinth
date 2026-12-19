@@ -30,6 +30,7 @@ const state = {
   // Forge Neo / Generate Studio state
   forgeOnline: false,
   genLoras: [],
+  genExtraModules: [],
   genGallery: [],
   genGenerating: false,
   genLastSeed: -1,
@@ -177,6 +178,9 @@ function setWorkspaceMode(mode) {
   }
   if (mode === "trainer") {
     reattachTrainingOnTrainerOpen();
+  }
+  if (mode === "merge" && typeof window.onMergeTabOpen === "function") {
+    window.onMergeTabOpen();
   }
   rememberUiLocation();
 }
@@ -2409,8 +2413,8 @@ async function refreshForgeState() {
       }
       detail.textContent = st.detail || "Forge Neo is still starting up on port 7860.";
       banner.classList.remove("hidden");
-      // Still load local trained project LoRAs even while Forge boots
-      await loadForgeLorasOnly();
+      // Still load local trained project LoRAs and local VAE/TE modules even while Forge boots
+      await Promise.all([loadForgeLorasOnly(), loadForgeExtraModules()]);
     }
   } catch (err) {
     state.forgeOnline = false;
@@ -2663,6 +2667,13 @@ function readGeneratePayload(overrides = {}) {
   if (clipSkip && clipSkip !== "auto") overrideSettings.CLIP_stop_at_last_layers = Number(clipSkip);
   const vae = $("genVaeSelect") ? $("genVaeSelect").value : "Automatic";
   if (vae && vae !== "Automatic") overrideSettings.sd_vae = vae;
+  if (Array.isArray(state.genExtraModules) && state.genExtraModules.length) {
+    const modNames = state.genExtraModules.map((m) => m.filename || m.name).filter(Boolean);
+    if (vae && vae !== "Automatic" && vae !== "None" && !modNames.includes(vae)) {
+      modNames.unshift(vae);
+    }
+    if (modNames.length) overrideSettings.forge_additional_modules = modNames;
+  }
   if (Object.keys(overrideSettings).length) {
     payload.override_settings = overrideSettings;
     payload.override_settings_restore_afterwards = true;
@@ -3774,6 +3785,87 @@ async function loadForgeVaes() {
   } catch {
     // keep Automatic / None fallback options
   }
+  await loadForgeExtraModules();
+}
+
+function renderGenActiveModules() {
+  const host = $("genActiveModules");
+  if (!host) return;
+  host.innerHTML = "";
+  (state.genExtraModules || []).forEach((m, idx) => {
+    const chip = document.createElement("div");
+    chip.className = "lora-chip";
+    const badge = document.createElement("span");
+    badge.className = "module-role-pill";
+    badge.textContent = m.role_label || m.role || "MOD";
+    const name = document.createElement("span");
+    name.textContent = m.filename || m.name;
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "lora-chip-remove";
+    rm.title = "Remove module";
+    rm.textContent = "×";
+    rm.onclick = () => {
+      state.genExtraModules.splice(idx, 1);
+      renderGenActiveModules();
+    };
+    chip.appendChild(badge);
+    chip.appendChild(name);
+    chip.appendChild(rm);
+    host.appendChild(chip);
+  });
+}
+
+async function loadForgeExtraModules() {
+  const sel = $("genExtraModuleSelect");
+  if (!sel) return;
+  try {
+    const res = await api("/api/forge/modules");
+    const mods = (res && res.modules) || [];
+    sel.innerHTML = "";
+    const def = document.createElement("option");
+    def.value = "";
+    def.textContent = mods.length
+      ? "Attach an external VAE or Text Encoder…"
+      : "No external VAEs or Text Encoders found in /workspace/models/";
+    sel.appendChild(def);
+    mods.forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = m.filename || m.name;
+      opt.dataset.role = m.role || "unknown";
+      opt.dataset.roleLabel = m.role_label || m.role || "Module";
+      opt.dataset.path = m.path || "";
+      opt.textContent = "[" + (m.role_label || m.role || "MOD") + "] " + (m.filename || m.name);
+      sel.appendChild(opt);
+    });
+  } catch {
+    // ignore offline errors
+  }
+  const addBtn = $("genAddModuleBtn");
+  if (addBtn && !addBtn.dataset.wired) {
+    addBtn.dataset.wired = "1";
+    addBtn.onclick = () => {
+      const opt = sel.options[sel.selectedIndex];
+      if (!opt || !opt.value) return;
+      const role = opt.dataset.role || "unknown";
+      // Enforce at most 1 VAE, 1 CLIP-L (te1), 1 CLIP-G (te2)
+      if (role === "vae" || role === "te1" || role === "te2") {
+        state.genExtraModules = (state.genExtraModules || []).filter((x) => x.role !== role);
+      } else if ((state.genExtraModules || []).some((x) => x.filename === opt.value)) {
+        return;
+      }
+      state.genExtraModules.push({
+        filename: opt.value,
+        name: opt.value,
+        path: opt.dataset.path || "",
+        role,
+        role_label: opt.dataset.roleLabel || role,
+      });
+      sel.value = "";
+      renderGenActiveModules();
+    };
+  }
+  renderGenActiveModules();
 }
 
 /* ========================================================================

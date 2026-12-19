@@ -62,7 +62,7 @@ def test_runpod_shell_scripts_syntax_and_flags() -> None:
 
     start_text = start_sh.read_text(encoding="utf-8")
     assert 'tee -a "$LOG_DIR/forge-neo.log"' in start_text
-    assert "https://github.com/GBMe-Build/sdxl-lora-studio.git" in start_text
+    assert "https://github.com/GBMe-Build/plinth.git" in start_text
 
 
 # ---------------------------------------------------------------------------

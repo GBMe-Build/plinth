@@ -23,7 +23,7 @@ Create a new RunPod Pod Template with these exact settings:
 | **Container Disk** | `50 GB` (or `100 GB` if not using a pod volume) |
 | **Volume Disk** | `100 GB` mounted at `/workspace` |
 | **Expose HTTP Ports** | `8080, 7860` |
-| **Docker Command** | `bash -c "git clone --depth 1 https://github.com/GBMe-Build/sdxl-lora-studio.git /workspace/sdxl-lora-studio 2>/dev/null || git -C /workspace/sdxl-lora-studio pull --ff-only; bash /workspace/sdxl-lora-studio/runpod/start.sh"` |
+| **Docker Command** | `bash -c "git clone --depth 1 https://github.com/GBMe-Build/plinth.git /workspace/sdxl-lora-studio 2>/dev/null || git -C /workspace/sdxl-lora-studio pull --ff-only; bash /workspace/sdxl-lora-studio/runpod/start.sh"` |
 
 Once the pod boots:
 1. Open **HTTP Service Port `8080`** for **Plinth** (ready in ~15–30 seconds).

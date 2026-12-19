@@ -73,6 +73,7 @@ from app.services.png_info import (
     parse_a1111_parameters,
 )
 from app.services.trainer import detect_kohya_environment, training_runner
+from app.routes_merge import record_generate_active_state, router as merge_router
 from app.services.checkpoint_sanitizer import prepare_checkpoint_for_kohya
 from app.services.training_plan import (
     DATASET_GUIDES,
@@ -89,6 +90,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 app = FastAPI(title=APP_TITLE, version=APP_VERSION)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.include_router(merge_router)
 
 
 def _require_project(slug: str) -> dict[str, Any]:
@@ -1241,6 +1243,7 @@ async def api_forge_set_options(body: ForgeOptionsRequest) -> Any:
     payload: dict[str, Any] = dict(body.extra)
     if body.sd_model_checkpoint is not None:
         payload["sd_model_checkpoint"] = body.sd_model_checkpoint
+        record_generate_active_state(checkpoint=body.sd_model_checkpoint)
     try:
         res = await forge_request("POST", "/sdapi/v1/options", json_body=payload, timeout=120.0)
         return {"ok": True, "result": res}
@@ -1277,6 +1280,18 @@ def normalize_txt2img_overrides(payload: dict[str, Any]) -> dict[str, Any]:
     vae = overrides.get("sd_vae")
     if vae is None or str(vae).strip() == "" or str(vae).strip().lower() == "automatic":
         overrides.pop("sd_vae", None)
+
+    add_mods = overrides.get("forge_additional_modules")
+    if isinstance(add_mods, str):
+        add_mods = [add_mods] if add_mods.strip() else []
+    if isinstance(add_mods, list):
+        cleaned_mods = [str(m).strip() for m in add_mods if str(m).strip() and str(m).strip().lower() not in {"automatic", "none"}]
+        if cleaned_mods:
+            overrides["forge_additional_modules"] = cleaned_mods
+        else:
+            overrides.pop("forge_additional_modules", None)
+    elif "forge_additional_modules" in overrides:
+        overrides.pop("forge_additional_modules", None)
 
     # Forge Neo crashes in the Hires Fix pass ("'NoneType' object is not iterable") when
     # enable_hr is true and hr_additional_modules is missing/None. "Use same choices" keeps
@@ -1330,6 +1345,11 @@ def normalize_txt2img_overrides(payload: dict[str, Any]) -> dict[str, Any]:
 @app.post("/api/forge/txt2img")
 async def api_forge_txt2img(payload: dict[str, Any] = Body(...)) -> Any:
     payload = normalize_txt2img_overrides(payload)
+    ov = payload.get("override_settings") or {}
+    active_mods = list(ov.get("forge_additional_modules") or [])
+    if ov.get("sd_vae") and ov["sd_vae"] not in active_mods and str(ov["sd_vae"]).lower() not in {"automatic", "none"}:
+        active_mods.insert(0, str(ov["sd_vae"]))
+    record_generate_active_state(modules=active_mods)
     try:
         res = await forge_request("POST", "/sdapi/v1/txt2img", json_body=payload, timeout=300.0)
     except ForgeOfflineError as exc:
