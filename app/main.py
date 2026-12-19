@@ -49,6 +49,7 @@ from app.services.imaging import (
     snap_to_64,
 )
 from app.services.trainer import detect_kohya_environment, training_runner
+from app.services.checkpoint_sanitizer import prepare_checkpoint_for_kohya
 from app.services.training_plan import (
     DATASET_GUIDES,
     build_default_sample_prompts,
@@ -713,6 +714,16 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
     dataset_toml = generate_dataset_toml(project, Path(subset_dir_str), plan)
     dataset_toml_path.write_text(dataset_toml, encoding="utf-8")
 
+    # Auto-sanitize checkpoints with incompatible ".wrapped." CLIP keys
+    # (e.g. RealTastic) into <checkpoint_dir>/.kohya_cache/ before Kohya starts.
+    startup_messages: list[str] = []
+    base_model_path = (project.get("base_model_path") or "").strip()
+    kohya_model_path = base_model_path
+    if base_model_path:
+        kohya_model_path = str(
+            prepare_checkpoint_for_kohya(base_model_path, log=startup_messages.append)
+        )
+
     training_toml_path = dirs["config"] / "training_config.toml"
     training_toml = generate_training_toml(
         project=project,
@@ -720,6 +731,7 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
         dataset_toml_path=dataset_toml_path,
         output_dir=dirs["output"],
         sample_prompts_path=sample_prompts_path if project["sample_prompts"] else None,
+        pretrained_model_override=kohya_model_path or None,
     )
     training_toml_path.write_text(training_toml, encoding="utf-8")
 
@@ -729,6 +741,7 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
             training_toml_path=training_toml_path,
             plan=plan,
             dry_run=body.dry_run,
+            startup_messages=startup_messages,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

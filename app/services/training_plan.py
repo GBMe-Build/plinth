@@ -412,10 +412,11 @@ def generate_training_toml(
     dataset_toml_path: Path,
     output_dir: Path,
     sample_prompts_path: Optional[Path] = None,
+    pretrained_model_override: Optional[str] = None,
 ) -> str:
     """Generate a valid Kohya_ss training_config.toml for sdxl_train_network.py."""
     slug = project["slug"]
-    base_model = project.get("base_model_path", "")
+    base_model = pretrained_model_override or project.get("base_model_path", "")
     vae_mode = project.get("vae_mode", "baked")
     vae_path = (project.get("vae_path") or "").strip()
 
@@ -448,7 +449,6 @@ def generate_training_toml(
         "max_data_loader_n_workers = 2",
         "persistent_data_loader_workers = true",
         "seed = 42",
-        "clip_skip = 1",
     ]
 
     if vae_mode != "baked" and vae_path:

@@ -34,7 +34,14 @@ uv pip install --python "$STUDIO_DIR/.venv/bin/python" -r "$STUDIO_DIR/requireme
 # Ensure bitsandbytes & transformers are available in Kohya venv for 4-bit local JoyCaption Beta One
 for kohya_py in /venv/bin/python /venvs/kohya_ss/bin/python; do
   if [ -x "$kohya_py" ]; then
-    "$kohya_py" -c "import bitsandbytes" 2>/dev/null || uv pip install --python "$kohya_py" bitsandbytes accelerate transformers || true
+    # Only add bitsandbytes if missing; never upgrade/downgrade Kohya's pinned
+    # transformers / accelerate.
+    if ! "$kohya_py" -c "import bitsandbytes" 2>/dev/null; then
+      uv pip install --python "$kohya_py" bitsandbytes || true
+      for pkg in transformers accelerate; do
+        "$kohya_py" -c "import $pkg" 2>/dev/null || uv pip install --python "$kohya_py" "$pkg" || true
+      done
+    fi
     break
   fi
 done

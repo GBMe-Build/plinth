@@ -188,6 +188,7 @@ class TrainingRunner:
         training_toml_path: Path,
         plan: dict[str, Any],
         dry_run: bool = False,
+        startup_messages: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         with self._lock:
             if slug in self._procs and self._procs[slug].poll() is None:
@@ -228,6 +229,8 @@ class TrainingRunner:
             self._states[slug] = initial_state
             self._logs[slug] = deque(maxlen=400)
             self._logs[slug].append(f"$ {' '.join(cmd)}")
+            for msg in startup_messages or []:
+                self._logs[slug].append(msg)
 
         if dry_run:
             self._logs[slug].append("Dry run completed — configuration files generated and validated.")
