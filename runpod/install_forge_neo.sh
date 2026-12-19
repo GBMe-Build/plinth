@@ -22,16 +22,19 @@ fi
 
 cd "$FORGE_DIR"
 
+# Override container-level UV_PYTHON_DOWNLOADS=never so uv can fetch Python 3.13
+export UV_PYTHON_DOWNLOADS=automatic
+
 if [ ! -d "$FORGE_DIR/.venv" ] || [ ! -x "$FORGE_DIR/.venv/bin/python" ]; then
   echo "[Forge Neo] Creating isolated Python 3.13 uv virtual environment (with pip seeded)..."
   rm -rf "$FORGE_DIR/.venv"
-  uv venv --seed --python 3.13 "$FORGE_DIR/.venv"
+  uv venv --seed --python 3.13 --python-downloads automatic "$FORGE_DIR/.venv"
 elif ! "$FORGE_DIR/.venv/bin/python" -m pip --version >/dev/null 2>&1; then
   echo "[Forge Neo] Existing venv is missing pip; seeding pip automatically..."
   if ! uv pip install --python "$FORGE_DIR/.venv/bin/python" pip; then
     echo "[Forge Neo] Recreating Python 3.13 venv with --seed..."
     rm -rf "$FORGE_DIR/.venv"
-    uv venv --seed --python 3.13 "$FORGE_DIR/.venv"
+    uv venv --seed --python 3.13 --python-downloads automatic "$FORGE_DIR/.venv"
   fi
 fi
 
