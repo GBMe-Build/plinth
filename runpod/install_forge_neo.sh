@@ -106,5 +106,4 @@ exec "$FORGE_DIR/.venv/bin/python" launch.py \
   --port 7860 \
   --enable-insecure-extension-access \
   --skip-python-version-check \
-  --no-download-sd-model \
   --cuda-malloc
