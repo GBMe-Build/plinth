@@ -246,11 +246,171 @@ def compute_sha256(path: Path, cancel_event: Optional[threading.Event] = None) -
         while True:
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Cancelled during SHA256 verification")
-            buf = fh.read(1024 * 1024)
+            buf = fh.read(SHA256_CHUNK_BYTES)
             if not buf:
                 break
             h.update(buf)
     return h.hexdigest().lower()
+
+
+# ----------------------------------------------------------------------
+# HIGH-SPEED MULTI-CONNECTION DOWNLOAD HELPERS
+# ----------------------------------------------------------------------
+
+DOWNLOAD_CHUNK_BYTES = 4 * 1024 * 1024
+SHA256_CHUNK_BYTES = 8 * 1024 * 1024
+PARALLEL_CONNECTIONS = 8
+PARALLEL_MIN_BYTES = 8 * 1024 * 1024
+PARALLEL_MIN_SEGMENT_BYTES = 1 * 1024 * 1024
+PARALLEL_STATE_SUFFIX = ".plinth-ranges.json"
+ARIA2_CONTROL_SUFFIX = ".aria2"
+PROGRESS_REPORT_INTERVAL = 0.25
+
+_ARIA2_PROGRESS_RE = re.compile(
+    r"\[#[0-9a-fA-F]+\s+([0-9.]+)([KMGT]?)i?B/([0-9.]+)([KMGT]?)i?B\((\d+)%\)"
+)
+_SIZE_UNITS = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
+
+
+class _ParallelUnsupported(RuntimeError):
+    """Raised when the server cannot serve byte ranges -> fall back to single stream."""
+
+
+def _aria2_control_path(part_path: Path) -> Path:
+    return Path(f"{part_path}{ARIA2_CONTROL_SUFFIX}")
+
+
+def _parallel_state_path(part_path: Path) -> Path:
+    return Path(f"{part_path}{PARALLEL_STATE_SUFFIX}")
+
+
+def _unlink_quiet(path: Path) -> None:
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def cleanup_download_sidecars(part_path: Path) -> None:
+    """Remove aria2 control file and Plinth parallel-range state for a .part file."""
+    _unlink_quiet(_aria2_control_path(part_path))
+    _unlink_quiet(_parallel_state_path(part_path))
+
+
+def build_aria2_command(
+    aria2_bin: str,
+    final_url: str,
+    dest_dir: Path,
+    part_name: str,
+    api_key: Optional[str] = None,
+) -> list[str]:
+    """Build the 8-connection aria2c command.
+
+    The CivitAI Authorization header is added ONLY when the resolved final URL is on an
+    official CivitAI host. Cross-host presigned CDN URLs (R2/S3/Cloudflare) never get it.
+    """
+    cmd = [
+        aria2_bin,
+        "-x", str(PARALLEL_CONNECTIONS),
+        "-s", str(PARALLEL_CONNECTIONS),
+        "-k", "4M",
+        "--continue=true",
+        "--file-allocation=none",
+        "--allow-overwrite=true",
+        "--auto-file-renaming=false",
+        "--max-tries=5",
+        "--retry-wait=2",
+        "--summary-interval=1",
+        "--console-log-level=warn",
+        "--enable-color=false",
+        f"--user-agent={USER_AGENT}",
+        f"--dir={dest_dir}",
+        f"--out={part_name}",
+    ]
+    if api_key and _is_civitai_auth_host(final_url):
+        cmd.append(f"--header=Authorization: Bearer {api_key}")
+    cmd.append("--")
+    cmd.append(final_url)
+    return cmd
+
+
+def parse_aria2_progress(text: str) -> Optional[tuple[int, int]]:
+    """Parse the LAST aria2 readout -> (downloaded_bytes, total_bytes)."""
+    matches = list(_ARIA2_PROGRESS_RE.finditer(text or ""))
+    if not matches:
+        return None
+    m = matches[-1]
+    try:
+        done = int(float(m.group(1)) * _SIZE_UNITS.get(m.group(2).upper(), 1))
+        total = int(float(m.group(3)) * _SIZE_UNITS.get(m.group(4).upper(), 1))
+    except ValueError:
+        return None
+    return done, total
+
+
+def _parse_content_range_total(value: Optional[str]) -> int:
+    if not value:
+        return 0
+    m = re.search(r"/\s*(\d+)\s*$", value)
+    return int(m.group(1)) if m else 0
+
+
+def _parse_content_range_start(value: Optional[str]) -> Optional[int]:
+    if not value:
+        return None
+    m = re.search(r"bytes\s+(\d+)\s*-", value, re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+
+def split_byte_ranges(start: int, end: int, segments: int = PARALLEL_CONNECTIONS) -> list[tuple[int, int]]:
+    """Split inclusive byte range [start, end] into up to `segments` contiguous pieces."""
+    length = end - start + 1
+    if length <= 0:
+        return []
+    n = max(1, min(segments, length // PARALLEL_MIN_SEGMENT_BYTES or 1))
+    base = length // n
+    out: list[tuple[int, int]] = []
+    cur = start
+    for i in range(n):
+        seg_len = base + (1 if i < (length % n) else 0)
+        out.append((cur, cur + seg_len - 1))
+        cur += seg_len
+    return out
+
+
+def _load_parallel_state(part_path: Path) -> Optional[dict[str, Any]]:
+    sp = _parallel_state_path(part_path)
+    if not sp.exists() or not part_path.exists():
+        return None
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("segments"), list) and int(data.get("total") or 0) > 0:
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _save_parallel_state(part_path: Path, state: dict[str, Any]) -> None:
+    sp = _parallel_state_path(part_path)
+    tmp = Path(f"{sp}.tmp")
+    try:
+        tmp.write_text(json.dumps(state), encoding="utf-8")
+        tmp.replace(sp)
+    except OSError:
+        pass
+
+
+def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
+    view = memoryview(data)
+    while view:
+        n = os.pwrite(fd, view, offset)
+        if n <= 0:
+            raise OSError("pwrite wrote 0 bytes")
+        offset += n
+        view = view[n:]
+
 
 
 def _trigger_forge_refresh(category: str) -> None:
@@ -262,7 +422,7 @@ def _trigger_forge_refresh(category: str) -> None:
     elif category in ("vae", "text_encoder"):
         endpoints = ["/sdapi/v1/refresh-vae", "/sdapi/v1/refresh-checkpoints"]
     try:
-        with httpx.Client(timeout=4.0) as client:
+        with httpx.Client(timeout=20.0) as client:
             for ep in endpoints:
                 try:
                     client.post(f"{base_url}{ep}")
@@ -483,6 +643,7 @@ class ModelManager:
                     part_path.unlink()
                 except OSError:
                     pass
+                cleanup_download_sidecars(part_path)
                 job["downloaded_bytes"] = 0
                 job["percent"] = 0.0
             self._persist_state_locked()
@@ -597,12 +758,48 @@ class ModelManager:
         dest_dir = get_category_dir(cat)
         filename = job["filename"]
         part_path = Path(job["part_path"])
-        existing_bytes = part_path.stat().st_size if part_path.exists() else 0
 
         self._update_job(job_id, persist=True, status="downloading", error=None, needs_api_key=False)
 
+        # Resume of a segmented partial (aria2 control file or parallel-range state):
+        # the .part size is NOT a contiguous prefix, so never resume it with a sequential Range GET.
+        aria2_resume = _aria2_control_path(part_path).exists() and part_path.exists()
+        resume_state = _load_parallel_state(part_path)
+        if aria2_resume or resume_state:
+            target = self._resolve_download_target(
+                job_id, start_url, cancel_ev, filename, part_path, dest_dir, cat
+            )
+            filename = target["filename"]
+            part_path = target["part_path"]
+            total_bytes = target["total_bytes"] or int(job.get("total_bytes") or 0)
+            if resume_state and total_bytes and int(resume_state.get("total") or 0) != total_bytes:
+                resume_state = None
+                _unlink_quiet(part_path)
+                cleanup_download_sidecars(part_path)
+            if total_bytes >= PARALLEL_MIN_BYTES and (target["accept_ranges"] or aria2_resume):
+                self._check_disk_space(dest_dir, total_bytes)
+                ok = self._accelerated_download(
+                    job_id,
+                    target["final_url"],
+                    part_path,
+                    dest_dir,
+                    total_bytes,
+                    cancel_ev,
+                    prefix_bytes=0,
+                    resume_state=resume_state,
+                    aria2_resume=aria2_resume,
+                )
+                if ok:
+                    self._finalize_download(job_id, part_path, dest_dir, filename, cat, cancel_ev)
+                    return
+            else:
+                _unlink_quiet(part_path)
+                cleanup_download_sidecars(part_path)
+
+        existing_bytes = part_path.stat().st_size if part_path.exists() else 0
         api_key = session_secrets.get_civitai_key()
         current_url = start_url
+        force_single = False
 
         with self._make_client() as client:
             # Manual redirect loop so we NEVER leak Authorization to cross-host CDNs
@@ -616,6 +813,7 @@ class ModelManager:
                 if existing_bytes > 0:
                     headers["Range"] = f"bytes={existing_bytes}-"
 
+                switch: Optional[dict[str, Any]] = None
                 with client.stream("GET", current_url, headers=headers) as resp:
                     if resp.status_code in (301, 302, 303, 307, 308):
                         location = resp.headers.get("location")
@@ -641,10 +839,7 @@ class ModelManager:
 
                     if resp.status_code == 416 and existing_bytes > 0:
                         # Range not satisfiable -> remove stale .part and restart from 0
-                        try:
-                            part_path.unlink()
-                        except OSError:
-                            pass
+                        _unlink_quiet(part_path)
                         existing_bytes = 0
                         continue
 
@@ -660,30 +855,22 @@ class ModelManager:
 
                     # Refine filename from Content-Disposition if default placeholder was used
                     cd_name = parse_content_disposition_filename(resp.headers.get("content-disposition"))
-                    if cd_name and filename.startswith("civitai_"):
-                        try:
-                            refined = sanitize_model_filename(cd_name, fallback_name=filename, category=cat)
-                            if refined != filename:
-                                new_part = dest_dir / f".{refined}.part"
-                                if part_path.exists() and not new_part.exists():
-                                    part_path.replace(new_part)
-                                filename = refined
-                                part_path = new_part
-                                self._update_job(
-                                    job_id,
-                                    filename=filename,
-                                    part_path=str(part_path),
-                                    final_path=str(dest_dir / filename),
-                                )
-                        except ValueError as exc:
-                            raise _FatalDownloadError(str(exc)) from exc
+                    filename, part_path = self._refine_part_filename(
+                        job_id, cd_name, filename, part_path, dest_dir, cat
+                    )
+                    if existing_bytes > 0 and not part_path.exists():
+                        existing_bytes = 0
 
                     # Determine total size & resume mode
                     is_partial = resp.status_code == 206 and existing_bytes > 0
                     content_len_hdr = resp.headers.get("content-length")
                     content_len = int(content_len_hdr) if (content_len_hdr and content_len_hdr.isdigit()) else 0
+                    if existing_bytes > 0 and resp.status_code == 200:
+                        # Server ignored Range -> restart from scratch
+                        existing_bytes = 0
                     if is_partial:
-                        total_bytes = existing_bytes + content_len if content_len > 0 else job.get("total_bytes", 0)
+                        cr_total = _parse_content_range_total(resp.headers.get("content-range"))
+                        total_bytes = cr_total or (existing_bytes + content_len if content_len > 0 else job.get("total_bytes", 0))
                         downloaded = existing_bytes
                         open_mode = "ab"
                     else:
@@ -693,154 +880,707 @@ class ModelManager:
 
                     # Disk space check against remaining bytes
                     remaining = max(0, total_bytes - downloaded) if total_bytes > 0 else 0
-                    free_bytes = shutil.disk_usage(dest_dir).free
-                    if remaining > 0 and free_bytes < (remaining + self._disk_headroom_bytes):
-                        raise _FatalDownloadError(
-                            f"Insufficient disk space: need {(remaining + self._disk_headroom_bytes) / (1024**3):.2f} GB "
-                            f"(including headroom), only {free_bytes / (1024**3):.2f} GB free."
+                    self._check_disk_space(dest_dir, remaining)
+
+                    accept_ranges = (
+                        resp.status_code == 206
+                        or (resp.headers.get("accept-ranges") or "").strip().lower() == "bytes"
+                    )
+                    if not force_single and total_bytes >= PARALLEL_MIN_BYTES and accept_ranges and (total_bytes - downloaded) >= PARALLEL_MIN_BYTES:
+                        # Large file + Range support -> hand off to multi-connection download.
+                        # Close this stream without reading the body (no double download).
+                        switch = {
+                            "final_url": current_url,
+                            "prefix": downloaded,
+                        }
+                    else:
+                        self._update_job(
+                            job_id,
+                            downloaded_bytes=downloaded,
+                            total_bytes=total_bytes,
+                            percent=round((downloaded / total_bytes) * 100.0, 2) if total_bytes > 0 else 0.0,
                         )
 
-                    self._update_job(
+                        t_start = time.monotonic()
+                        bytes_since_start = 0
+                        last_report = t_start
+                        checked_magic = is_partial
+
+                        with part_path.open(open_mode) as fh:
+                            for chunk in resp.iter_bytes(chunk_size=DOWNLOAD_CHUNK_BYTES):
+                                if cancel_ev.is_set():
+                                    raise InterruptedError("Cancelled")
+                                if not chunk:
+                                    continue
+                                if not checked_magic:
+                                    checked_magic = True
+                                    if _looks_like_html_or_json(chunk):
+                                        fh.close()
+                                        _unlink_quiet(part_path)
+                                        raise _FatalDownloadError(
+                                            "Downloaded payload starts with HTML/JSON instead of model weights "
+                                            "(possible CivitAI login wall). Partial file removed."
+                                        )
+                                fh.write(chunk)
+                                downloaded += len(chunk)
+                                bytes_since_start += len(chunk)
+
+                                now_m = time.monotonic()
+                                if (now_m - last_report) >= PROGRESS_REPORT_INTERVAL or (total_bytes > 0 and downloaded >= total_bytes):
+                                    elapsed = max(0.001, now_m - t_start)
+                                    speed_bps = bytes_since_start / elapsed
+                                    speed_mbps = round(speed_bps / (1024 * 1024), 2)
+                                    eta = (
+                                        round(max(0, total_bytes - downloaded) / speed_bps, 1)
+                                        if (total_bytes > 0 and speed_bps > 0)
+                                        else None
+                                    )
+                                    pct = round((downloaded / total_bytes) * 100.0, 2) if total_bytes > 0 else 0.0
+                                    self._update_job(
+                                        job_id,
+                                        downloaded_bytes=downloaded,
+                                        total_bytes=total_bytes,
+                                        percent=min(pct, 99.9) if pct >= 100 else pct,
+                                        speed_mbps=speed_mbps,
+                                        eta_seconds=eta,
+                                    )
+                                    last_report = now_m
+
+                        self._finalize_download(job_id, part_path, dest_dir, filename, cat, cancel_ev)
+                        return
+
+                if switch is not None:
+                    prefix = int(switch["prefix"])
+                    # Validate magic bytes of a fresh download before committing to multi-connection
+                    if prefix == 0:
+                        self._probe_magic(switch["final_url"], cancel_ev)
+                    elif not part_path.exists():
+                        prefix = 0
+                    ok = self._accelerated_download(
                         job_id,
-                        downloaded_bytes=downloaded,
-                        total_bytes=total_bytes,
-                        percent=round((downloaded / total_bytes) * 100.0, 2) if total_bytes > 0 else 0.0,
+                        switch["final_url"],
+                        part_path,
+                        dest_dir,
+                        total_bytes,
+                        cancel_ev,
+                        prefix_bytes=prefix,
+                        resume_state=None,
+                        aria2_resume=False,
+                    )
+                    if ok:
+                        self._finalize_download(job_id, part_path, dest_dir, filename, cat, cancel_ev)
+                        return
+                    # Parallel unsupported -> restart sequential single stream from scratch
+                    force_single = True
+                    existing_bytes = 0
+                    continue
+
+        raise _FatalDownloadError("Too many redirects while downloading.")
+
+    def _probe_magic(self, final_url: str, cancel_ev: threading.Event) -> None:
+        """Fetch the first bytes of the resolved URL and reject HTML/JSON login walls."""
+        if cancel_ev.is_set():
+            raise InterruptedError("Cancelled")
+        api_key = session_secrets.get_civitai_key()
+        headers = {"User-Agent": USER_AGENT, "Range": "bytes=0-63"}
+        if api_key and _is_civitai_auth_host(final_url):
+            headers["Authorization"] = f"Bearer {api_key}"
+        with self._make_client() as client:
+            with client.stream("GET", final_url, headers=headers) as resp:
+                if resp.status_code in (401, 403):
+                    raise _AuthRequiredError(
+                        f"Download host denied access (HTTP {resp.status_code}).",
+                        needs_api_key=not api_key,
+                    )
+                if resp.status_code not in (200, 206):
+                    return
+                ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                if any(ctype.startswith(blocked) for blocked in _BLOCKED_CONTENT_TYPES):
+                    raise _FatalDownloadError(
+                        f"Server returned {ctype!r} instead of a model binary "
+                        "(possible CivitAI login wall or error page). Nothing was saved."
+                    )
+                first = b""
+                for chunk in resp.iter_bytes(chunk_size=64):
+                    first += chunk
+                    if len(first) >= 64:
+                        break
+                if _looks_like_html_or_json(first):
+                    raise _FatalDownloadError(
+                        "Downloaded payload starts with HTML/JSON instead of model weights "
+                        "(possible CivitAI login wall). Nothing was saved."
                     )
 
-                    t_start = time.monotonic()
-                    bytes_since_start = 0
-                    last_report = t_start
-                    checked_magic = is_partial
+    # ------------------------------------------------------------------
+    # MULTI-CONNECTION DOWNLOAD PATHS (aria2c / 8-thread Range)
+    # ------------------------------------------------------------------
 
-                    with part_path.open(open_mode) as fh:
-                        for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
-                            if cancel_ev.is_set():
-                                raise InterruptedError("Cancelled")
-                            if not chunk:
-                                continue
-                            if not checked_magic:
-                                checked_magic = True
-                                if _looks_like_html_or_json(chunk):
-                                    fh.close()
-                                    try:
-                                        part_path.unlink()
-                                    except OSError:
-                                        pass
-                                    raise _FatalDownloadError(
-                                        "Downloaded payload starts with HTML/JSON instead of model weights "
-                                        "(possible CivitAI login wall). Partial file removed."
-                                    )
-                            fh.write(chunk)
-                            downloaded += len(chunk)
-                            bytes_since_start += len(chunk)
+    def _aria2_available(self) -> Optional[str]:
+        """Return aria2c path when usable. Mocked HTTP clients (tests) keep the Python path."""
+        if self._http_client_factory is not None:
+            return None
+        if os.environ.get("PLINTH_DISABLE_ARIA2", "").strip().lower() in ("1", "true", "yes"):
+            return None
+        return shutil.which("aria2c")
 
-                            now_m = time.monotonic()
-                            if (now_m - last_report) >= 0.25 or (total_bytes > 0 and downloaded >= total_bytes):
-                                elapsed = max(0.001, now_m - t_start)
-                                speed_bps = bytes_since_start / elapsed
-                                speed_mbps = round(speed_bps / (1024 * 1024), 2)
-                                eta = (
-                                    round(max(0, total_bytes - downloaded) / speed_bps, 1)
-                                    if (total_bytes > 0 and speed_bps > 0)
-                                    else None
-                                )
-                                pct = round((downloaded / total_bytes) * 100.0, 2) if total_bytes > 0 else 0.0
-                                self._update_job(
-                                    job_id,
-                                    downloaded_bytes=downloaded,
-                                    total_bytes=total_bytes,
-                                    percent=min(pct, 99.9) if pct >= 100 else pct,
-                                    speed_mbps=speed_mbps,
-                                    eta_seconds=eta,
-                                )
-                                last_report = now_m
-
-                    # Stream finished -> verify & finalize
-                    self._update_job(job_id, status="verifying", speed_mbps=0.0, eta_seconds=0.0)
-
-                    if filename.lower().endswith(".safetensors"):
-                        ok_st, err_st = validate_safetensors_file(part_path)
-                        if not ok_st:
+    def _refine_part_filename(
+        self,
+        job_id: str,
+        cd_name: Optional[str],
+        filename: str,
+        part_path: Path,
+        dest_dir: Path,
+        cat: str,
+    ) -> tuple[str, Path]:
+        if cd_name and filename.startswith("civitai_"):
+            try:
+                refined = sanitize_model_filename(cd_name, fallback_name=filename, category=cat)
+            except ValueError as exc:
+                raise _FatalDownloadError(str(exc)) from exc
+            if refined != filename:
+                new_part = dest_dir / f".{refined}.part"
+                if not new_part.exists():
+                    for src, dst in (
+                        (part_path, new_part),
+                        (_aria2_control_path(part_path), _aria2_control_path(new_part)),
+                        (_parallel_state_path(part_path), _parallel_state_path(new_part)),
+                    ):
+                        if src.exists():
                             try:
-                                part_path.unlink()
+                                src.replace(dst)
                             except OSError:
                                 pass
-                            raise _FatalDownloadError(err_st)
-
-                    actual_sha = compute_sha256(part_path, cancel_event=cancel_ev)
-                    expected_sha = (job.get("expected_sha256") or "").strip().lower()
-                    if expected_sha and actual_sha != expected_sha:
-                        try:
-                            part_path.unlink()
-                        except OSError:
-                            pass
-                        raise _FatalDownloadError(
-                            f"SHA256 checksum mismatch (expected {expected_sha[:12]}…, got {actual_sha[:12]}…). "
-                            "Corrupted partial file removed."
-                        )
-
-                    # Collision-safe final path
-                    final_path = dest_dir / filename
-                    if final_path.exists():
-                        stem = final_path.stem
-                        ext = final_path.suffix
-                        idx = 1
-                        while final_path.exists():
-                            final_path = dest_dir / f"{stem}_{idx}{ext}"
-                            idx += 1
-                        filename = final_path.name
-
-                    os.replace(part_path, final_path)
-
-                    # Cache preview thumbnail (best-effort)
-                    preview_filename = ""
-                    preview_url = (job.get("preview_url") or "").strip()
-                    if preview_url:
-                        saved_prev = fetch_and_cache_thumbnail(
-                            preview_url,
-                            dest_path=Path(f"{final_path}.preview.jpg"),
-                        )
-                        if saved_prev:
-                            preview_filename = saved_prev.name
-
-                    # Save sidecar metadata
-                    sidecar_data = {
-                        "model_name": job.get("model_name") or final_path.stem,
-                        "version_name": job.get("version_name") or "",
-                        "civitai_model_id": job.get("civitai_model_id"),
-                        "civitai_version_id": job.get("version_id") or "",
-                        "civitai_file_id": job.get("file_id") or "",
-                        "civitai_url": job.get("civitai_url") or "",
-                        "base_model": job.get("base_model") or "",
-                        "category": cat,
-                        "trigger_words": job.get("trigger_words") or [],
-                        "recommended_weight": job.get("recommended_weight"),
-                        "notes": "",
-                        "sha256": actual_sha,
-                        "preview_file": preview_filename,
-                        "downloaded_at": _now_iso(),
-                    }
-                    write_sidecar(final_path, sidecar_data)
-
-                    final_size = final_path.stat().st_size
+                    filename = refined
+                    part_path = new_part
                     self._update_job(
                         job_id,
-                        persist=True,
-                        status="completed",
                         filename=filename,
-                        final_path=str(final_path),
-                        downloaded_bytes=final_size,
-                        total_bytes=final_size,
-                        percent=100.0,
-                        speed_mbps=0.0,
-                        eta_seconds=0.0,
-                        sha256=actual_sha,
-                        error=None,
+                        part_path=str(part_path),
+                        final_path=str(dest_dir / filename),
+                    )
+        return filename, part_path
+
+    def _check_disk_space(self, dest_dir: Path, remaining: int) -> None:
+        if remaining <= 0:
+            return
+        free_bytes = shutil.disk_usage(dest_dir).free
+        if free_bytes < (remaining + self._disk_headroom_bytes):
+            raise _FatalDownloadError(
+                f"Insufficient disk space: need {(remaining + self._disk_headroom_bytes) / (1024**3):.2f} GB "
+                f"(including headroom), only {free_bytes / (1024**3):.2f} GB free."
+            )
+
+    def _resolve_download_target(
+        self,
+        job_id: str,
+        start_url: str,
+        cancel_ev: threading.Event,
+        filename: str,
+        part_path: Path,
+        dest_dir: Path,
+        cat: str,
+    ) -> dict[str, Any]:
+        """Resolve redirects manually (auth stripped cross-host) with a tiny Range probe.
+
+        Returns final_url, filename, part_path, total_bytes, accept_ranges.
+        Never opens a full download stream.
+        """
+        api_key = session_secrets.get_civitai_key()
+        current_url = start_url
+        with self._make_client() as client:
+            for hop in range(MAX_REDIRECTS + 1):
+                if cancel_ev.is_set():
+                    raise InterruptedError("Cancelled")
+                headers = {"User-Agent": USER_AGENT, "Range": "bytes=0-63"}
+                if api_key and _is_civitai_auth_host(current_url):
+                    headers["Authorization"] = f"Bearer {api_key}"
+                with client.stream("GET", current_url, headers=headers) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        location = resp.headers.get("location")
+                        if not location:
+                            raise _FatalDownloadError("Redirect response missing Location header.")
+                        if hop == MAX_REDIRECTS:
+                            raise _FatalDownloadError("Too many redirects while downloading.")
+                        current_url = urljoin(current_url, location)
+                        continue
+                    if resp.status_code in (401, 403):
+                        if not api_key:
+                            raise _AuthRequiredError(
+                                "This model requires a CivitAI API key (gated, early-access, or NSFW). "
+                                "Set your session API key in the Models tab and click Resume.",
+                                needs_api_key=True,
+                            )
+                        raise _AuthRequiredError(
+                            f"CivitAI denied access (HTTP {resp.status_code}). Check your session API key "
+                            "or confirm you have access to this gated/early-access model.",
+                            needs_api_key=False,
+                        )
+                    if resp.status_code not in (200, 206):
+                        raise RuntimeError(f"HTTP {resp.status_code} while downloading model.")
+
+                    ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                    if any(ctype.startswith(blocked) for blocked in _BLOCKED_CONTENT_TYPES):
+                        raise _FatalDownloadError(
+                            f"Server returned {ctype!r} instead of a model binary "
+                            "(possible CivitAI login wall or error page). Nothing was saved."
+                        )
+
+                    first = b""
+                    for chunk in resp.iter_bytes(chunk_size=64):
+                        first += chunk
+                        if len(first) >= 64:
+                            break
+                    if _looks_like_html_or_json(first):
+                        raise _FatalDownloadError(
+                            "Downloaded payload starts with HTML/JSON instead of model weights "
+                            "(possible CivitAI login wall). Nothing was saved."
+                        )
+
+                    cd_name = parse_content_disposition_filename(resp.headers.get("content-disposition"))
+                    filename, part_path = self._refine_part_filename(
+                        job_id, cd_name, filename, part_path, dest_dir, cat
                     )
 
-                    # Best-effort Forge refresh in background
-                    threading.Thread(target=_trigger_forge_refresh, args=(cat,), daemon=True).start()
+                    cl = resp.headers.get("content-length")
+                    content_len = int(cl) if (cl and cl.isdigit()) else 0
+                    if resp.status_code == 206:
+                        total = _parse_content_range_total(resp.headers.get("content-range"))
+                        accept_ranges = True
+                    else:
+                        total = content_len
+                        accept_ranges = (resp.headers.get("accept-ranges") or "").strip().lower() == "bytes"
+                    return {
+                        "final_url": current_url,
+                        "filename": filename,
+                        "part_path": part_path,
+                        "total_bytes": total,
+                        "accept_ranges": accept_ranges,
+                    }
+        raise _FatalDownloadError("Too many redirects while downloading.")
+
+    def _report_progress(
+        self,
+        job_id: str,
+        downloaded: int,
+        total_bytes: int,
+        t_start: float,
+        base_done: int,
+    ) -> None:
+        elapsed = max(0.001, time.monotonic() - t_start)
+        speed_bps = max(0, downloaded - base_done) / elapsed
+        pct = round((downloaded / total_bytes) * 100.0, 2) if total_bytes > 0 else 0.0
+        eta = (
+            round(max(0, total_bytes - downloaded) / speed_bps, 1)
+            if (total_bytes > 0 and speed_bps > 0)
+            else None
+        )
+        self._update_job(
+            job_id,
+            downloaded_bytes=downloaded,
+            total_bytes=total_bytes,
+            percent=min(pct, 99.9) if pct >= 100 else pct,
+            speed_mbps=round(speed_bps / (1024 * 1024), 2),
+            eta_seconds=eta,
+        )
+
+    def _download_with_aria2(
+        self,
+        job_id: str,
+        aria2_bin: str,
+        final_url: str,
+        part_path: Path,
+        dest_dir: Path,
+        total_bytes: int,
+        cancel_ev: threading.Event,
+    ) -> None:
+        import subprocess
+
+        api_key = session_secrets.get_civitai_key()
+        cmd = build_aria2_command(aria2_bin, final_url, dest_dir, part_path.name, api_key)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+        )
+        tail: list[str] = []
+        progress: dict[str, int] = {}
+
+        def _reader() -> None:
+            assert proc.stdout is not None
+            buf = b""
+            while True:
+                chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                parts = re.split(rb"[\r\n]", buf)
+                buf = parts.pop()
+                for line in parts + ([buf] if buf else []):
+                    text = line.decode("utf-8", "replace")
+                    parsed = parse_aria2_progress(text)
+                    if parsed:
+                        progress["done"], progress["total"] = parsed
+                    elif text.strip():
+                        tail.append(text.strip())
+                        del tail[:-15]
+
+        reader = threading.Thread(target=_reader, daemon=True)
+        reader.start()
+
+        base_done = progress.get("done", 0)
+        t_start = time.monotonic()
+        try:
+            while True:
+                rc = proc.poll()
+                if cancel_ev.is_set() and rc is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except Exception:
+                        proc.kill()
+                        proc.wait()
+                    raise InterruptedError("Cancelled")
+                if "done" in progress:
+                    total = progress.get("total") or total_bytes
+                    self._report_progress(job_id, progress["done"], total, t_start, base_done)
+                if rc is not None:
+                    break
+                time.sleep(0.3)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            reader.join(timeout=5)
+
+        if rc != 0:
+            detail = " | ".join(tail[-4:])[:400]
+            raise RuntimeError(f"aria2c exited with code {rc}{(': ' + detail) if detail else ''}")
+        if not part_path.exists():
+            raise RuntimeError("aria2c finished but the partial file is missing.")
+        if total_bytes > 0 and part_path.stat().st_size != total_bytes:
+            raise RuntimeError(
+                f"aria2c finished with unexpected size {part_path.stat().st_size} (expected {total_bytes})."
+            )
+        _unlink_quiet(_aria2_control_path(part_path))
+
+    def _fetch_range_segment(
+        self,
+        final_url: str,
+        fd: int,
+        seg: dict[str, int],
+        stop_ev: threading.Event,
+        cancel_ev: threading.Event,
+        counter: dict[str, int],
+        counter_lock: threading.Lock,
+    ) -> None:
+        api_key = session_secrets.get_civitai_key()
+        attempts = 0
+        while True:
+            if stop_ev.is_set() or cancel_ev.is_set():
+                return
+            pos = seg["start"] + seg["done"]
+            if pos > seg["end"]:
+                return
+            try:
+                current_url = final_url
+                with self._make_client() as client:
+                    completed_request = False
+                    for hop in range(MAX_REDIRECTS + 1):
+                        if stop_ev.is_set() or cancel_ev.is_set():
+                            return
+                        headers = {"User-Agent": USER_AGENT, "Range": f"bytes={pos}-{seg['end']}"}
+                        if api_key and _is_civitai_auth_host(current_url):
+                            headers["Authorization"] = f"Bearer {api_key}"
+                        with client.stream("GET", current_url, headers=headers) as resp:
+                            if resp.status_code in (301, 302, 303, 307, 308):
+                                location = resp.headers.get("location")
+                                if not location or hop == MAX_REDIRECTS:
+                                    raise _ParallelUnsupported("Bad redirect during ranged download.")
+                                current_url = urljoin(current_url, location)
+                                continue
+                            if resp.status_code in (401, 403):
+                                raise _AuthRequiredError(
+                                    f"Download host denied access (HTTP {resp.status_code}) during ranged download.",
+                                    needs_api_key=not api_key,
+                                )
+                            if resp.status_code != 206:
+                                raise _ParallelUnsupported(
+                                    f"Server did not honor Range requests (HTTP {resp.status_code})."
+                                )
+                            cr_start = _parse_content_range_start(resp.headers.get("content-range"))
+                            if cr_start is not None and cr_start != pos:
+                                raise _ParallelUnsupported("Server returned an unexpected byte range.")
+                            for chunk in resp.iter_bytes(chunk_size=DOWNLOAD_CHUNK_BYTES):
+                                if stop_ev.is_set() or cancel_ev.is_set():
+                                    return
+                                if not chunk:
+                                    continue
+                                remaining_in_seg = seg["end"] - (seg["start"] + seg["done"]) + 1
+                                if len(chunk) > remaining_in_seg:
+                                    chunk = chunk[:remaining_in_seg]
+                                _pwrite_all(fd, chunk, seg["start"] + seg["done"])
+                                seg["done"] += len(chunk)
+                                with counter_lock:
+                                    counter["done"] += len(chunk)
+                                if seg["start"] + seg["done"] - 1 >= seg["end"]:
+                                    break
+                        completed_request = True
+                        break
+                    if not completed_request:
+                        raise _ParallelUnsupported("Too many redirects during ranged download.")
+                if seg["start"] + seg["done"] - 1 >= seg["end"]:
                     return
+                raise RuntimeError("Range segment ended early.")
+            except (_ParallelUnsupported, _AuthRequiredError):
+                stop_ev.set()
+                raise
+            except Exception:
+                attempts += 1
+                if attempts >= 4:
+                    stop_ev.set()
+                    raise
+                time.sleep(min(2.0 * attempts, 5.0))
+
+    def _download_parallel_ranges(
+        self,
+        job_id: str,
+        final_url: str,
+        part_path: Path,
+        total_bytes: int,
+        cancel_ev: threading.Event,
+        *,
+        prefix_bytes: int = 0,
+        resume_state: Optional[dict[str, Any]] = None,
+    ) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        segments: list[dict[str, int]] = []
+        if resume_state and int(resume_state.get("total") or 0) == total_bytes:
+            for s in resume_state.get("segments") or []:
+                try:
+                    seg = {"start": int(s["start"]), "end": int(s["end"]), "done": int(s.get("done") or 0)}
+                except Exception:
+                    segments = []
+                    break
+                seg["done"] = max(0, min(seg["done"], seg["end"] - seg["start"] + 1))
+                segments.append(seg)
+        if not segments:
+            prefix_bytes = max(0, min(prefix_bytes, total_bytes))
+            segments = [{"start": 0, "end": total_bytes - 1, "done": prefix_bytes}] if prefix_bytes else []
+            if prefix_bytes < total_bytes:
+                segments += [
+                    {"start": a, "end": b, "done": 0}
+                    for a, b in split_byte_ranges(prefix_bytes, total_bytes - 1)
+                ]
+
+        state: dict[str, Any] = {"total": total_bytes, "segments": segments}
+        already = sum(s["done"] for s in segments)
+        counter = {"done": already}
+        counter_lock = threading.Lock()
+        stop_ev = threading.Event()
+
+        if not part_path.exists():
+            part_path.touch()
+        _save_parallel_state(part_path, state)
+        fd = os.open(str(part_path), os.O_RDWR | os.O_CREAT)
+        t_start = time.monotonic()
+        base_done = already
+        self._report_progress(job_id, already, total_bytes, t_start, base_done)
+        errors: list[BaseException] = []
+        try:
+            pending = [s for s in segments if s["start"] + s["done"] - 1 < s["end"]]
+            with ThreadPoolExecutor(max_workers=PARALLEL_CONNECTIONS) as pool:
+                futures = [
+                    pool.submit(
+                        self._fetch_range_segment, final_url, fd, s, stop_ev, cancel_ev, counter, counter_lock
+                    )
+                    for s in pending
+                ]
+                last_save = time.monotonic()
+                while True:
+                    done_all = all(f.done() for f in futures)
+                    with counter_lock:
+                        done_now = counter["done"]
+                    self._report_progress(job_id, done_now, total_bytes, t_start, base_done)
+                    if time.monotonic() - last_save >= 1.0:
+                        _save_parallel_state(part_path, state)
+                        last_save = time.monotonic()
+                    if done_all:
+                        break
+                    if cancel_ev.is_set():
+                        stop_ev.set()
+                    time.sleep(PROGRESS_REPORT_INTERVAL)
+                for f in futures:
+                    exc = f.exception()
+                    if exc is not None:
+                        errors.append(exc)
+        finally:
+            os.close(fd)
+            _save_parallel_state(part_path, state)
+
+        if cancel_ev.is_set():
+            raise InterruptedError("Cancelled")
+        if errors:
+            for e in errors:
+                if isinstance(e, (_ParallelUnsupported, _AuthRequiredError)):
+                    raise e
+            raise errors[0]
+        size = part_path.stat().st_size if part_path.exists() else 0
+        if size != total_bytes or any(s["start"] + s["done"] - 1 < s["end"] for s in segments):
+            raise RuntimeError(f"Parallel download incomplete ({size}/{total_bytes} bytes).")
+
+    def _finalize_download(
+        self,
+        job_id: str,
+        part_path: Path,
+        dest_dir: Path,
+        filename: str,
+        cat: str,
+        cancel_ev: threading.Event,
+    ) -> None:
+        job = self.get_download(job_id) or {}
+        # Stream finished -> verify & finalize
+        self._update_job(job_id, status="verifying", speed_mbps=0.0, eta_seconds=0.0)
+        cleanup_download_sidecars(part_path)
+
+        if filename.lower().endswith(".safetensors"):
+            ok_st, err_st = validate_safetensors_file(part_path)
+            if not ok_st:
+                _unlink_quiet(part_path)
+                raise _FatalDownloadError(err_st)
+
+        actual_sha = compute_sha256(part_path, cancel_event=cancel_ev)
+        expected_sha = (job.get("expected_sha256") or "").strip().lower()
+        if expected_sha and actual_sha != expected_sha:
+            _unlink_quiet(part_path)
+            raise _FatalDownloadError(
+                f"SHA256 checksum mismatch (expected {expected_sha[:12]}…, got {actual_sha[:12]}…). "
+                "Corrupted partial file removed."
+            )
+
+        # Collision-safe final path
+        final_path = dest_dir / filename
+        if final_path.exists():
+            stem = final_path.stem
+            ext = final_path.suffix
+            idx = 1
+            while final_path.exists():
+                final_path = dest_dir / f"{stem}_{idx}{ext}"
+                idx += 1
+            filename = final_path.name
+
+        os.replace(part_path, final_path)
+
+        # Cache preview thumbnail (best-effort)
+        preview_filename = ""
+        preview_url = (job.get("preview_url") or "").strip()
+        if preview_url:
+            saved_prev = fetch_and_cache_thumbnail(
+                preview_url,
+                dest_path=Path(f"{final_path}.preview.jpg"),
+            )
+            if saved_prev:
+                preview_filename = saved_prev.name
+
+        # Save sidecar metadata
+        sidecar_data = {
+            "model_name": job.get("model_name") or final_path.stem,
+            "version_name": job.get("version_name") or "",
+            "civitai_model_id": job.get("civitai_model_id"),
+            "civitai_version_id": job.get("version_id") or "",
+            "civitai_file_id": job.get("file_id") or "",
+            "civitai_url": job.get("civitai_url") or "",
+            "base_model": job.get("base_model") or "",
+            "category": cat,
+            "trigger_words": job.get("trigger_words") or [],
+            "recommended_weight": job.get("recommended_weight"),
+            "notes": "",
+            "sha256": actual_sha,
+            "preview_file": preview_filename,
+            "downloaded_at": _now_iso(),
+        }
+        write_sidecar(final_path, sidecar_data)
+
+        final_size = final_path.stat().st_size
+        self._update_job(
+            job_id,
+            persist=True,
+            status="completed",
+            filename=filename,
+            final_path=str(final_path),
+            downloaded_bytes=final_size,
+            total_bytes=final_size,
+            percent=100.0,
+            speed_mbps=0.0,
+            eta_seconds=0.0,
+            sha256=actual_sha,
+            error=None,
+        )
+
+        # Best-effort Forge refresh in background
+        threading.Thread(target=_trigger_forge_refresh, args=(cat,), daemon=True).start()
+
+    def _accelerated_download(
+        self,
+        job_id: str,
+        final_url: str,
+        part_path: Path,
+        dest_dir: Path,
+        total_bytes: int,
+        cancel_ev: threading.Event,
+        *,
+        prefix_bytes: int,
+        resume_state: Optional[dict[str, Any]],
+        aria2_resume: bool,
+    ) -> bool:
+        """Try aria2c then 8-thread Range download. Returns True if the .part is complete."""
+        aria2_bin = self._aria2_available()
+        if aria2_bin and resume_state is None and (prefix_bytes == 0 or aria2_resume):
+            try:
+                self._download_with_aria2(
+                    job_id, aria2_bin, final_url, part_path, dest_dir, total_bytes, cancel_ev
+                )
+                return True
+            except (InterruptedError, _AuthRequiredError):
+                raise
+            except Exception:
+                if cancel_ev.is_set():
+                    raise InterruptedError("Cancelled")
+                # aria2 left a segmented partial that is unsafe for sequential resume
+                _unlink_quiet(part_path)
+                cleanup_download_sidecars(part_path)
+                prefix_bytes = 0
+                aria2_resume = False
+        elif aria2_resume and not aria2_bin:
+            # Segmented aria2 partial cannot be resumed sequentially
+            _unlink_quiet(part_path)
+            cleanup_download_sidecars(part_path)
+            prefix_bytes = 0
+
+        if cancel_ev.is_set():
+            raise InterruptedError("Cancelled")
+        try:
+            self._download_parallel_ranges(
+                job_id,
+                final_url,
+                part_path,
+                total_bytes,
+                cancel_ev,
+                prefix_bytes=prefix_bytes,
+                resume_state=resume_state,
+            )
+            return True
+        except (InterruptedError, _AuthRequiredError):
+            raise
+        except _ParallelUnsupported:
+            _unlink_quiet(part_path)
+            cleanup_download_sidecars(part_path)
+            return False
+        except Exception:
+            if cancel_ev.is_set():
+                raise InterruptedError("Cancelled")
+            raise
 
     # ------------------------------------------------------------------
     # LOCAL MODEL LIBRARY API

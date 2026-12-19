@@ -498,3 +498,280 @@ def test_local_library_metadata_delete_and_forge_lora_triggers(isolated_workspac
             assert match[0]["recommended_weight"] == 0.85
 
     # Path traversal delete must be rejected
+
+# ----------------------------------------------------------------------
+# 8. HIGH-SPEED MULTI-CONNECTION DOWNLOADS (8-thread Range + aria2c)
+# ----------------------------------------------------------------------
+
+
+def _make_large_safetensors_bytes(total_size: int) -> bytes:
+    header = {
+        "__metadata__": {"modelspec.title": "big_test_model"},
+        "weight": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+    }
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    prefix = struct.pack("<Q", len(header_bytes)) + header_bytes
+    body_len = total_size - len(prefix)
+    pattern = bytes(range(256)) * 64  # 16 KB repeating pattern
+    body = (pattern * (body_len // len(pattern) + 1))[:body_len]
+    return prefix + body
+
+
+def _range_server(payload: bytes, log: list, *, honor_range: bool = True):
+    def handler(request: httpx.Request) -> httpx.Response:
+        rng = request.headers.get("range")
+        log.append((request.url.host, rng, request.headers.get("authorization")))
+        base_headers = {
+            "content-type": "application/octet-stream",
+            "accept-ranges": "bytes",
+            "content-disposition": 'attachment; filename="big_model.safetensors"',
+        }
+        if rng and honor_range:
+            spec = rng.split("=", 1)[1]
+            start_s, _, end_s = spec.partition("-")
+            start = int(start_s)
+            end = int(end_s) if end_s else len(payload) - 1
+            end = min(end, len(payload) - 1)
+            chunk = payload[start : end + 1]
+            return httpx.Response(
+                206,
+                headers={
+                    **base_headers,
+                    "content-length": str(len(chunk)),
+                    "content-range": f"bytes {start}-{end}/{len(payload)}",
+                },
+                content=chunk,
+            )
+        return httpx.Response(
+            200,
+            headers={**base_headers, "content-length": str(len(payload))},
+            content=payload,
+        )
+
+    return handler
+
+
+def test_parallel_range_download_assembles_file_and_verifies_sha256(isolated_workspace: Path) -> None:
+    from app.services import model_manager as mm
+
+    payload = _make_large_safetensors_bytes(20 * 1024 * 1024 + 12345)
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    log: list = []
+    mgr = ModelManager(
+        disk_headroom_bytes=0,
+        http_client_factory=lambda: httpx.Client(
+            transport=httpx.MockTransport(_range_server(payload, log)), follow_redirects=False
+        ),
+    )
+    job = mgr.start_download(
+        download_url="https://civitai.com/api/download/models/60001",
+        filename="big_model.safetensors",
+        category="checkpoints",
+        expected_sha256=expected_sha,
+        run_sync=True,
+    )
+    assert job["status"] == "completed", job.get("error")
+    final_path = Path(job["final_path"])
+    assert final_path.read_bytes() == payload
+    assert job["sha256"] == expected_sha
+    # Multiple distinct ranged segment requests were issued (8-way split)
+    segment_ranges = {r for _, r, _ in log if r and r != "bytes=0-63"}
+    assert len(segment_ranges) >= mm.PARALLEL_CONNECTIONS
+    # Sidecar state cleaned up
+    assert not Path(str(Path(job["part_path"])) + mm.PARALLEL_STATE_SUFFIX).exists()
+    assert not Path(job["part_path"]).exists()
+
+
+def test_parallel_download_falls_back_to_single_stream_when_ranges_ignored(isolated_workspace: Path) -> None:
+    payload = _make_large_safetensors_bytes(10 * 1024 * 1024)
+    expected_sha = hashlib.sha256(payload).hexdigest()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # Advertises ranges on the first response but ignores Range on segment requests
+        return httpx.Response(
+            200,
+            headers={
+                "content-type": "application/octet-stream",
+                "accept-ranges": "bytes",
+                "content-length": str(len(payload)),
+            },
+            content=payload,
+        )
+
+    mgr = ModelManager(
+        disk_headroom_bytes=0,
+        http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False),
+    )
+    job = mgr.start_download(
+        download_url="https://civitai.com/api/download/models/60002",
+        filename="fallback_model.safetensors",
+        category="checkpoints",
+        expected_sha256=expected_sha,
+        run_sync=True,
+    )
+    assert job["status"] == "completed", job.get("error")
+    assert Path(job["final_path"]).read_bytes() == payload
+
+
+def test_parallel_resume_from_saved_range_state(isolated_workspace: Path) -> None:
+    from app.services import model_manager as mm
+
+    payload = _make_large_safetensors_bytes(12 * 1024 * 1024)
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    ckpt_dir = isolated_workspace / "models" / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    part = ckpt_dir / ".resume_big.safetensors.part"
+
+    # Simulate an interrupted parallel download: segment 0 half done, others untouched, sparse tail written
+    ranges = mm.split_byte_ranges(0, len(payload) - 1)
+    assert len(ranges) == 8
+    segments = [{"start": a, "end": b, "done": 0} for a, b in ranges]
+    half = (segments[0]["end"] - segments[0]["start"] + 1) // 2
+    segments[0]["done"] = half
+    data = bytearray(len(payload))
+    data[:half] = payload[:half]
+    last = segments[-1]
+    data[last["start"] : last["end"] + 1] = payload[last["start"] : last["end"] + 1]
+    segments[-1]["done"] = last["end"] - last["start"] + 1
+    part.write_bytes(bytes(data))
+    Path(str(part) + mm.PARALLEL_STATE_SUFFIX).write_text(
+        json.dumps({"total": len(payload), "segments": segments}), encoding="utf-8"
+    )
+
+    log: list = []
+    mgr = ModelManager(
+        disk_headroom_bytes=0,
+        http_client_factory=lambda: httpx.Client(
+            transport=httpx.MockTransport(_range_server(payload, log)), follow_redirects=False
+        ),
+    )
+    job = mgr.start_download(
+        download_url="https://civitai.com/api/download/models/60003",
+        filename="resume_big.safetensors",
+        category="checkpoints",
+        expected_sha256=expected_sha,
+        run_sync=True,
+    )
+    assert job["status"] == "completed", job.get("error")
+    assert Path(job["final_path"]).read_bytes() == payload
+    requested = [r for _, r, _ in log if r]
+    # Completed last segment is not re-downloaded; half-done first segment resumes mid-way
+    assert f"bytes={last['start']}-{last['end']}" not in requested
+    assert f"bytes={half}-{segments[0]['end']}" in requested
+
+
+def test_aria2_command_builder_never_leaks_auth_cross_host(tmp_path: Path) -> None:
+    from app.services.model_manager import build_aria2_command, parse_aria2_progress
+
+    cmd = build_aria2_command(
+        "/usr/bin/aria2c",
+        "https://civitai.com/api/download/models/1",
+        tmp_path,
+        ".model.safetensors.part",
+        api_key="secret-token",
+    )
+    assert cmd[cmd.index("-x") + 1] == "8"
+    assert cmd[cmd.index("-s") + 1] == "8"
+    assert "--out=.model.safetensors.part" in cmd
+    assert "--continue=true" in cmd
+    assert "--header=Authorization: Bearer secret-token" in cmd
+
+    cdn_cmd = build_aria2_command(
+        "/usr/bin/aria2c",
+        "https://cdn.r2.cloudflarestorage.com/presigned/model.safetensors?sig=abc",
+        tmp_path,
+        ".model.safetensors.part",
+        api_key="secret-token",
+    )
+    assert not any("secret-token" in c or "Authorization" in c for c in cdn_cmd)
+    assert cdn_cmd[-1].startswith("https://cdn.r2.cloudflarestorage.com/")
+
+    assert parse_aria2_progress("[#2089b0 1.2GiB/6.5GiB(18%) CN:8 DL:220MiB ETA:24s]") == (
+        int(1.2 * 1024**3),
+        int(6.5 * 1024**3),
+    )
+
+
+def test_aria2_path_resolves_redirect_without_auth_leak(isolated_workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """aria2c path: probe resolves cross-host redirect, aria2c gets CDN URL without Authorization."""
+    from app.services import model_manager as mm
+
+    payload = _make_large_safetensors_bytes(9 * 1024 * 1024)
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    session_secrets.set_civitai_key("secret-token-xyz")
+    log: list = []
+    server = _range_server(payload, log)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "civitai.com":
+            log.append((request.url.host, request.headers.get("range"), request.headers.get("authorization")))
+            return httpx.Response(302, headers={"location": "https://cdn.r2.cloudflarestorage.com/presigned/big.safetensors"})
+        return server(request)
+
+    captured_cmds: list[list[str]] = []
+
+    def fake_aria2(self, job_id, aria2_bin, final_url, part_path, dest_dir, total_bytes, cancel_ev):
+        captured_cmds.append(mm.build_aria2_command(aria2_bin, final_url, dest_dir, part_path.name, session_secrets.get_civitai_key()))
+        assert total_bytes == len(payload)
+        part_path.write_bytes(payload)
+
+    monkeypatch.setattr(ModelManager, "_aria2_available", lambda self: "/usr/bin/aria2c")
+    monkeypatch.setattr(ModelManager, "_download_with_aria2", fake_aria2)
+
+    mgr = ModelManager(
+        disk_headroom_bytes=0,
+        http_client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False),
+    )
+    # Pretend no mocked factory so the aria2 branch is eligible (probe still uses the mock transport)
+    mgr._http_client_factory = lambda: httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False)
+    job = mgr.start_download(
+        download_url="https://civitai.com/api/download/models/60004",
+        filename="aria_big.safetensors",
+        category="checkpoints",
+        expected_sha256=expected_sha,
+        run_sync=True,
+    )
+    assert job["status"] == "completed", job.get("error")
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert cmd[-1] == "https://cdn.r2.cloudflarestorage.com/presigned/big.safetensors"
+    assert not any("secret-token-xyz" in c for c in cmd)
+    assert ("civitai.com", None, "Bearer secret-token-xyz") in log
+    assert ("cdn.r2.cloudflarestorage.com", "bytes=0-63", None) in log  # magic probe on resolved CDN URL
+    assert all(auth is None for host, _, auth in log if host != "civitai.com")
+    assert Path(job["final_path"]).read_bytes() == payload
+
+
+# ----------------------------------------------------------------------
+# 9. GENERATE DROPDOWNS SURFACE NEWLY DOWNLOADED LOCAL MODELS
+# ----------------------------------------------------------------------
+
+
+def test_sd_models_refreshes_checkpoints_and_surfaces_local_files(
+    isolated_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    async def fake_forge_request(method: str, endpoint: str, **kwargs):
+        calls.append((method, endpoint))
+        if endpoint == "/sdapi/v1/sd-models":
+            return [{"title": "RealTastic_Pro_V2.safetensors [abc123]", "model_name": "RealTastic_Pro_V2"}]
+        return {}
+
+    monkeypatch.setattr("app.main.forge_request", fake_forge_request)
+    ckpt_dir = isolated_workspace / "models" / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    (ckpt_dir / "RealTastic_Pro_V2.safetensors").write_bytes(_make_valid_safetensors_bytes())
+    (ckpt_dir / "Freshly_Downloaded.safetensors").write_bytes(_make_valid_safetensors_bytes())
+    (ckpt_dir / ".hidden.safetensors.part").write_bytes(b"x")
+
+    client = TestClient(app)
+    r = client.get("/api/forge/sd-models")
+    assert r.status_code == 200
+    models = r.json()
+    assert ("POST", "/sdapi/v1/refresh-checkpoints") in calls
+    assert calls.index(("POST", "/sdapi/v1/refresh-checkpoints")) < calls.index(("GET", "/sdapi/v1/sd-models"))
+    names = [m["model_name"] for m in models]
+    assert names.count("RealTastic_Pro_V2") == 1
+    assert "Freshly_Downloaded" in names
+    assert not any(n.startswith(".") for n in names)

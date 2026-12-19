@@ -1118,4 +1118,5 @@
   document.addEventListener("DOMContentLoaded", () => {
     reattachActiveMergeJob().catch(() => {});
   });
+  window.refreshMergeModels = refreshMergeModels;
 })();

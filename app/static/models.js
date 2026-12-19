@@ -26,6 +26,7 @@
     deleteTarget: null,
     downloadPollTimer: null,
     lastCompletedIds: new Set(),
+    downloadsBaselined: false,
   };
 
   function toast(msg) {
@@ -582,6 +583,20 @@
         if (typeof window.refreshLocalModels === "function") window.refreshLocalModels();
         if (modelsState.activeSubTab === "installed") loadInstalledModels();
       }
+      if (anyNewComplete && modelsState.downloadsBaselined) {
+        // A download just finished -> refresh Generate (and Merge) model dropdowns immediately
+        if (typeof window.refreshForgeState === "function") {
+          try {
+            Promise.resolve(window.refreshForgeState()).catch(() => {});
+          } catch {}
+        }
+        if (typeof window.refreshMergeModels === "function") {
+          try {
+            Promise.resolve(window.refreshMergeModels()).catch(() => {});
+          } catch {}
+        }
+      }
+      modelsState.downloadsBaselined = true;
       return activeCount;
     } catch {
       return 0;
