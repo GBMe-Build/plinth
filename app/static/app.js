@@ -2641,7 +2641,7 @@ function renderGenGallery() {
     hrBtn.type = "button";
     hrBtn.className = "btn primary sm";
     hrBtn.textContent = item.hiresBusy ? "Applying Hires Fix…" : (item.isHires ? "Apply Hires Fix Again" : "Apply Hires Fix");
-    hrBtn.disabled = Boolean(item.hiresBusy) || state.genGenerating;
+    hrBtn.disabled = Boolean(item.hiresBusy);
     hrBtn.onclick = () => applyHiresFixToGalleryItem(item);
 
     const seedBtn = document.createElement("button");
