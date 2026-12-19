@@ -1,0 +1,472 @@
+"""Dataset Guide, auto-scaled Kohya hyperparameters, and TOML/sample prompt generation."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Optional
+
+from app.config import DEFAULT_CHECKPOINT
+from app.services.imaging import snap_to_64
+
+DATASET_GUIDES: dict[str, dict[str, Any]] = {
+    "person": {
+        "id": "person",
+        "label": "Person / Character",
+        "subtitle": "Faces, likeness, and consistent identity across scenes",
+        "sweet_spot_min": 20,
+        "sweet_spot_max": 40,
+        "hard_min": 10,
+        "fewer_note": (
+            "10–19 photos still works for a clean likeness, but the LoRA is more likely to memorize "
+            "specific outfits, angles, or backgrounds if variety is low."
+        ),
+        "more_note": (
+            "40–80 photos builds stronger flexibility across poses, expressions, and lighting—as long "
+            "as every photo is sharp (weak or repetitive shots dilute likeness)."
+        ),
+        "caption_strategy": (
+            "Strips fixed identity tags (hair color, eye color, skin tone, facial traits) so your trigger "
+            "word absorbs them, while keeping outfits, poses, lighting, and backgrounds described."
+        ),
+    },
+    "detail": {
+        "id": "detail",
+        "label": "Detail / Feature (Skin, Eyes, Anatomy)",
+        "subtitle": "Fine textures, realistic skin pores, eyes, or specific anatomy",
+        "sweet_spot_min": 30,
+        "sweet_spot_max": 60,
+        "hard_min": 15,
+        "fewer_note": (
+            "15–29 photos risks bleeding individual people's faces or body types into the detail "
+            "instead of isolating the texture or feature itself."
+        ),
+        "more_note": (
+            "60–100+ photos helps the model generalize the detail cleanly across completely different "
+            "subjects, lighting conditions, and camera distances."
+        ),
+        "caption_strategy": (
+            "Describes the person, pose, and scene normally while stripping over-description of the target "
+            "detail so the LoRA isolates that texture across any subject."
+        ),
+    },
+    "style": {
+        "id": "style",
+        "label": "Style / Lighting / Aesthetic",
+        "subtitle": "Photographic mood, color grading, lens look, or artistic aesthetic",
+        "sweet_spot_min": 40,
+        "sweet_spot_max": 80,
+        "hard_min": 20,
+        "fewer_note": (
+            "20–39 photos can lock onto the specific subjects in your dataset rather than learning "
+            "a versatile visual style."
+        ),
+        "more_note": (
+            "80+ varied photos produces a much cleaner, flexible aesthetic that transfers cleanly "
+            "to any prompt or subject."
+        ),
+        "caption_strategy": (
+            "Strips lighting, camera, color-grade, and mood words so the trigger absorbs the look, "
+            "while describing every subject and scene in full."
+        ),
+    },
+    "pose": {
+        "id": "pose",
+        "label": "Pose / Concept",
+        "subtitle": "Specific posture, framing, interaction, or repeatable concept",
+        "sweet_spot_min": 20,
+        "sweet_spot_max": 40,
+        "hard_min": 12,
+        "fewer_note": (
+            "12–19 photos works for a narrow pose, but may struggle when combined with new camera "
+            "angles, clothing, or body types."
+        ),
+        "more_note": (
+            "40+ photos gives much better generalization across different people, outfits, and angles."
+        ),
+        "caption_strategy": (
+            "Strips pose and action terms so your trigger captures the posture, while keeping the "
+            "person's appearance and background described."
+        ),
+    },
+}
+
+
+def get_dataset_guide(goal: str) -> dict[str, Any]:
+    return DATASET_GUIDES.get(goal, DATASET_GUIDES["person"])
+
+
+def evaluate_dataset_readiness(goal: str, image_count: int) -> dict[str, Any]:
+    """Return live dataset readiness meter state and plain-English guidance."""
+    guide = get_dataset_guide(goal)
+    s_min = guide["sweet_spot_min"]
+    s_max = guide["sweet_spot_max"]
+    hard_min = guide["hard_min"]
+
+    if image_count <= 0:
+        return {
+            "status": "empty",
+            "meter_percent": 0,
+            "headline": f"Upload {s_min}–{s_max} photos for the {guide['label']} sweet spot",
+            "adjustment_note": "Add photos below to calculate repeats, steps, and learning rates automatically.",
+            "guide": guide,
+        }
+
+    if image_count < hard_min:
+        pct = max(10, int((image_count / s_min) * 60))
+        return {
+            "status": "very_low",
+            "meter_percent": pct,
+            "headline": f"{image_count} photos — below recommended minimum ({hard_min}) for {guide['label']}",
+            "adjustment_note": (
+                "I've lowered the learning rate and capped repeats to reduce overfitting, "
+                "but adding more varied photos will noticeably improve results."
+            ),
+            "guide": guide,
+        }
+
+    if image_count < s_min:
+        pct = int(50 + ((image_count - hard_min) / max(1, s_min - hard_min)) * 30)
+        return {
+            "status": "low",
+            "meter_percent": min(80, pct),
+            "headline": f"{image_count} photos — slightly under the {s_min}–{s_max} sweet spot for {guide['label']}",
+            "adjustment_note": (
+                "I've lowered the learning rate slightly and increased repeats per photo to compensate "
+                "while watching out for overfitting."
+            ),
+            "guide": guide,
+        }
+
+    if image_count <= s_max:
+        pct = int(80 + ((image_count - s_min) / max(1, s_max - s_min)) * 20)
+        return {
+            "status": "sweet_spot",
+            "meter_percent": min(100, pct),
+            "headline": f"{image_count} photos — right in the {s_min}–{s_max} sweet spot for {guide['label']}!",
+            "adjustment_note": "Balanced repeats and standard learning rates selected for clean convergence across 10 epochs.",
+            "guide": guide,
+        }
+
+    return {
+        "status": "large",
+        "meter_percent": 100,
+        "headline": f"{image_count} photos — large dataset (above {s_max}) for {guide['label']}",
+        "adjustment_note": (
+            "I've lowered repeats per photo (2–5) so Kohya sees rich variety without memorizing individual shots."
+        ),
+        "guide": guide,
+    }
+
+
+def calculate_training_plan(
+    project: dict[str, Any],
+    image_count: int,
+    gpu_info: dict[str, Any],
+    overrides: Optional[dict[str, Any]] = None,
+    mixed_orientations: bool = False,
+) -> dict[str, Any]:
+    """Auto-scale Kohya SDXL LoRA hyperparameters from goal, image count, and GPU VRAM."""
+    goal = project.get("training_goal", "person")
+    model_family = project.get("model_family", "pony")
+    guide = get_dataset_guide(goal)
+    mem = gpu_info.get("memory_profile") or {
+        "train_batch_size": 1,
+        "mixed_precision": "bf16",
+        "save_precision": "bf16",
+        "sdpa": True,
+        "gradient_checkpointing": True,
+        "cache_latents": True,
+        "cache_latents_to_disk": True,
+        "optimizer_type": "AdamW8bit",
+        "full_bf16": False,
+        "note": "Default SDXL safe memory profile.",
+    }
+
+    n = max(1, int(image_count))
+
+    # Goal baseline hyperparameters
+    goal_presets: dict[str, dict[str, Any]] = {
+        "person": {
+            "network_dim": 32,
+            "network_alpha": 16,
+            "unet_lr": 1e-4,
+            "text_encoder_lr": 5e-5,
+            "min_snr_gamma": 5.0,
+            "target_steps": 2200,
+            "use_locon": False,
+            "conv_dim": 0,
+            "conv_alpha": 0,
+        },
+        "detail": {
+            "network_dim": 32,
+            "network_alpha": 16,
+            "unet_lr": 7e-5,
+            "text_encoder_lr": 1e-5,
+            "min_snr_gamma": 5.0,
+            "target_steps": 2600,
+            "use_locon": True,
+            "conv_dim": 16,
+            "conv_alpha": 8,
+        },
+        "style": {
+            "network_dim": 32,
+            "network_alpha": 16,
+            "unet_lr": 8e-5,
+            "text_encoder_lr": 3e-5,
+            "min_snr_gamma": 5.0,
+            "target_steps": 2800,
+            "use_locon": False,
+            "conv_dim": 0,
+            "conv_alpha": 0,
+        },
+        "pose": {
+            "network_dim": 32,
+            "network_alpha": 16,
+            "unet_lr": 9e-5,
+            "text_encoder_lr": 4e-5,
+            "min_snr_gamma": 5.0,
+            "target_steps": 2200,
+            "use_locon": False,
+            "conv_dim": 0,
+            "conv_alpha": 0,
+        },
+    }
+    base = dict(goal_presets.get(goal, goal_presets["person"]))
+    batch_size = int(mem.get("train_batch_size", 1))
+    epochs = 10
+
+    # Auto-scale repeats and LR by dataset size
+    lr_scale = 1.0
+    size_tier = "medium"
+    if n <= 20:
+        size_tier = "small"
+        lr_scale = 0.85
+        raw_repeats = round((base["target_steps"] * batch_size) / (n * epochs))
+        repeats = max(6, min(14, raw_repeats))
+    elif n <= 50:
+        size_tier = "medium"
+        raw_repeats = round((base["target_steps"] * batch_size) / (n * epochs))
+        repeats = max(4, min(10, raw_repeats))
+    else:
+        size_tier = "large"
+        raw_repeats = round((base["target_steps"] * batch_size) / (n * epochs))
+        repeats = max(2, min(5, raw_repeats))
+        if n >= 80:
+            epochs = 8
+
+    unet_lr = round(base["unet_lr"] * lr_scale, 7)
+    te_lr = round(base["text_encoder_lr"] * lr_scale, 7)
+
+    # Trigger word token count for keep_tokens
+    trigger = (project.get("trigger_word") or "ohwx").strip()
+    keep_tokens = max(1, min(3, len(trigger.split())))
+
+    plan: dict[str, Any] = {
+        "goal": goal,
+        "goal_label": guide["label"],
+        "model_family": model_family,
+        "image_count": image_count,
+        "size_tier": size_tier,
+        "repeats": repeats,
+        "epochs": epochs,
+        "save_every_n_epochs": 1,
+        "sample_every_n_epochs": 1,
+        "batch_size": batch_size,
+        "unet_lr": unet_lr,
+        "text_encoder_lr": te_lr,
+        "lr_scheduler": "cosine_with_restarts",
+        "lr_scheduler_num_cycles": 3,
+        "lr_warmup_percent": 10,
+        "network_dim": base["network_dim"],
+        "network_alpha": base["network_alpha"],
+        "use_locon": base["use_locon"],
+        "conv_dim": base["conv_dim"],
+        "conv_alpha": base["conv_alpha"],
+        "min_snr_gamma": base["min_snr_gamma"],
+        "keep_tokens": keep_tokens,
+        "resolution_width": snap_to_64(project.get("target_width", 832)),
+        "resolution_height": snap_to_64(project.get("target_height", 1152)),
+        "enable_bucket": bool(mixed_orientations),
+        "mixed_precision": mem.get("mixed_precision", "bf16"),
+        "save_precision": mem.get("save_precision", "bf16"),
+        "sdpa": bool(mem.get("sdpa", True)),
+        "gradient_checkpointing": bool(mem.get("gradient_checkpointing", True)),
+        "cache_latents": bool(mem.get("cache_latents", True)),
+        "cache_latents_to_disk": bool(mem.get("cache_latents_to_disk", True)),
+        "optimizer_type": mem.get("optimizer_type", "AdamW8bit"),
+        "full_bf16": bool(mem.get("full_bf16", False)),
+        "gpu_note": mem.get("note", ""),
+        "readiness": evaluate_dataset_readiness(goal, image_count),
+    }
+
+    if overrides:
+        for key, val in overrides.items():
+            if val is not None and key in plan:
+                plan[key] = val
+        if plan["use_locon"] and plan["conv_dim"] == 0:
+            plan["conv_dim"] = 16
+            plan["conv_alpha"] = 8
+        elif not plan["use_locon"]:
+            plan["conv_dim"] = 0
+            plan["conv_alpha"] = 0
+
+    steps_per_epoch = math.ceil((max(1, image_count) * plan["repeats"]) / max(1, plan["batch_size"]))
+    total_steps = steps_per_epoch * plan["epochs"]
+    saved_checkpoints = max(1, plan["epochs"] // max(1, plan["save_every_n_epochs"]))
+
+    plan["steps_per_epoch"] = steps_per_epoch
+    plan["total_steps"] = total_steps
+    plan["saved_checkpoints"] = saved_checkpoints
+    plan["summary_text"] = (
+        f"{image_count} photos × {plan['repeats']} repeats × {plan['epochs']} epochs "
+        f"= {total_steps:,} steps, saving {saved_checkpoints} checkpoints to compare in Forge Neo"
+    )
+    if plan["batch_size"] > 1:
+        plan["summary_text"] = (
+            f"{image_count} photos × {plan['repeats']} repeats ÷ batch {plan['batch_size']} "
+            f"× {plan['epochs']} epochs = {total_steps:,} steps, saving {saved_checkpoints} checkpoints to compare in Forge Neo"
+        )
+    return plan
+
+
+def build_default_sample_prompts(
+    trigger_word: str,
+    model_family: str = "pony",
+    training_goal: str = "person",
+    focus_note: str = "",
+    width: int = 832,
+    height: int = 1152,
+) -> list[str]:
+    """Generate default RealTastic Pro v2.0 / SDXL per-epoch preview prompts."""
+    w = snap_to_64(width)
+    h = snap_to_64(height)
+    steps = DEFAULT_CHECKPOINT["default_steps"]
+    cfg = DEFAULT_CHECKPOINT["default_cfg"]
+    neg = "cartoon, anime, 3d render, plastic skin, blurry, deformed, bad anatomy, watermark"
+
+    prefix = f"{trigger_word}, photo, realistic" if model_family == "pony" else f"{trigger_word}, photorealistic photograph"
+    note_part = f", {focus_note.strip()}" if focus_note.strip() else ""
+
+    if training_goal == "detail":
+        p1 = f"{prefix}{note_part}, close-up portrait, natural window light, sharp focus, 85mm lens --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1001"
+        p2 = f"{prefix}{note_part}, medium shot, outdoor overcast light, candid expression, fine texture --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1002"
+    elif training_goal == "style":
+        p1 = f"{prefix}{note_part}, portrait of a woman in a cozy cafe, natural candid moment --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1001"
+        p2 = f"{prefix}{note_part}, city street at golden hour, cinematic depth of field --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1002"
+    elif training_goal == "pose":
+        p1 = f"{prefix}{note_part}, full body shot, studio neutral background, soft directional light --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1001"
+        p2 = f"{prefix}{note_part}, medium wide shot, natural daylight outdoors, candid photo --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1002"
+    else:
+        p1 = f"{prefix}{note_part}, waist-up portrait, soft natural window lighting, looking at camera, 85mm lens --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1001"
+        p2 = f"{prefix}{note_part}, candid outdoor photo in golden hour sunlight, casual outfit, shallow depth of field --n {neg} --w {w} --h {h} --s {steps} --l {cfg} --d 1002"
+
+    return [p1, p2]
+
+
+def _toml_str(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\"')
+    return f'"{escaped}"'
+
+
+def generate_dataset_toml(
+    project: dict[str, Any],
+    subset_dir: Path,
+    plan: dict[str, Any],
+) -> str:
+    """Generate a valid Kohya_ss dataset.toml file."""
+    w = int(plan["resolution_width"])
+    h = int(plan["resolution_height"])
+    enable_bucket = "true" if plan.get("enable_bucket") else "false"
+    repeats = int(plan["repeats"])
+    keep_tokens = int(plan["keep_tokens"])
+    batch_size = int(plan["batch_size"])
+
+    lines = [
+        "[general]",
+        "shuffle_caption = true",
+        'caption_extension = ".txt"',
+        f"keep_tokens = {keep_tokens}",
+        "",
+        "[[datasets]]",
+        f"resolution = [{w}, {h}]",
+        f"batch_size = {batch_size}",
+        f"enable_bucket = {enable_bucket}",
+        "min_bucket_reso = 512",
+        "max_bucket_reso = 1536",
+        "bucket_reso_steps = 64",
+        "bucket_no_upscale = true",
+        "",
+        "  [[datasets.subsets]]",
+        f"  image_dir = {_toml_str(str(subset_dir))}",
+        f"  num_repeats = {repeats}",
+        f"  keep_tokens = {keep_tokens}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def generate_training_toml(
+    project: dict[str, Any],
+    plan: dict[str, Any],
+    dataset_toml_path: Path,
+    output_dir: Path,
+    sample_prompts_path: Optional[Path] = None,
+) -> str:
+    """Generate a valid Kohya_ss training_config.toml for sdxl_train_network.py."""
+    slug = project["slug"]
+    base_model = project.get("base_model_path", "")
+    vae_mode = project.get("vae_mode", "baked")
+    vae_path = (project.get("vae_path") or "").strip()
+
+    lines = [
+        f"pretrained_model_name_or_path = {_toml_str(base_model)}",
+        f"dataset_config = {_toml_str(str(dataset_toml_path))}",
+        f"output_dir = {_toml_str(str(output_dir))}",
+        f"output_name = {_toml_str(slug)}",
+        'save_model_as = "safetensors"',
+        f"save_precision = {_toml_str(plan['save_precision'])}",
+        f"mixed_precision = {_toml_str(plan['mixed_precision'])}",
+        "no_half_vae = true",
+        f"max_train_epochs = {int(plan['epochs'])}",
+        f"save_every_n_epochs = {int(plan['save_every_n_epochs'])}",
+        f"network_module = {_toml_str('networks.lora')}",
+        f"network_dim = {int(plan['network_dim'])}",
+        f"network_alpha = {int(plan['network_alpha'])}",
+        f"unet_lr = {plan['unet_lr']}",
+        f"text_encoder_lr = {plan['text_encoder_lr']}",
+        f"learning_rate = {plan['unet_lr']}",
+        f"lr_scheduler = {_toml_str(plan['lr_scheduler'])}",
+        f"lr_scheduler_num_cycles = {int(plan['lr_scheduler_num_cycles'])}",
+        f"optimizer_type = {_toml_str(plan['optimizer_type'])}",
+        f"min_snr_gamma = {float(plan['min_snr_gamma'])}",
+        f"sdpa = {'true' if plan.get('sdpa', True) else 'false'}",
+        f"gradient_checkpointing = {'true' if plan.get('gradient_checkpointing', True) else 'false'}",
+        f"cache_latents = {'true' if plan.get('cache_latents', True) else 'false'}",
+        f"cache_latents_to_disk = {'true' if plan.get('cache_latents_to_disk', True) else 'false'}",
+        f"full_bf16 = {'true' if plan.get('full_bf16', False) else 'false'}",
+        "max_data_loader_n_workers = 2",
+        "persistent_data_loader_workers = true",
+        "seed = 42",
+        "clip_skip = 1",
+    ]
+
+    if vae_mode != "baked" and vae_path:
+        lines.append(f"vae = {_toml_str(vae_path)}")
+
+    if plan.get("use_locon") and int(plan.get("conv_dim", 0)) > 0:
+        conv_dim = int(plan["conv_dim"])
+        conv_alpha = int(plan.get("conv_alpha", max(1, conv_dim // 2)))
+        lines.append(f'network_args = ["conv_dim={conv_dim}", "conv_alpha={conv_alpha}"]')
+
+    if sample_prompts_path and int(plan.get("sample_every_n_epochs", 0)) > 0:
+        lines.extend(
+            [
+                f"sample_prompts = {_toml_str(str(sample_prompts_path))}",
+                f"sample_every_n_epochs = {int(plan['sample_every_n_epochs'])}",
+                f"sample_sampler = {_toml_str(DEFAULT_CHECKPOINT['default_sampler'])}",
+            ]
+        )
+
+    lines.append("")
+    return "\n".join(lines)

@@ -1,0 +1,118 @@
+"""Pydantic data models for SDXL LoRA Studio."""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Any, Literal, Optional
+from pydantic import BaseModel, Field
+
+
+class ModelFamily(str, Enum):
+    PONY = "pony"
+    SDXL = "sdxl"
+    ILLUSTRIOUS = "illustrious"
+
+
+class TrainingGoal(str, Enum):
+    PERSON = "person"
+    DETAIL = "detail"
+    STYLE = "style"
+    POSE = "pose"
+
+
+class VaeMode(str, Enum):
+    BAKED = "baked"
+    SDXL_FP16_FIX = "sdxl_fp16_fix"
+    CUSTOM = "custom"
+
+
+class CivitaiKeyRequest(BaseModel):
+    api_key: str = Field(..., min_length=1)
+
+
+class DownloadCheckpointRequest(BaseModel):
+    version_id: str = Field(default="3522815")
+    file_id: Optional[str] = Field(default=None)
+    filename: Optional[str] = Field(default=None)
+
+
+class ProjectSetupRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    trigger_word: str = Field(default="ohwx woman", min_length=1, max_length=120)
+    model_family: ModelFamily = Field(default=ModelFamily.PONY)
+    training_goal: TrainingGoal = Field(default=TrainingGoal.PERSON)
+    focus_note: str = Field(default="", max_length=300)
+    base_model_path: str = Field(default="")
+    vae_mode: VaeMode = Field(default=VaeMode.BAKED)
+    vae_path: str = Field(default="")
+    target_width: int = Field(default=832, ge=256, le=2048)
+    target_height: int = Field(default=1152, ge=256, le=2048)
+    use_pony_score_tags: bool = Field(default=False)
+
+
+class CropSpec(BaseModel):
+    image_id: str
+    # Normalized 0..1 coordinates in source image space
+    x: float = Field(ge=0.0, le=1.0)
+    y: float = Field(ge=0.0, le=1.0)
+    w: float = Field(gt=0.0, le=1.0)
+    h: float = Field(gt=0.0, le=1.0)
+    target_width: int = Field(ge=256, le=2048)
+    target_height: int = Field(ge=256, le=2048)
+
+
+class ApplyCropsRequest(BaseModel):
+    crops: list[CropSpec]
+    output_format: Literal["png", "jpeg"] = "png"
+
+
+class GenerateCaptionsRequest(BaseModel):
+    use_pony_score_tags: bool = False
+    strip_goal_tags: bool = True
+    rating_default: str = "rating_safe"
+    overwrite_existing: bool = True
+    mock_mode: bool = False
+
+
+class CaptionUpdateRequest(BaseModel):
+    sentence: Optional[str] = None
+    tags: Optional[list[str]] = None
+    raw_caption: Optional[str] = None
+
+
+class BulkCaptionRequest(BaseModel):
+    action: Literal["remove_tag", "prepend_tag", "append_tag", "find_replace"]
+    value: str = Field(..., min_length=1)
+    replace_with: str = ""
+
+
+class TrainingOverrides(BaseModel):
+    repeats: Optional[int] = Field(default=None, ge=1, le=50)
+    epochs: Optional[int] = Field(default=None, ge=1, le=40)
+    batch_size: Optional[int] = Field(default=None, ge=1, le=8)
+    unet_lr: Optional[float] = Field(default=None, gt=0.0, le=1e-2)
+    text_encoder_lr: Optional[float] = Field(default=None, ge=0.0, le=1e-2)
+    network_dim: Optional[int] = Field(default=None, ge=4, le=256)
+    network_alpha: Optional[int] = Field(default=None, ge=1, le=256)
+    min_snr_gamma: Optional[float] = Field(default=None, ge=0.0, le=20.0)
+    keep_tokens: Optional[int] = Field(default=None, ge=0, le=10)
+    use_locon: Optional[bool] = None
+    enable_bucket: Optional[bool] = None
+    save_every_n_epochs: Optional[int] = Field(default=None, ge=1, le=10)
+    sample_every_n_epochs: Optional[int] = Field(default=None, ge=0, le=10)
+
+
+class SamplePromptsRequest(BaseModel):
+    prompts: list[str] = Field(default_factory=list)
+
+
+class StartTrainingRequest(BaseModel):
+    overrides: Optional[TrainingOverrides] = None
+    sample_prompts: Optional[list[str]] = None
+    dry_run: bool = False
+
+
+class ApiMessage(BaseModel):
+    ok: bool = True
+    message: str = ""
+    data: Optional[dict[str, Any]] = None

@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Isolated subprocess worker for local JoyCaption Beta One (4-bit quantized).
+
+Running JoyCaption in a dedicated child process guarantees 100% of GPU VRAM
+is returned to the OS as soon as tagging finishes—before Kohya starts training.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+
+MODEL_ID = "fancyfeast/llama-joycaption-beta-one-hf-llava"
+
+SENTENCE_PROMPT = (
+    "Write a single concise, objective, plain-English sentence describing what is in this image "
+    "(subject, clothing, pose, expression, setting, lighting). Do not mention image quality or camera."
+)
+
+TAGS_PROMPT = (
+    "Write a comma-separated list of concise booru tags describing this image objectively. "
+    "Include exactly one content rating tag: rating_safe, rating_questionable, or rating_explicit. "
+    "Output only the comma-separated tags."
+)
+
+
+def emit(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+def parse_tags_and_rating(raw_text: str, default_rating: str = "rating_safe") -> tuple[list[str], str]:
+    cleaned = raw_text.replace("\n", ",").strip()
+    parts = [p.strip().lower() for p in cleaned.split(",") if p.strip()]
+    rating = default_rating
+    tags: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        norm = re.sub(r"\s+", " ", part).strip(" .;")
+        if not norm:
+            continue
+        if norm in ("rating_safe", "rating:safe", "safe", "general"):
+            rating = "rating_safe"
+            continue
+        if norm in ("rating_questionable", "rating:questionable", "questionable", "sensitive"):
+            rating = "rating_questionable"
+            continue
+        if norm in ("rating_explicit", "rating:explicit", "explicit", "nsfw"):
+            rating = "rating_explicit"
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            tags.append(norm)
+    return tags, rating
+
+
+def run_mock(items: list[dict[str, Any]], default_rating: str) -> None:
+    total = len(items)
+    for idx, item in enumerate(items, start=1):
+        stem = Path(item["path"]).stem.replace("_", " ")
+        sentence = f"A candid natural-light photograph featuring {stem} in a softly lit indoor setting"
+        tags = [
+            "1girl",
+            "solo",
+            "looking at viewer",
+            "brown hair",
+            "blue eyes",
+            "fair skin",
+            "casual shirt",
+            "standing",
+            "soft natural lighting",
+            "shallow depth of field",
+            "indoors",
+        ]
+        emit(
+            {
+                "type": "result",
+                "index": idx,
+                "total": total,
+                "image_id": item["id"],
+                "sentence": sentence,
+                "tags": tags,
+                "rating": default_rating,
+            }
+        )
+
+
+def run_joycaption(items: list[dict[str, Any]], default_rating: str) -> None:
+    import torch
+    from PIL import Image
+    from transformers import AutoProcessor, BitsAndBytesConfig, LlavaForConditionalGeneration
+
+    emit({"type": "status", "message": f"Loading {MODEL_ID} (4-bit quantized) onto GPU..."})
+
+    bnb_config = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=torch.bfloat16,
+        bnb_4bit_use_double_quant=True,
+    )
+
+    processor = AutoProcessor.from_pretrained(MODEL_ID)
+    model = LlavaForConditionalGeneration.from_pretrained(
+        MODEL_ID,
+        quantization_config=bnb_config,
+        device_map="auto",
+        torch_dtype=torch.bfloat16,
+    )
+    model.eval()
+
+    def ask(pil_img: Image.Image, prompt_text: str, max_new_tokens: int) -> str:
+        convo = [
+            {"role": "system", "content": "You are an objective, uncensored image captioning assistant for diffusion model datasets."},
+            {"role": "user", "content": prompt_text},
+        ]
+        convo_str = processor.apply_chat_template(convo, tokenize=False, add_generation_prompt=True)
+        inputs = processor(text=[convo_str], images=[pil_img], return_tensors="pt").to(model.device)
+        if "pixel_values" in inputs:
+            inputs["pixel_values"] = inputs["pixel_values"].to(torch.bfloat16)
+        with torch.no_grad():
+            output_ids = model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=True,
+                temperature=0.5,
+                top_p=0.9,
+                use_cache=True,
+            )[0]
+        gen_ids = output_ids[inputs["input_ids"].shape[1]:]
+        return processor.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+
+    total = len(items)
+    for idx, item in enumerate(items, start=1):
+        img_path = Path(item["path"])
+        with Image.open(img_path) as im:
+            rgb = im.convert("RGB")
+            sentence = ask(rgb, SENTENCE_PROMPT, max_new_tokens=90)
+            sentence = re.sub(r"\s+", " ", sentence).strip().rstrip(".")
+            raw_tags = ask(rgb, TAGS_PROMPT, max_new_tokens=160)
+            tags, rating = parse_tags_and_rating(raw_tags, default_rating=default_rating)
+
+        emit(
+            {
+                "type": "result",
+                "index": idx,
+                "total": total,
+                "image_id": item["id"],
+                "sentence": sentence,
+                "tags": tags,
+                "rating": rating,
+            }
+        )
+
+    del model
+    del processor
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="JoyCaption Beta One isolated tagging worker")
+    parser.add_argument("--manifest", required=True, help="Path to JSON file listing images")
+    parser.add_argument("--default-rating", default="rating_safe")
+    parser.add_argument("--mock", action="store_true", help="Run deterministic mock tagger (CPU/dev)")
+    args = parser.parse_args()
+
+    items = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    emit({"type": "status", "message": f"Starting tagging for {len(items)} images..."})
+
+    try:
+        if args.mock:
+            run_mock(items, args.default_rating)
+        else:
+            run_joycaption(items, args.default_rating)
+        emit({"type": "done", "count": len(items)})
+        return 0
+    except Exception as exc:
+        emit({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
