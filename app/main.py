@@ -74,6 +74,8 @@ from app.services.png_info import (
 )
 from app.services.trainer import detect_kohya_environment, training_runner
 from app.routes_merge import record_generate_active_state, router as merge_router
+from app.routes_models import router as models_router
+from app.services.model_manager import model_manager
 from app.services.checkpoint_sanitizer import prepare_checkpoint_for_kohya
 from app.services.training_plan import (
     DATASET_GUIDES,
@@ -91,6 +93,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 app = FastAPI(title=APP_TITLE, version=APP_VERSION)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 app.include_router(merge_router)
+app.include_router(models_router)
 
 
 def _require_project(slug: str) -> dict[str, Any]:
@@ -1136,11 +1139,44 @@ async def api_forge_loras(refresh: bool = True) -> dict[str, Any]:
             seen.add(key)
             merged.append(item)
 
+    sidecar_index = model_manager.get_lora_sidecar_index()
+
     for item in forge_loras:
         key = str(item.get("name", "")).lower()
         if key and key not in seen:
             seen.add(key)
             merged.append(item)
+
+    # Also include local LoRAs in /workspace/models/loras that aren't yet in Forge's list
+    seen_stems: set[str] = set()
+    for info in sidecar_index.values():
+        stem_key = info["stem"].lower()
+        if stem_key in seen_stems:
+            continue
+        seen_stems.add(stem_key)
+        if stem_key not in seen and info["filename"].lower() not in seen:
+            seen.add(stem_key)
+            merged.append(
+                {
+                    "name": info["stem"],
+                    "alias": info["stem"],
+                    "path": info["path"],
+                    "source": "local",
+                }
+            )
+
+    # Attach saved sidecar trigger_words & recommended_weight to matching LoRAs
+    for item in merged:
+        name_key = str(item.get("name", "")).lower()
+        alias_key = str(item.get("alias", "")).lower()
+        sc = sidecar_index.get(name_key) or sidecar_index.get(alias_key)
+        if sc:
+            if sc.get("trigger_words"):
+                item["trigger_words"] = sc["trigger_words"]
+            if sc.get("recommended_weight") is not None:
+                item["recommended_weight"] = sc["recommended_weight"]
+            if sc.get("base_model"):
+                item["base_model"] = sc["base_model"]
 
     return {
         "online": forge_online,

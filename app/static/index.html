@@ -21,7 +21,7 @@
         </div>
         <div>
           <div class="brand-title">Plinth</div>
-          <div class="brand-sub">Generate · LoRA Trainer · Merge · PNG Info</div>
+          <div class="brand-sub">Generate · LoRA Trainer · Merge · Models · PNG Info</div>
         </div>
       </div>
     </div>
@@ -31,7 +31,12 @@
       <button type="button" class="nav-mode-btn active" data-mode="generate">Generate</button>
       <button type="button" class="nav-mode-btn" data-mode="trainer">LoRA Trainer</button>
       <button type="button" class="nav-mode-btn" data-mode="merge">Merge</button>
+      <button type="button" class="nav-mode-btn" data-mode="models">Models</button>
       <button type="button" class="nav-mode-btn" data-mode="png-info">PNG Info</button>
+      <button type="button" id="downloadIndicatorPill" class="training-indicator-pill download-indicator-pill hidden" title="Model download in progress — open Models tab">
+        <span class="training-indicator-dot" aria-hidden="true"></span>
+        <span id="downloadIndicatorLabel">Downloading…</span>
+      </button>
       <button type="button" id="mergeIndicatorPill" class="training-indicator-pill merge-indicator-pill hidden" title="Merge job is running — open Merge tab">
         <span class="training-indicator-dot" aria-hidden="true"></span>
         <span id="mergeIndicatorLabel">Merging…</span>
@@ -1439,6 +1444,272 @@
       </div>
     </section>
 
+
+    <!-- ================================================================ -->
+    <!-- MODE 5: NATIVE MODELS TAB (CIVITAI BROWSER + MODEL MANAGER)      -->
+    <!-- ================================================================ -->
+    <section id="view-models" class="mode-view">
+      <div class="page-head models-page-head">
+        <div>
+          <h1>Models</h1>
+          <p class="muted">Browse and download checkpoints, LoRAs, VAEs, and text encoders from CivitAI, or manage your local model library.</p>
+        </div>
+        <div class="models-head-actions">
+          <div class="api-key-popover-wrap">
+            <button type="button" id="modelsApiKeyBtn" class="btn secondary sm">
+              <span>CivitAI Key:</span>
+              <span id="modelsApiKeyStatus" class="badge slate">Public Mode</span>
+            </button>
+            <div id="modelsApiKeyPopover" class="api-key-popover hidden" role="dialog" aria-label="Session CivitAI API Key">
+              <div class="api-key-popover-title">Session CivitAI API Key</div>
+              <p class="muted" style="font-size: 12px; margin-bottom: 10px;">
+                Optional. Public browsing &amp; downloads work without a key. Add a key for gated, early-access, or NSFW models. Stored in RAM only — never saved to disk.
+              </p>
+              <input type="password" id="modelsApiKeyInput" placeholder="Paste CivitAI API key…" autocomplete="off" />
+              <div class="api-key-popover-actions">
+                <button type="button" id="modelsApiKeySaveBtn" class="btn primary sm">Save in RAM</button>
+                <button type="button" id="modelsApiKeyClearBtn" class="btn secondary sm">Clear</button>
+                <button type="button" id="modelsApiKeyCloseBtn" class="btn ghost sm">Close</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Active & Recent Downloads Bar -->
+      <div id="modelsDownloadBar" class="card models-download-bar hidden">
+        <div class="models-download-bar-head">
+          <div class="models-download-bar-title">
+            <strong>Downloads</strong>
+            <span id="modelsDownloadCountBadge" class="badge primary">0 active</span>
+          </div>
+          <button type="button" id="modelsDownloadRefreshBtn" class="btn ghost sm">Refresh</button>
+        </div>
+        <div id="modelsDownloadList" class="models-download-list"></div>
+      </div>
+
+      <!-- Sub-tab Bar -->
+      <div class="models-subtabs" role="tablist" aria-label="Models Sections">
+        <button type="button" class="models-subtab-btn active" data-models-tab="browse" role="tab" aria-selected="true">Browse CivitAI</button>
+        <button type="button" class="models-subtab-btn" data-models-tab="installed" role="tab" aria-selected="false">Installed Models <span id="modelsInstalledTotalBadge" class="badge slate" style="margin-left: 6px;">0</span></button>
+      </div>
+
+      <!-- SUB-TAB 1: BROWSE CIVITAI -->
+      <div id="models-panel-browse" class="models-panel active">
+        <div class="card models-toolbar-card">
+          <form id="civitaiSearchForm" class="civitai-search-row">
+            <input
+              type="text"
+              id="civitaiSearchInput"
+              placeholder="Search CivitAI models, or paste a CivitAI URL / Model ID…"
+              autocomplete="off"
+            />
+            <button type="submit" id="civitaiSearchBtn" class="btn primary">Search</button>
+          </form>
+
+          <div class="civitai-filters-row">
+            <label class="field compact">
+              <span>Type</span>
+              <select id="civitaiTypeFilter">
+                <option value="">All Types</option>
+                <option value="Checkpoint">Checkpoint</option>
+                <option value="LORA">LoRA</option>
+                <option value="VAE">VAE</option>
+                <option value="TextualInversion">Embedding (TI)</option>
+              </select>
+            </label>
+            <label class="field compact">
+              <span>Base Model</span>
+              <select id="civitaiBaseFilter">
+                <option value="">All Base Models</option>
+                <option value="SDXL 1.0">SDXL 1.0</option>
+                <option value="Pony">Pony</option>
+                <option value="Illustrious">Illustrious</option>
+                <option value="SD 1.5">SD 1.5</option>
+                <option value="Flux.1 D">Flux.1 D</option>
+              </select>
+            </label>
+            <label class="field compact">
+              <span>Sort</span>
+              <select id="civitaiSortFilter">
+                <option value="Most Downloaded">Most Downloaded</option>
+                <option value="Highest Rated">Highest Rated</option>
+                <option value="Newest">Newest</option>
+              </select>
+            </label>
+            <label class="civitai-nsfw-toggle" title="Include NSFW results (thumbnails stay softly blurred until hovered)">
+              <input type="checkbox" id="civitaiNsfwToggle" />
+              <span>Include NSFW</span>
+            </label>
+          </div>
+        </div>
+
+        <div id="civitaiStatusBanner" class="models-status-banner hidden"></div>
+        <div id="civitaiCardGrid" class="models-card-grid"></div>
+
+        <div id="civitaiPaginationRow" class="models-pagination hidden">
+          <button type="button" id="civitaiLoadMoreBtn" class="btn secondary">Load More Results</button>
+        </div>
+      </div>
+
+      <!-- SUB-TAB 2: INSTALLED MODELS -->
+      <div id="models-panel-installed" class="models-panel">
+        <div class="card models-toolbar-card">
+          <div class="installed-toolbar-row">
+            <div id="installedCategoryPills" class="installed-category-pills">
+              <button type="button" class="chip active" data-cat="">All</button>
+              <button type="button" class="chip" data-cat="checkpoints">Checkpoints</button>
+              <button type="button" class="chip" data-cat="loras">LoRAs</button>
+              <button type="button" class="chip" data-cat="vae">VAEs</button>
+              <button type="button" class="chip" data-cat="text_encoder">Text Encoders</button>
+              <button type="button" class="chip" data-cat="embeddings">Embeddings</button>
+            </div>
+            <div class="installed-search-wrap">
+              <input type="text" id="installedSearchInput" placeholder="Filter local models, triggers, notes…" autocomplete="off" />
+              <button type="button" id="installedRefreshBtn" class="btn secondary sm">Refresh</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="installedCardGrid" class="models-card-grid"></div>
+      </div>
+    </section>
+
+    <!-- CivitAI Model Detail Modal -->
+    <div id="civitaiDetailModal" class="models-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="civitaiDetailTitle">
+      <div class="models-modal-sheet">
+        <div class="models-modal-head">
+          <div>
+            <h2 id="civitaiDetailTitle">Model Details</h2>
+            <div id="civitaiDetailSub" class="muted" style="font-size: 13px;"></div>
+          </div>
+          <button type="button" id="civitaiDetailCloseBtn" class="btn ghost sm" aria-label="Close">✕</button>
+        </div>
+        <div class="models-modal-body">
+          <div class="civitai-detail-layout">
+            <div class="civitai-detail-media">
+              <div id="civitaiDetailHeroWrap" class="civitai-detail-hero-wrap">
+                <img id="civitaiDetailHero" alt="Model preview" />
+              </div>
+              <div id="civitaiDetailThumbs" class="civitai-detail-thumbs"></div>
+            </div>
+
+            <div class="civitai-detail-info">
+              <div class="civitai-detail-badges" id="civitaiDetailBadges"></div>
+
+              <label class="field compact">
+                <span>Version</span>
+                <select id="civitaiDetailVersionSelect"></select>
+              </label>
+
+              <label class="field compact" style="margin-top: 10px;">
+                <span>File</span>
+                <select id="civitaiDetailFileSelect"></select>
+              </label>
+              <div id="civitaiDetailFileMeta" class="muted" style="font-size: 12px; margin-top: 4px;"></div>
+
+              <div class="form-row-2" style="margin-top: 10px;">
+                <label class="field compact">
+                  <span>Destination Folder</span>
+                  <select id="civitaiDetailDestSelect">
+                    <option value="checkpoints">Checkpoints (/models/checkpoints)</option>
+                    <option value="loras">LoRAs (/models/loras)</option>
+                    <option value="vae">VAEs (/models/vae)</option>
+                    <option value="text_encoder">Text Encoders (/models/text_encoder)</option>
+                    <option value="embeddings">Embeddings (/models/embeddings)</option>
+                  </select>
+                </label>
+                <label class="field compact">
+                  <span>Recommended LoRA Weight <span class="muted">(optional)</span></span>
+                  <input type="number" id="civitaiDetailRecWeight" step="0.05" min="-2" max="2" placeholder="e.g. 0.8" />
+                </label>
+              </div>
+
+              <label class="field compact" style="margin-top: 10px;">
+                <span>Save Filename</span>
+                <input type="text" id="civitaiDetailFilename" />
+              </label>
+
+              <div id="civitaiDetailTriggersWrap" class="civitai-detail-triggers hidden">
+                <div class="civitai-detail-triggers-head">
+                  <strong>Trigger Words</strong>
+                  <button type="button" id="civitaiDetailCopyTriggersBtn" class="btn ghost sm">Copy All</button>
+                </div>
+                <div id="civitaiDetailTriggersList" class="trigger-pills-wrap"></div>
+              </div>
+
+              <div class="civitai-detail-actions">
+                <button type="button" id="civitaiDetailDownloadBtn" class="btn primary">Download Model</button>
+                <a id="civitaiDetailExternalLink" href="#" target="_blank" rel="noopener" class="btn secondary">View on CivitAI ↗</a>
+              </div>
+
+              <div id="civitaiDetailNotesWrap" class="civitai-detail-notes hidden">
+                <div class="civitai-detail-notes-label">Creator Notes</div>
+                <div id="civitaiDetailNotes" class="civitai-detail-notes-body"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Edit Local Model Metadata Modal -->
+    <div id="localMetaModal" class="models-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="localMetaTitle">
+      <div class="models-modal-sheet models-modal-sm">
+        <div class="models-modal-head">
+          <h2 id="localMetaTitle">Edit Model Metadata</h2>
+          <button type="button" id="localMetaCloseBtn" class="btn ghost sm" aria-label="Close">✕</button>
+        </div>
+        <div class="models-modal-body">
+          <div id="localMetaFileLabel" class="muted" style="font-size: 12.5px; margin-bottom: 10px;"></div>
+          <label class="field compact">
+            <span>Display Name</span>
+            <input type="text" id="localMetaName" />
+          </label>
+          <div class="form-row-2" style="margin-top: 10px;">
+            <label class="field compact">
+              <span>Base Model / Architecture</span>
+              <input type="text" id="localMetaBaseModel" placeholder="e.g. Pony, SDXL 1.0, SD 1.5" />
+            </label>
+            <label class="field compact">
+              <span>Recommended Weight</span>
+              <input type="number" id="localMetaRecWeight" step="0.05" min="-2" max="2" placeholder="e.g. 0.8" />
+            </label>
+          </div>
+          <label class="field compact" style="margin-top: 10px;">
+            <span>Trigger Words <span class="muted">(comma-separated)</span></span>
+            <textarea id="localMetaTriggers" rows="3" placeholder="word1, word2"></textarea>
+          </label>
+          <label class="field compact" style="margin-top: 10px;">
+            <span>Notes</span>
+            <textarea id="localMetaNotes" rows="3" placeholder="Preferred sampler, CFG, usage tips…"></textarea>
+          </label>
+          <div class="models-modal-footer">
+            <button type="button" id="localMetaCancelBtn" class="btn secondary">Cancel</button>
+            <button type="button" id="localMetaSaveBtn" class="btn primary">Save Metadata</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Delete Confirmation Modal -->
+    <div id="localDeleteModal" class="models-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="localDeleteTitle">
+      <div class="models-modal-sheet models-modal-sm">
+        <div class="models-modal-head">
+          <h2 id="localDeleteTitle">Delete Model?</h2>
+          <button type="button" id="localDeleteCloseBtn" class="btn ghost sm" aria-label="Close">✕</button>
+        </div>
+        <div class="models-modal-body">
+          <p style="font-size: 14px;">This will permanently remove the model file, its saved metadata, and cached preview thumbnail from disk:</p>
+          <div id="localDeleteTargetName" class="delete-target-box"></div>
+          <div class="models-modal-footer">
+            <button type="button" id="localDeleteCancelBtn" class="btn secondary">Cancel</button>
+            <button type="button" id="localDeleteConfirmBtn" class="btn danger">Delete Permanently</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
   </main>
 
   <!-- Fullscreen Image Lightbox (Generate gallery + Quick Epoch Compare) -->
@@ -1462,5 +1733,6 @@
 
   <script src="/static/app.js"></script>
   <script src="/static/merge.js"></script>
+  <script src="/static/models.js"></script>
 </body>
 </html>

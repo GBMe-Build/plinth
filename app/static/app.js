@@ -182,6 +182,9 @@ function setWorkspaceMode(mode) {
   if (mode === "merge" && typeof window.onMergeTabOpen === "function") {
     window.onMergeTabOpen();
   }
+  if (mode === "models" && typeof window.onModelsTabOpen === "function") {
+    window.onModelsTabOpen();
+  }
   rememberUiLocation();
 }
 
@@ -238,14 +241,27 @@ async function init() {
 
 function updateCivitaiBadge(hasKey) {
   const badge = $("civitaiKeyBadge");
-  if (hasKey) {
-    badge.textContent = "Active in RAM";
-    badge.className = "badge emerald";
-  } else {
-    badge.textContent = "Not set";
-    badge.className = "badge slate";
+  if (badge) {
+    if (hasKey) {
+      badge.textContent = "Active in RAM";
+      badge.className = "badge emerald";
+    } else {
+      badge.textContent = "Not set";
+      badge.className = "badge slate";
+    }
+  }
+  const modelsBadge = $("modelsApiKeyStatus");
+  if (modelsBadge) {
+    if (hasKey) {
+      modelsBadge.textContent = "Active in RAM";
+      modelsBadge.className = "badge emerald";
+    } else {
+      modelsBadge.textContent = "Public Mode";
+      modelsBadge.className = "badge slate";
+    }
   }
 }
+window.updateCivitaiBadge = updateCivitaiBadge;
 
 async function refreshLocalModels() {
   try {
@@ -457,7 +473,7 @@ async function restoreUiAfterReload() {
     if (running && state.project && running.slug === state.project.slug && saved.mode === "trainer") {
       goToStep(4);
     }
-    if (saved.mode && ["generate", "trainer", "png-info"].includes(saved.mode)) {
+    if (saved.mode && ["generate", "trainer", "merge", "models", "png-info"].includes(saved.mode)) {
       setWorkspaceMode(saved.mode);
     }
   } catch (err) {
@@ -2429,9 +2445,38 @@ async function refreshForgeState() {
   }
 }
 
+function cacheForgeLoraMeta(loras) {
+  if (!state.loraMetaByName) state.loraMetaByName = {};
+  (loras || []).forEach((l) => {
+    if (!l || !l.name) return;
+    state.loraMetaByName[String(l.name).toLowerCase()] = {
+      trigger_words: Array.isArray(l.trigger_words) ? l.trigger_words : [],
+      recommended_weight: typeof l.recommended_weight === "number" ? l.recommended_weight : null,
+      base_model: l.base_model || "",
+    };
+  });
+}
+
+function appendTriggerWordsToPrompt(words) {
+  const promptEl = $("genPrompt");
+  if (!promptEl || !Array.isArray(words) || !words.length) return;
+  const current = promptEl.value || "";
+  const lower = current.toLowerCase();
+  const toAdd = words.filter((w) => w && !lower.includes(String(w).toLowerCase()));
+  if (!toAdd.length) {
+    showToast("Trigger words are already in your prompt.");
+    return;
+  }
+  const sep = current.trim() ? (current.trim().endsWith(",") ? " " : ", ") : "";
+  promptEl.value = current.trim() + sep + toAdd.join(", ");
+  promptEl.dispatchEvent(new Event("input", { bubbles: true }));
+  showToast("Added trigger words: " + toAdd.join(", "));
+}
+
 async function loadForgeLorasOnly() {
   try {
     const lorasRes = await api("/api/forge/loras");
+    cacheForgeLoraMeta(lorasRes.loras || []);
     const select = $("genLoraSelect");
     const items = (lorasRes.loras || []).map((l) => ({
       value: l.name,
@@ -2468,6 +2513,7 @@ async function loadForgeCatalogs(currentModel) {
   }
 
   if (lorasRes.status === "fulfilled" && lorasRes.value && Array.isArray(lorasRes.value.loras)) {
+    cacheForgeLoraMeta(lorasRes.value.loras);
     const select = $("genLoraSelect");
     select.innerHTML = '<option value="">Select a LoRA to add…</option>';
     lorasRes.value.loras.forEach((l) => {
@@ -2593,6 +2639,19 @@ function renderActiveLoraChips() {
     };
 
     row.appendChild(name);
+    const meta = (state.loraMetaByName && state.loraMetaByName[String(lora.name || "").toLowerCase()]) || null;
+    const triggers = (lora.trigger_words && lora.trigger_words.length)
+      ? lora.trigger_words
+      : (meta && meta.trigger_words ? meta.trigger_words : []);
+    if (triggers.length > 0) {
+      const trigBtn = document.createElement("button");
+      trigBtn.type = "button";
+      trigBtn.className = "lora-chip-triggers-btn";
+      trigBtn.textContent = "+ Triggers";
+      trigBtn.title = "Insert saved trigger words: " + triggers.join(", ");
+      trigBtn.onclick = () => appendTriggerWordsToPrompt(triggers);
+      row.appendChild(trigBtn);
+    }
     row.appendChild(slider);
     row.appendChild(weightInput);
     row.appendChild(removeBtn);
@@ -3608,7 +3667,13 @@ function wirePlinthEvents() {
       if (state.genLoras.some((l) => l.name === name)) {
         return showToast("LoRA is already active.");
       }
-      state.genLoras.push({ name, weight: 0.8 });
+      const meta = (state.loraMetaByName && state.loraMetaByName[String(name).toLowerCase()]) || null;
+      const defaultW = (meta && typeof meta.recommended_weight === "number") ? meta.recommended_weight : 0.8;
+      state.genLoras.push({
+        name,
+        weight: defaultW,
+        trigger_words: (meta && meta.trigger_words) ? meta.trigger_words : [],
+      });
       renderActiveLoraChips();
     };
   }
@@ -4035,3 +4100,48 @@ function initLightboxAndPresets() {
     }
   });
 }
+
+
+/* ========================================================================
+   PHASE 2 INTEGRATION: USE MODEL IN GENERATE
+   ======================================================================== */
+window.setWorkspaceMode = setWorkspaceMode;
+window.refreshLocalModels = refreshLocalModels;
+window.useModelInGenerate = async function (category, item) {
+  setWorkspaceMode("generate");
+  if (!item) return;
+  const stem = String(item.filename || "").replace(/\.[^.]+$/, "");
+  if (category === "loras") {
+    const exists = state.genLoras.some((l) => String(l.name).toLowerCase() === stem.toLowerCase());
+    if (!exists) {
+      const w = typeof item.recommended_weight === "number" ? item.recommended_weight : 0.8;
+      state.genLoras.push({
+        name: stem,
+        weight: w,
+        trigger_words: Array.isArray(item.trigger_words) ? item.trigger_words : [],
+      });
+      renderActiveLoraChips();
+    }
+    showToast("Added LoRA " + stem + " to Generate.");
+    return;
+  }
+  if (category === "checkpoints") {
+    const sel = $("genModelSelect");
+    if (sel) {
+      const target = Array.from(sel.options).find(
+        (o) => o.value.toLowerCase().includes(stem.toLowerCase()) || o.textContent.toLowerCase().includes(stem.toLowerCase())
+      );
+      if (target) {
+        sel.value = target.value;
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+        showToast("Selected checkpoint " + stem + " in Generate.");
+        return;
+      }
+    }
+    showToast("Switched to Generate — refresh Forge models if " + stem + " is not listed yet.");
+    return;
+  }
+  if (category === "vae" || category === "text_encoder") {
+    showToast("Switched to Generate — select " + item.filename + " in the VAE / Text Encoder controls.");
+  }
+};
