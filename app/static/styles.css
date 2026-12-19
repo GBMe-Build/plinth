@@ -667,3 +667,23 @@ input:focus, select:focus, textarea:focus {
     grid-template-columns: 1fr;
   }
 }
+
+/* Cropper Previous / Next navigation */
+.cropper-nav {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.cropper-nav .btn { min-width: 110px; }
+.cropper-nav .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+#cropperCounter {
+  min-width: 64px;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+.cropper-nav-hint { text-align: center; margin: 8px 0 0; }

@@ -60,3 +60,31 @@ def test_civitai_key_session_roundtrip_stays_in_memory(client: TestClient, temp_
     for path in temp_workspace.rglob("*"):
         if path.is_file():
             assert dummy not in path.read_text(encoding="utf-8", errors="ignore")
+
+
+def test_cropper_prev_next_controls_present(client: TestClient) -> None:
+    html = client.get("/").text
+    for element_id in ("cropPrevBtn", "cropNextBtn", "cropperCounter", "cropperNav"):
+        assert f'id="{element_id}"' in html
+    assert "← Previous" in html
+    assert "Next →" in html
+    # Existing cropper controls are still there
+    for element_id in ("perImageFlipBtn", "resetCropBtn", "applyCropsBtn", "cropZoomSlider"):
+        assert f'id="{element_id}"' in html
+
+
+def test_cropper_prev_next_wiring_saves_before_stepping(client: TestClient) -> None:
+    js = client.get("/static/app.js").text
+    assert '$("cropPrevBtn").onclick = () => stepCropper(-1);' in js
+    assert '$("cropNextBtn").onclick = () => stepCropper(1);' in js
+    step_body = js.split("async function stepCropper(", 1)[1].split("\n}\n", 1)[0]
+    assert "await saveSingleCrop(current);" in step_body
+    assert step_body.index("await saveSingleCrop(current);") < step_body.index("state.selectedImageId = target.id;")
+    assert 'method: "PUT"' in js.split("async function saveSingleCrop(", 1)[1].split("\n}\n", 1)[0]
+    # Keyboard arrows, ignoring typing in form fields
+    assert 'e.key !== "ArrowLeft" && e.key !== "ArrowRight"' in js
+    assert '["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName)' in js
+    # Boundary disabling
+    nav_body = js.split("function updateCropperNav(", 1)[1].split("\n}\n", 1)[0]
+    assert '$("cropPrevBtn").disabled = state.cropNavBusy || idx <= 0;' in nav_body
+    assert '$("cropNextBtn").disabled = state.cropNavBusy || idx >= images.length - 1;' in nav_body

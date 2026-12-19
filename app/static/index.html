@@ -344,6 +344,13 @@
               <span id="cropSizeReadout" class="muted small">—</span>
             </label>
           </div>
+
+          <div class="cropper-nav" id="cropperNav">
+            <button type="button" class="btn secondary sm" id="cropPrevBtn" disabled title="Save this crop and go to the previous photo (Left Arrow)">← Previous</button>
+            <span id="cropperCounter" class="badge slate" aria-live="polite">—</span>
+            <button type="button" class="btn secondary sm" id="cropNextBtn" disabled title="Save this crop and go to the next photo (Right Arrow)">Next →</button>
+          </div>
+          <p class="muted small cropper-nav-hint" id="cropperNavHint">Tip: use ← / → arrow keys to move between photos. Each move saves the current crop.</p>
         </div>
       </div>
     </section>

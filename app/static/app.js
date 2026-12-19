@@ -20,6 +20,7 @@ const state = {
   // Polling timers
   captionPollTimer: null,
   trainPollTimer: null,
+  cropNavBusy: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -459,6 +460,7 @@ function renderCropper() {
     $("upscaleWarningBanner").classList.add("hidden");
     $("imageWarningsList").innerHTML = "";
     $("cropperMeta").textContent = "Select a photo on the left to adjust framing";
+    updateCropperNav();
     return;
   }
 
@@ -466,6 +468,7 @@ function renderCropper() {
   $("perImageFlipBtn").disabled = false;
   $("resetCropBtn").disabled = false;
   $("cropZoomSlider").disabled = false;
+  updateCropperNav();
   $("cropperMeta").textContent =
     img.original_filename + " (" + img.width + "×" + img.height + ") → " + img.target_width + "×" + img.target_height;
 
@@ -598,6 +601,80 @@ async function uploadPhotoFiles(fileList) {
   } catch (err) {
     showToast("Upload failed: " + err.message);
   }
+}
+
+function cropperImages() {
+  return (state.project && state.project.images) || [];
+}
+
+function updateCropperNav() {
+  const images = cropperImages();
+  const idx = images.findIndex((i) => i.id === state.selectedImageId);
+  const counter = $("cropperCounter");
+  if (idx < 0) {
+    counter.textContent = images.length ? "— / " + images.length : "—";
+    $("cropPrevBtn").disabled = true;
+    $("cropNextBtn").disabled = true;
+    return;
+  }
+  counter.textContent = (idx + 1) + " / " + images.length;
+  $("cropPrevBtn").disabled = state.cropNavBusy || idx <= 0;
+  $("cropNextBtn").disabled = state.cropNavBusy || idx >= images.length - 1;
+}
+
+async function saveSingleCrop(img) {
+  const res = await api(
+    "/api/projects/" + encodeURIComponent(state.project.slug) + "/images/" + encodeURIComponent(img.id) + "/crop",
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        image_id: img.id,
+        x: img.crop.x,
+        y: img.crop.y,
+        w: img.crop.w,
+        h: img.crop.h,
+        target_width: img.target_width,
+        target_height: img.target_height,
+      }),
+    }
+  );
+  // Merge only this image back, so unsaved adjustments on other photos stay intact.
+  if (res.image) {
+    const images = cropperImages();
+    const i = images.findIndex((x) => x.id === img.id);
+    if (i >= 0) images[i] = res.image;
+  }
+  return res;
+}
+
+async function stepCropper(delta) {
+  if (state.cropNavBusy || state.step !== 2) return;
+  const images = cropperImages();
+  const idx = images.findIndex((i) => i.id === state.selectedImageId);
+  if (idx < 0) return;
+  const nextIdx = idx + delta;
+  if (nextIdx < 0 || nextIdx >= images.length) return;
+
+  const current = images[idx];
+  state.cropNavBusy = true;
+  updateCropperNav();
+  try {
+    await saveSingleCrop(current);
+  } catch (err) {
+    state.cropNavBusy = false;
+    updateCropperNav();
+    showToast("Could not save crop: " + err.message);
+    return;
+  }
+  state.cropNavBusy = false;
+  const fresh = cropperImages();
+  const target = fresh[nextIdx];
+  if (target) state.selectedImageId = target.id;
+  renderPhotoGallery();
+  renderCropper();
+  const tile = document.querySelector("#photoGallery .photo-tile.selected");
+  if (tile && tile.scrollIntoView) tile.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 
 async function applyAllCrops() {
@@ -1125,6 +1202,20 @@ function wireEvents() {
     img.crop = computeAutoCenterCropJS(img.width, img.height, img.target_width, img.target_height);
     renderCropper();
   };
+
+  $("cropPrevBtn").onclick = () => stepCropper(-1);
+  $("cropNextBtn").onclick = () => stepCropper(1);
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    if (state.step !== 2 || e.altKey || e.ctrlKey || e.metaKey) return;
+    const t = e.target;
+    if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName))) return;
+    if (!$("step-2") || !$("step-2").classList.contains("active")) return;
+    if (!getSelectedImage()) return;
+    e.preventDefault();
+    stepCropper(e.key === "ArrowLeft" ? -1 : 1);
+  });
 
   $("applyCropsBtn").onclick = applyAllCrops;
 

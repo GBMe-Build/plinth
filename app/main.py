@@ -22,6 +22,7 @@ from app.config import (
 )
 from app.models import (
     ApplyCropsRequest,
+    CropSpec,
     BulkCaptionRequest,
     CaptionUpdateRequest,
     CivitaiKeyRequest,
@@ -440,6 +441,54 @@ def api_apply_crops(slug: str, body: ApplyCropsRequest) -> dict[str, Any]:
         "images": images,
         "plan": plan,
     }
+
+
+@app.put("/api/projects/{slug}/images/{image_id}/crop")
+def api_save_single_crop(slug: str, image_id: str, spec: CropSpec) -> dict[str, Any]:
+    """Persist one photo's crop (used by the cropper's Previous/Next navigation).
+
+    Saves the crop box and target size for just this image. If crops have already
+    been applied for the dataset, this image's cropped file is regenerated too.
+    Other images are left untouched.
+    """
+    project = _require_project(slug)
+    images = project.get("images", [])
+    img = next((i for i in images if i.get("id") == image_id), None)
+    if img is None:
+        raise HTTPException(status_code=404, detail="Image not found.")
+
+    x, y, w, h = spec.x, spec.y, spec.w, spec.h
+    tw, th = snap_to_64(spec.target_width), snap_to_64(spec.target_height)
+    img["crop"] = {"x": x, "y": y, "w": w, "h": h}
+    img["target_width"] = tw
+    img["target_height"] = th
+
+    cropped_dir = project.get("cropped_dir")
+    if img.get("cropped") and img.get("cropped_filename") and cropped_dir and Path(cropped_dir).is_dir():
+        dirs = project_store.ensure_project_dirs(slug)
+        dest_path = Path(cropped_dir) / img["cropped_filename"]
+        ext = dest_path.suffix.lower().lstrip(".")
+        result = apply_crop_and_save(
+            src_path=dirs["raw"] / img["raw_filename"],
+            dest_path=dest_path,
+            x=x,
+            y=y,
+            w=w,
+            h=h,
+            target_w=tw,
+            target_h=th,
+            output_format="jpeg" if ext in ("jpg", "jpeg") else "png",
+        )
+        img["target_width"] = result["width"]
+        img["target_height"] = result["height"]
+        img["upscale_warning"] = result["upscale_warning"]
+        if img.get("caption_raw"):
+            write_caption_file(Path(cropped_dir), img["cropped_filename"], img["caption_raw"])
+        project["mixed_orientations"] = _has_mixed_orientations(images)
+
+    project["images"] = images
+    project_store.save_project(slug, project)
+    return {"ok": True, "image": img, "images": images}
 
 
 @app.get("/api/projects/{slug}/dataset.zip")
