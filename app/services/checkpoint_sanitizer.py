@@ -54,6 +54,11 @@ def _tensor_keys(header: dict[str, Any]) -> list[str]:
 
 
 def cached_clean_path(src: Path) -> Path:
+    return src.parent / CACHE_DIR_NAME / f"{src.stem}.kohya_clean_v2.safetensors"
+
+
+def legacy_clean_path(src: Path) -> Path:
+    """v1 cache name (only handled '.wrapped.' keys); removed when v2 is built."""
     return src.parent / CACHE_DIR_NAME / f"{src.stem}.kohya_clean.safetensors"
 
 
@@ -62,43 +67,123 @@ def _cache_is_valid(cache: Path, src: Path) -> bool:
         if not cache.is_file() or cache.stat().st_mtime < src.stat().st_mtime:
             return False
         _, header = read_safetensors_header(cache)
-        return not find_wrapped_keys(header)
+        return not plan_key_changes(header)
     except Exception:
         return False
 
 
-def write_sanitized_safetensors(src: Path, dest: Path) -> dict[str, Any]:
-    """Stream-rewrite src to dest, renaming or dropping '.wrapped.' keys.
+TE2_PREFIX = "conditioner.embedders.1.model."
+TE2_TOKEN_EMBEDDING = TE2_PREFIX + "token_embedding.weight"
+TE2_POSITIONAL = TE2_PREFIX + "positional_embedding"
 
-    - ".wrapped." key whose clean name already exists -> dropped (duplicate).
-    - ".wrapped." key whose clean name does not exist -> renamed, bytes kept.
+
+def _te2_canonical_target(key: str) -> Optional[str]:
+    """Map a stray HuggingFace-style TE2 (OpenCLIP-G) key to its OpenCLIP name.
+
+    Returns the canonical key if the key is a stray duplicate/alternate name,
+    or None if it is not a recognized stray key.
+    """
+    if not key.startswith(TE2_PREFIX):
+        return None
+    rest = key[len(TE2_PREFIX):]
+    if rest == "token_embedding.weight":
+        return None
+    if ".embeddings.embeddings." in rest:
+        if rest.endswith("token_embedding.weight"):
+            return TE2_TOKEN_EMBEDDING
+        if rest.endswith("position_embedding.weight"):
+            return TE2_POSITIONAL
+    if rest in (
+        "text_model.embeddings.token_embedding.weight",
+        "transformer.text_model.embeddings.token_embedding.weight",
+        "transformer.embeddings.token_embedding.weight",
+    ):
+        return TE2_TOKEN_EMBEDDING
+    if rest in (
+        "text_model.embeddings.position_embedding.weight",
+        "transformer.text_model.embeddings.position_embedding.weight",
+        "transformer.embeddings.position_embedding.weight",
+    ):
+        return TE2_POSITIONAL
+    return None
+
+
+def plan_key_changes(header: dict) -> dict:
+    """Return {original_key: new_key_or_None_to_drop} for every key that must change."""
+    keys = _tensor_keys(header)
+    keyset = set(keys)
+    changes: dict = {}
+    claimed: set = set()
+
+    def target_taken(target: str, source: str) -> bool:
+        return (target in keyset and target != source) or target in claimed
+
+    # Pass 1: unwrap '.wrapped.' keys.
+    for key in keys:
+        if WRAPPED not in key:
+            continue
+        clean = key.replace(WRAPPED, ".")
+        te2_target = _te2_canonical_target(clean)
+        if te2_target is not None:
+            # The unwrapped name is itself a stray TE2 name.
+            if target_taken(te2_target, key):
+                changes[key] = None
+            else:
+                changes[key] = te2_target
+                claimed.add(te2_target)
+            continue
+        if target_taken(clean, key):
+            changes[key] = None
+        else:
+            changes[key] = clean
+            claimed.add(clean)
+
+    # Pass 2: stray TE2 keys (including keys that became stray after unwrapping).
+    for key in keys:
+        if key in changes and changes[key] is None:
+            continue
+        effective = changes.get(key, key)
+        target = _te2_canonical_target(effective)
+        if target is None:
+            continue
+        if target_taken(target, key):
+            changes[key] = None
+        else:
+            changes[key] = target
+            claimed.add(target)
+    return changes
+
+
+def write_sanitized_safetensors(src: Path, dest: Path) -> dict:
+    """Stream-rewrite src to dest applying plan_key_changes().
+
     Tensor bytes, dtypes, shapes and __metadata__ are preserved exactly.
     Writes to a .tmp file and atomically replaces dest.
     """
     header_len, header = read_safetensors_header(src)
     data_start = 8 + header_len
-    original_keys = set(_tensor_keys(header))
+    changes = plan_key_changes(header)
 
-    new_header: dict[str, Any] = {}
+    new_header: dict = {}
     if "__metadata__" in header:
         new_header["__metadata__"] = header["__metadata__"]
 
-    kept: list[tuple[str, int, int]] = []  # (new_key, old_start, old_end)
-    renamed: list[str] = []
-    dropped: list[str] = []
-    planned_names: set[str] = set()
+    kept: list = []  # (new_key, old_start, old_end)
+    renamed: list = []
+    dropped: list = []
+    planned_names: set = set()
 
     for key in _tensor_keys(header):
         info = header[key]
         start, end = info["data_offsets"]
-        new_key = key
-        if WRAPPED in key:
-            clean_key = key.replace(WRAPPED, ".")
-            if clean_key in original_keys or clean_key in planned_names:
+        if key in changes:
+            new_key = changes[key]
+            if new_key is None:
                 dropped.append(key)
                 continue
-            new_key = clean_key
-            renamed.append(key)
+            renamed.append((key, new_key))
+        else:
+            new_key = key
         if new_key in planned_names:
             dropped.append(key)
             continue
@@ -146,10 +231,10 @@ def write_sanitized_safetensors(src: Path, dest: Path) -> dict[str, Any]:
 
 
 def prepare_checkpoint_for_kohya(
-    checkpoint_path: str | Path,
+    checkpoint_path,
     log: Optional[Callable[[str], None]] = None,
 ) -> Path:
-    """Return a checkpoint path Kohya can load, sanitizing '.wrapped.' keys if needed."""
+    """Return a checkpoint path Kohya can load, sanitizing stray CLIP keys if needed."""
 
     def _log(msg: str) -> None:
         if log:
@@ -165,16 +250,17 @@ def prepare_checkpoint_for_kohya(
         _log(f"[Studio] Could not inspect checkpoint header ({exc}); using original checkpoint.")
         return src
 
-    wrapped = find_wrapped_keys(header)
-    if not wrapped:
+    changes = plan_key_changes(header)
+    if not changes:
         return src
 
     cache = cached_clean_path(src)
     if _cache_is_valid(cache, src):
         _log(
-            f"[Studio] Checkpoint has {len(wrapped)} incompatible '.wrapped.' CLIP key(s); "
+            f"[Studio] Checkpoint has {len(changes)} CLIP key(s) Kohya cannot load; "
             f"reusing cached clean copy: {cache}"
         )
+        _remove_legacy_cache(src)
         return cache
 
     try:
@@ -183,8 +269,22 @@ def prepare_checkpoint_for_kohya(
         _log(f"[Studio] WARNING: could not write sanitized checkpoint ({exc}); using original checkpoint.")
         return src
 
+    _remove_legacy_cache(src)
     _log(
-        f"[Studio] Sanitized checkpoint: renamed {len(result['renamed'])} and dropped "
-        f"{len(result['dropped'])} '.wrapped.' key(s). Training with cached clean copy: {cache}"
+        f"[Studio] Sanitized checkpoint for Kohya: renamed {len(result['renamed'])}, "
+        f"dropped {len(result['dropped'])} key(s). Training with cached clean copy: {cache}"
     )
+    for old, new_key in result["renamed"]:
+        _log(f"[Studio]   renamed: {old} -> {new_key}")
+    for old in result["dropped"]:
+        _log(f"[Studio]   dropped: {old}")
     return cache
+
+
+def _remove_legacy_cache(src: Path) -> None:
+    try:
+        legacy = legacy_clean_path(src)
+        if legacy.is_file():
+            legacy.unlink()
+    except OSError:
+        pass

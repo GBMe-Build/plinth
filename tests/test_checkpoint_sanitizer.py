@@ -70,7 +70,7 @@ def test_wrapped_only_key_is_renamed_and_bytes_preserved(tmp_path: Path) -> None
     cache = cached_clean_path(src)
     assert result == cache
     assert cache.parent.name == ".kohya_cache"
-    assert cache.name == "RealTastic_Pro_V2.kohya_clean.safetensors"
+    assert cache.name == "RealTastic_Pro_V2.kohya_clean_v2.safetensors"
     header, out = read_tensors(cache)
     assert WRAPPED_KEY not in out
     assert out[CLEAN_KEY] == WRAPPED_BYTES
@@ -172,3 +172,139 @@ def test_training_toml_uses_override_and_has_no_clip_skip(tmp_path: Path) -> Non
     assert "clip_skip" not in toml
     toml2 = generate_training_toml(project, plan, tmp_path / "dataset.toml", tmp_path / "out")
     assert 'pretrained_model_name_or_path = "/models/orig.safetensors"' in toml2
+
+
+# ---------------------------------------------------------------------------
+# v2: Text Encoder 2 (OpenCLIP-G) stray keys
+# ---------------------------------------------------------------------------
+
+TE2 = "conditioner.embedders.1.model."
+TE2_CANON = TE2 + "token_embedding.weight"
+TE2_WRAPPED_HF = TE2 + "transformer.text_model.embeddings.token_embedding.wrapped.weight"
+TE2_HF = TE2 + "transformer.text_model.embeddings.token_embedding.weight"
+TE2_DOUBLE = TE2 + "transformer.text_model.embeddings.embeddings.token_embedding.weight"
+TE2_BYTES = bytes((i * 11) % 256 for i in range(20))
+
+
+def kohya_convert_te2_key(key: str):
+    """Python port of kohya-ss/sd-scripts library/sdxl_model_util.py
+    convert_sdxl_text_encoder_2_checkpoint.convert_key (main branch, Dec 2026)."""
+    P = "conditioner.embedders.1.model."
+    key = key.replace(P + "transformer.", "text_model.encoder.")
+    key = key.replace(P, "text_model.")
+    if "resblocks" in key:
+        key = key.replace(".resblocks.", ".layers.")
+        if ".ln_" in key:
+            key = key.replace(".ln_", ".layer_norm")
+        elif ".mlp." in key:
+            key = key.replace(".c_fc.", ".fc1.")
+            key = key.replace(".c_proj.", ".fc2.")
+        elif ".attn.out_proj" in key:
+            key = key.replace(".attn.out_proj.", ".self_attn.out_proj.")
+        elif ".attn.in_proj" in key:
+            key = None
+        else:
+            raise ValueError(f"unexpected key in SD: {key}")
+    elif ".positional_embedding" in key:
+        key = key.replace(".positional_embedding", ".embeddings.position_embedding.weight")
+    elif ".text_projection" in key:
+        key = key.replace("text_model.text_projection", "text_projection.weight")
+    elif ".logit_scale" in key:
+        key = None
+    elif ".token_embedding" in key:
+        key = key.replace(".token_embedding.weight", ".embeddings.token_embedding.weight")
+    elif ".ln_final" in key:
+        key = key.replace(".ln_final", ".final_layer_norm")
+    elif ".embeddings.position_ids" in key:
+        key = None
+    return key
+
+
+TE2_NORMAL = {
+    TE2 + "positional_embedding": ("F16", [2, 2], b"\x01" * 8),
+    TE2 + "text_projection": ("F16", [2, 2], b"\x02" * 8),
+    TE2 + "ln_final.weight": ("F16", [2], b"\x03" * 4),
+    TE2 + "ln_final.bias": ("F16", [2], b"\x04" * 4),
+    TE2 + "logit_scale": ("F16", [], b"\x05\x06"),
+    TE2 + "transformer.resblocks.0.ln_1.weight": ("F16", [2], b"\x07" * 4),
+    TE2 + "transformer.resblocks.0.attn.in_proj_weight": ("F16", [6, 2], b"\x08" * 24),
+    TE2 + "transformer.resblocks.0.mlp.c_fc.weight": ("F16", [2, 2], b"\x09" * 8),
+}
+
+
+def _kohya_te2_outputs(path: Path) -> list:
+    _, tensors = read_tensors(path)
+    return [kohya_convert_te2_key(k) for k in tensors if k.startswith(TE2)]
+
+
+def test_kohya_te2_conversion_explains_reported_error() -> None:
+    # The v1 sanitizer unwrapped this key into a HF-style name that Kohya mis-maps.
+    assert kohya_convert_te2_key(TE2_HF) == "text_model.encoder.text_model.embeddings.embeddings.token_embedding.weight"
+    assert kohya_convert_te2_key(TE2_CANON) == "text_model.embeddings.token_embedding.weight"
+
+
+def test_te2_wrapped_hf_key_with_canonical_present_is_dropped(tmp_path: Path) -> None:
+    src = tmp_path / "RealTastic_Pro_V2.safetensors"
+    write_safetensors(src, {
+        WRAPPED_KEY: ("F16", [3, 4], WRAPPED_BYTES),
+        TE2_CANON: ("F16", [5, 2], TE2_BYTES),
+        TE2_WRAPPED_HF: ("F16", [5, 2], TE2_BYTES),
+        **TE2_NORMAL,
+        "model.diffusion_model.input_blocks.0.0.weight": ("F16", [4, 2], bytes(range(16))),
+    })
+    logs: list[str] = []
+    out = prepare_checkpoint_for_kohya(src, log=logs.append)
+    assert out == cached_clean_path(src) and out.name.endswith(".kohya_clean_v2.safetensors")
+    _, t = read_tensors(out)
+    assert TE2_WRAPPED_HF not in t and TE2_HF not in t
+    assert t[TE2_CANON] == TE2_BYTES
+    assert t[CLEAN_KEY] == WRAPPED_BYTES and WRAPPED_KEY not in t
+    for k, (_, _, data) in TE2_NORMAL.items():
+        assert t[k] == data
+    mapped = _kohya_te2_outputs(out)
+    assert "text_model.embeddings.token_embedding.weight" in mapped
+    assert not any(m and ("encoder.text_model" in m or "embeddings.embeddings" in m) for m in mapped)
+    assert any("dropped: " + TE2_WRAPPED_HF in m for m in logs)
+    assert any("renamed: " + WRAPPED_KEY in m for m in logs)
+
+
+def test_te2_unwrapped_hf_key_without_canonical_is_remapped(tmp_path: Path) -> None:
+    src = tmp_path / "te2_remap.safetensors"
+    write_safetensors(src, {TE2_HF: ("F16", [5, 2], TE2_BYTES), **TE2_NORMAL})
+    out = prepare_checkpoint_for_kohya(src)
+    assert out != src
+    _, t = read_tensors(out)
+    assert TE2_HF not in t
+    assert t[TE2_CANON] == TE2_BYTES
+    assert kohya_convert_te2_key(TE2_CANON) in _kohya_te2_outputs(out)
+
+
+def test_te2_double_embeddings_duplicate_dropped(tmp_path: Path) -> None:
+    src = tmp_path / "te2_double.safetensors"
+    write_safetensors(src, {TE2_CANON: ("F16", [5, 2], TE2_BYTES), TE2_DOUBLE: ("F16", [5, 2], TE2_BYTES), **TE2_NORMAL})
+    out = prepare_checkpoint_for_kohya(src)
+    _, t = read_tensors(out)
+    assert TE2_DOUBLE not in t and t[TE2_CANON] == TE2_BYTES
+
+
+def test_v1_cache_is_ignored_and_removed(tmp_path: Path) -> None:
+    from app.services.checkpoint_sanitizer import legacy_clean_path
+
+    src = tmp_path / "legacy.safetensors"
+    write_safetensors(src, {TE2_CANON: ("F16", [5, 2], TE2_BYTES), TE2_WRAPPED_HF: ("F16", [5, 2], TE2_BYTES)})
+    legacy = legacy_clean_path(src)
+    legacy.parent.mkdir()
+    # v1 output: wrapped removed, leaving the HF-style TE2 key
+    write_safetensors(legacy, {TE2_CANON: ("F16", [5, 2], TE2_BYTES), TE2_HF: ("F16", [5, 2], TE2_BYTES)})
+    out = prepare_checkpoint_for_kohya(src)
+    assert out == cached_clean_path(src)
+    assert not legacy.exists()
+    _, t = read_tensors(out)
+    assert TE2_HF not in t and TE2_WRAPPED_HF not in t
+
+
+def test_standard_sdxl_checkpoint_untouched(tmp_path: Path) -> None:
+    src = tmp_path / "standard.safetensors"
+    write_safetensors(src, {CLEAN_KEY: ("F16", [3, 4], CLEAN_BYTES), TE2_CANON: ("F16", [5, 2], TE2_BYTES), **TE2_NORMAL})
+    assert prepare_checkpoint_for_kohya(src) == src
+    assert not (tmp_path / ".kohya_cache").exists()
