@@ -2769,18 +2769,32 @@ function flashSeedButton(btn) {
 
 function startForgeProgressPolling() {
   clearTimeout(state.genProgressTimer);
+  const isNative = state.activeEngine === "native";
+  const pollUrl = isNative ? "/api/native/progress" : "/api/forge/progress";
   const poll = async () => {
     if (!state.genGenerating) return;
     try {
-      const p = await api("/api/forge/progress");
+      const p = await api(pollUrl);
       const pct = Math.round((Number(p.progress) || 0) * 100);
       $("genTopProgressWrap").classList.remove("hidden");
       $("genProgressPct").textContent = pct + "%";
       $("genProgressBar").style.width = pct + "%";
+      const phase = p.phase && p.phase !== "idle" ? ("[" + p.phase + "] ") : "";
       const stepInfo = p.state && p.state.sampling_steps
-        ? "Step " + (p.state.sampling_step || 0) + " / " + p.state.sampling_steps
-        : "Generating…";
+        ? phase + "Step " + (p.state.sampling_step || 0) + " / " + p.state.sampling_steps
+        : (p.message || "Generating…");
       $("genProgressText").textContent = stepInfo;
+      const previewWrap = $("genLivePreviewWrap");
+      const previewImg = $("genLivePreviewImg");
+      if (previewWrap && previewImg) {
+        if (p.current_image) {
+          const src = String(p.current_image).startsWith("data:")
+            ? p.current_image
+            : "data:image/jpeg;base64," + p.current_image;
+          previewImg.src = src;
+          previewWrap.classList.remove("hidden");
+        }
+      }
     } catch {
       // ignore transient progress poll errors
     }
@@ -2804,8 +2818,24 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
   $("genProgressBar").style.width = "0%";
   startForgeProgressPolling();
 
+  const isNative = state.activeEngine === "native";
+  if (isNative) {
+    payload.checkpoint = $("genModelSelect") ? $("genModelSelect").value : "";
+    payload.vae = $("genVaeSelect") ? $("genVaeSelect").value : "";
+    payload.modules = Array.isArray(state.genActiveModules) ? [...state.genActiveModules] : [];
+    payload.loras = Array.isArray(state.genLoras) ? state.genLoras.map((l) => ({ name: l.name, weight: Number(l.weight) })) : [];
+    payload.clip_skip = $("genClipSkip") ? Number($("genClipSkip").value || 2) : 2;
+    payload.enable_face_detailer = Boolean($("genEnableFaceDetailer") && $("genEnableFaceDetailer").checked);
+    payload.face_denoise = $("genFaceDenoise") ? Number($("genFaceDenoise").value || 0.4) : 0.4;
+    payload.face_steps = $("genFaceSteps") ? Number($("genFaceSteps").value || 16) : 16;
+    payload.face_padding = $("genFacePadding") ? Number($("genFacePadding").value || 48) : 48;
+    payload.face_max_faces = $("genFaceMaxFaces") ? Number($("genFaceMaxFaces").value || 3) : 3;
+  }
+  const previewWrapInit = $("genLivePreviewWrap");
+  if (previewWrapInit) previewWrapInit.classList.add("hidden");
+
   try {
-    const res = await api("/api/forge/txt2img", {
+    const res = await api(isNative ? "/api/native/txt2img" : "/api/forge/txt2img", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -3055,23 +3085,48 @@ async function applyHiresFixToGalleryItem(item) {
   renderGenGallery();
   startCardHiresProgress(item);
 
+  const isNativeHr = state.activeEngine === "native";
   try {
     const imageData = await imageSrcToDataUrl(item.dataUrl);
-    const res = await api("/api/forge/hires-fix", {
+    const hrBody = isNativeHr
+      ? {
+          image_b64: imageData,
+          checkpoint: $("genModelSelect") ? $("genModelSelect").value : "",
+          vae: $("genVaeSelect") ? $("genVaeSelect").value : "",
+          modules: Array.isArray(state.genActiveModules) ? [...state.genActiveModules] : [],
+          prompt: (item.params && item.params.prompt) || ($("genPrompt") ? $("genPrompt").value : ""),
+          negative_prompt: (item.params && item.params.negative_prompt) || ($("genNegPrompt") ? $("genNegPrompt").value : ""),
+          loras: Array.isArray(state.genLoras) ? state.genLoras.map((l) => ({ name: l.name, weight: Number(l.weight) })) : [],
+          sampler_name: (item.params && item.params.sampler_name) || ($("genSamplerSelect") ? $("genSamplerSelect").value : "Euler a"),
+          scheduler: (item.params && item.params.scheduler) || ($("genSchedulerSelect") ? $("genSchedulerSelect").value : "Karras"),
+          steps: (item.params && item.params.steps) || Number($("genSteps") ? $("genSteps").value : 28),
+          cfg_scale: (item.params && item.params.cfg_scale) || Number($("genCfg") ? $("genCfg").value : 6.5),
+          clip_skip: $("genClipSkip") ? Number($("genClipSkip").value || 2) : 2,
+          width: srcW,
+          height: srcH,
+          seed: item.seed,
+          hr_scale: scale,
+          hr_second_pass_steps: hrSteps,
+          denoising_strength: denoise,
+          hr_upscaler: upscaler,
+          hr_cfg: hrCfg > 0 ? hrCfg : 0,
+        }
+      : {
+          image: imageData,
+          width: srcW,
+          height: srcH,
+          seed: item.seed,
+          hr_scale: scale,
+          hr_second_pass_steps: hrSteps,
+          denoising_strength: denoise,
+          hr_upscaler: upscaler,
+          hr_cfg: hrCfg > 0 ? hrCfg : null,
+          params: item.params,
+        };
+    const res = await api(isNativeHr ? "/api/native/hires-fix" : "/api/forge/hires-fix", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        image: imageData,
-        width: srcW,
-        height: srcH,
-        seed: item.seed,
-        hr_scale: scale,
-        hr_second_pass_steps: hrSteps,
-        denoising_strength: denoise,
-        hr_upscaler: upscaler,
-        hr_cfg: hrCfg > 0 ? hrCfg : null,
-        params: item.params,
-      }),
+      body: JSON.stringify(hrBody),
     });
     const b64 = (res.images || [])[0];
     if (!b64) throw new Error("Forge Neo returned no image.");
@@ -3723,7 +3778,8 @@ function wirePlinthEvents() {
   if ($("genInterruptBtn")) {
     $("genInterruptBtn").onclick = async () => {
       try {
-        await api("/api/forge/interrupt", { method: "POST" });
+        const url = state.activeEngine === "native" ? "/api/native/interrupt" : "/api/forge/interrupt";
+        await api(url, { method: "POST" });
         showToast("Interrupt requested.");
       } catch (err) {
         showToast(err.message);
@@ -4144,4 +4200,77 @@ window.useModelInGenerate = async function (category, item) {
   if (category === "vae" || category === "text_encoder") {
     showToast("Switched to Generate — select " + item.filename + " in the VAE / Text Encoder controls.");
   }
+};
+
+
+/* ========================================================================
+   PHASE 3 INTEGRATION: NATIVE ENGINE + GALLERY REUSE SETTINGS
+   ======================================================================== */
+function applyRecipeToGenerate(recipe) {
+  if (!recipe || typeof recipe !== "object") return;
+  if ($("genPrompt") && recipe.prompt !== undefined) $("genPrompt").value = String(recipe.prompt || "");
+  if ($("genNegPrompt") && recipe.negative_prompt !== undefined) $("genNegPrompt").value = String(recipe.negative_prompt || "");
+  if ($("genSamplerSelect") && (recipe.sampler_name || recipe.sampler)) {
+    const s = String(recipe.sampler_name || recipe.sampler);
+    if (Array.from($("genSamplerSelect").options).some((o) => o.value === s)) $("genSamplerSelect").value = s;
+  }
+  if ($("genSchedulerSelect") && recipe.scheduler) {
+    const sc = String(recipe.scheduler);
+    if (Array.from($("genSchedulerSelect").options).some((o) => o.value === sc)) $("genSchedulerSelect").value = sc;
+  }
+  if ($("genSteps") && recipe.steps) $("genSteps").value = String(recipe.steps);
+  if ($("genCfg") && recipe.cfg_scale) $("genCfg").value = String(recipe.cfg_scale);
+  if ($("genClipSkip") && recipe.clip_skip) $("genClipSkip").value = String(recipe.clip_skip);
+  if ($("genWidth") && recipe.width) $("genWidth").value = String(recipe.width);
+  if ($("genHeight") && recipe.height) $("genHeight").value = String(recipe.height);
+  if ($("genWidth") && $("genHeight")) {
+    updateGenResPillHighlight(Number($("genWidth").value), Number($("genHeight").value));
+  }
+  if ($("genSeed") && recipe.seed !== undefined && recipe.seed !== null) $("genSeed").value = String(recipe.seed);
+  if ($("genModelSelect") && recipe.checkpoint) {
+    const ck = String(recipe.checkpoint).toLowerCase();
+    const match = Array.from($("genModelSelect").options).find(
+      (o) => o.value.toLowerCase().includes(ck) || o.textContent.toLowerCase().includes(ck)
+    );
+    if (match) $("genModelSelect").value = match.value;
+  }
+  if ($("genVaeSelect") && recipe.vae) {
+    const v = String(recipe.vae);
+    if (Array.from($("genVaeSelect").options).some((o) => o.value === v)) $("genVaeSelect").value = v;
+  }
+  if (Array.isArray(recipe.loras)) {
+    state.genLoras = recipe.loras.map((l) => ({
+      name: String(l.name || ""),
+      weight: Number(l.weight !== undefined ? l.weight : 1.0),
+    })).filter((l) => l.name);
+    renderActiveLoraChips();
+  }
+  if ($("genEnableHr") && recipe.enable_hr !== undefined) {
+    $("genEnableHr").checked = Boolean(recipe.enable_hr);
+  }
+  if ($("genHrScale") && recipe.hr_scale) $("genHrScale").value = String(recipe.hr_scale);
+  if ($("genHrUpscaler") && recipe.hr_upscaler) {
+    const up = String(recipe.hr_upscaler);
+    if (Array.from($("genHrUpscaler").options).some((o) => o.value === up)) $("genHrUpscaler").value = up;
+  }
+  if ($("genHrSteps") && recipe.hr_second_pass_steps !== undefined) $("genHrSteps").value = String(recipe.hr_second_pass_steps);
+  if ($("genHrDenoising") && recipe.denoising_strength) $("genHrDenoising").value = String(recipe.denoising_strength);
+  if ($("genHrCfg") && recipe.hr_cfg !== undefined) $("genHrCfg").value = recipe.hr_cfg > 0 ? String(recipe.hr_cfg) : "";
+  if ($("genEnableFaceDetailer") && recipe.enable_face_detailer !== undefined) {
+    $("genEnableFaceDetailer").checked = Boolean(recipe.enable_face_detailer);
+    $("genEnableFaceDetailer").dispatchEvent(new Event("change"));
+  }
+  if ($("genFaceDenoise") && recipe.face_denoise) $("genFaceDenoise").value = String(recipe.face_denoise);
+  if ($("genFaceSteps") && recipe.face_steps) $("genFaceSteps").value = String(recipe.face_steps);
+}
+
+window.PlinthGen = {
+  state,
+  showToast,
+  readGeneratePayload,
+  refreshForgeState,
+  applyRecipeToGenerate,
+  applyHiresFixToGalleryItem,
+  renderGenActiveLoras: renderActiveLoraChips,
+  openLightbox: typeof openLightbox === "function" ? openLightbox : null,
 };

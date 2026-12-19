@@ -66,6 +66,9 @@ def get_paths() -> dict[str, Path]:
         "projects": root / "lora",
         "presets": root / "plinth" / "presets",
         "civitai_cache": root / "plinth" / "cache" / "civitai",
+        "gallery": root / "plinth" / "gallery",
+        "upscalers": root / "models" / "upscalers",
+        "native_extras": root / "plinth" / "native_extras",
     }
     for path in paths.values():
         path.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,825 @@
+/* Plinth Phase 3: Engine Toggle, Plinth Native Controls, Face Detailer, Persistent Gallery, and LoRA Eval Lab */
+(function () {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+
+  const nativeState = {
+    engine: "forge",
+    forgeOnline: false,
+    nativeStatus: null,
+    activeSubView: "single",
+    galleryItems: [],
+    galleryTotal: 0,
+    galleryOffset: 0,
+    galleryLimit: 36,
+    gridJobId: null,
+    gridPollTimer: null,
+    stressJobId: null,
+    stressPollTimer: null,
+    evalEpochs: [],
+    stressDefaultsLoaded: false,
+  };
+
+  function toast(msg, ms) {
+    if (window.PlinthGen && typeof window.PlinthGen.showToast === "function") {
+      window.PlinthGen.showToast(msg, ms);
+    }
+  }
+
+  async function apiJson(url, opts = {}) {
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || data.error || ("HTTP " + res.status));
+    }
+    return data;
+  }
+
+  function escapeHtml(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  // -------------------------------------------------------------------------
+  // Engine Toggle & Status
+  // -------------------------------------------------------------------------
+
+  function updateEngineUI() {
+    const isNative = nativeState.engine === "native";
+    if (window.PlinthGen && window.PlinthGen.state) {
+      window.PlinthGen.state.activeEngine = nativeState.engine;
+    }
+
+    const pill = $("engineTogglePill");
+    if (pill) {
+      pill.querySelectorAll("button[data-engine]").forEach((btn) => {
+        const active = btn.dataset.engine === nativeState.engine;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+    }
+
+    const unloadBtn = $("nativeUnloadBtn");
+    if (unloadBtn) unloadBtn.classList.toggle("hidden", !isNative);
+
+    const nativeBadge = $("nativeStatusBadge");
+    if (nativeBadge) {
+      nativeBadge.classList.toggle("hidden", !isNative);
+      const ns = nativeState.nativeStatus || {};
+      if (ns.loaded_checkpoint_name) {
+        nativeBadge.textContent = "Loaded: " + ns.loaded_checkpoint_name;
+        nativeBadge.className = "badge emerald";
+      } else if (ns.state === "busy") {
+        nativeBadge.textContent = "Plinth Native · Generating";
+        nativeBadge.className = "badge cobalt";
+      } else if (ns.state === "loading") {
+        nativeBadge.textContent = "Plinth Native · Loading…";
+        nativeBadge.className = "badge cobalt";
+      } else {
+        nativeBadge.textContent = ns.running ? "Plinth Native · Idle" : "VRAM Unloaded";
+        nativeBadge.className = "badge slate";
+      }
+    }
+
+    const forgeBadge = $("forgeStatusBadge");
+    const forgeBadgeTop = $("forgeStatusBadgeTop");
+    const offlineBanner = $("forgeOfflineBanner");
+    if (isNative) {
+      if (offlineBanner) offlineBanner.classList.add("hidden");
+      if (forgeBadge) {
+        forgeBadge.textContent = "Plinth Native Mode";
+        forgeBadge.className = "badge cobalt";
+      }
+      if (forgeBadgeTop) {
+        const ns = nativeState.nativeStatus || {};
+        forgeBadgeTop.textContent = ns.loaded_checkpoint_name
+          ? "Native · " + ns.loaded_checkpoint_name
+          : "Plinth Native · Ready";
+        forgeBadgeTop.className = "badge cobalt";
+      }
+    } else if (forgeBadge && !nativeState.forgeOnline) {
+      forgeBadge.textContent = "Forge Neo Offline";
+      forgeBadge.className = "badge amber";
+    }
+
+    const fdCard = $("genFaceDetailerCard");
+    if (fdCard) {
+      const note = $("genFaceDetailerEngineNote");
+      if (note) {
+        note.textContent = isNative
+          ? "Active in Plinth Native (ADetailer-lite feathered face pass)"
+          : "Switch to Plinth Native to run the built-in Face Detailer pass";
+      }
+    }
+  }
+
+  async function refreshEngineStatus() {
+    try {
+      const st = await apiJson("/api/engine/status");
+      nativeState.engine = st.engine || "forge";
+      nativeState.forgeOnline = Boolean(st.forge_online);
+      nativeState.nativeStatus = st.native || null;
+      updateEngineUI();
+      if (nativeState.engine === "native") {
+        await populateNativeModelsIfNeeded();
+      }
+    } catch (_err) {
+      // ignore transient startup errors
+    }
+  }
+
+  async function selectEngine(engine) {
+    try {
+      const res = await apiJson("/api/engine/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ engine }),
+      });
+      nativeState.engine = res.engine;
+      nativeState.nativeStatus = res.native || null;
+      updateEngineUI();
+      if (engine === "native") {
+        await populateNativeModelsIfNeeded();
+        toast("Switched to Plinth Native engine.");
+      } else {
+        if (window.PlinthGen && typeof window.PlinthGen.refreshForgeState === "function") {
+          window.PlinthGen.refreshForgeState();
+        }
+        toast("Switched to Forge Neo engine.");
+      }
+    } catch (err) {
+      toast("Failed to switch engine: " + err.message, 5000);
+    }
+  }
+
+  async function populateNativeModelsIfNeeded() {
+    try {
+      const data = await apiJson("/api/engine/models");
+      const modelSel = $("genModelSelect");
+      if (modelSel && Array.isArray(data.checkpoints) && data.checkpoints.length) {
+        const prev = modelSel.value;
+        modelSel.innerHTML = "";
+        data.checkpoints.forEach((m) => {
+          const opt = document.createElement("option");
+          opt.value = m.filename || m.title;
+          opt.textContent = m.filename || m.title;
+          modelSel.appendChild(opt);
+        });
+        if (prev && Array.from(modelSel.options).some((o) => o.value === prev)) {
+          modelSel.value = prev;
+        }
+      }
+
+      const loraSel = $("genLoraSelect");
+      if (loraSel && Array.isArray(data.loras)) {
+        const prevL = loraSel.value;
+        loraSel.innerHTML = '<option value="">Select a LoRA to add…</option>';
+        data.loras.forEach((l) => {
+          const opt = document.createElement("option");
+          opt.value = l.name;
+          opt.textContent = l.source === "project" ? "[Epoch] " + l.name : l.name;
+          loraSel.appendChild(opt);
+        });
+        if (prevL) loraSel.value = prevL;
+      }
+
+      const upSel = $("genHrUpscaler");
+      if (upSel && Array.isArray(data.upscalers) && data.upscalers.length) {
+        const prevU = upSel.value;
+        upSel.innerHTML = "";
+        data.upscalers.forEach((u) => {
+          const opt = document.createElement("option");
+          opt.value = u;
+          opt.textContent = u;
+          upSel.appendChild(opt);
+        });
+        if (prevU && Array.from(upSel.options).some((o) => o.value === prevU)) {
+          upSel.value = prevU;
+        }
+      }
+
+      const sampSel = $("genSamplerSelect");
+      if (sampSel && Array.isArray(data.samplers) && data.samplers.length) {
+        const prevS = sampSel.value;
+        sampSel.innerHTML = "";
+        data.samplers.forEach((s) => {
+          const opt = document.createElement("option");
+          opt.value = s;
+          opt.textContent = s;
+          sampSel.appendChild(opt);
+        });
+        if (prevS && Array.from(sampSel.options).some((o) => o.value === prevS)) {
+          sampSel.value = prevS;
+        }
+      }
+
+      const schedSel = $("genSchedulerSelect");
+      if (schedSel && Array.isArray(data.schedulers) && data.schedulers.length) {
+        const prevSc = schedSel.value;
+        schedSel.innerHTML = "";
+        data.schedulers.forEach((s) => {
+          const opt = document.createElement("option");
+          opt.value = s;
+          opt.textContent = s;
+          schedSel.appendChild(opt);
+        });
+        if (prevSc && Array.from(schedSel.options).some((o) => o.value === prevSc)) {
+          schedSel.value = prevSc;
+        }
+      }
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  async function unloadNativeVram() {
+    try {
+      await apiJson("/api/native/unload", { method: "POST" });
+      toast("Plinth Native VRAM unloaded (0 MB held).");
+      await refreshEngineStatus();
+    } catch (err) {
+      toast("Unload failed: " + err.message, 5000);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Generate Sub-View Switcher
+  // -------------------------------------------------------------------------
+
+  function switchGenSubView(viewName) {
+    nativeState.activeSubView = viewName;
+    const tabs = $("genSubViewTabs");
+    if (tabs) {
+      tabs.querySelectorAll("button[data-gen-subview]").forEach((btn) => {
+        const active = btn.dataset.genSubview === viewName;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+    }
+    ["single", "grid", "stress", "gallery"].forEach((name) => {
+      const panel = $("genSubView-" + name);
+      if (panel) panel.classList.toggle("hidden", name !== viewName);
+    });
+
+    if (viewName === "gallery") {
+      loadPersistentGallery(0);
+    } else if (viewName === "grid" || viewName === "stress") {
+      loadEvalLoraOptions();
+      if (viewName === "stress" && !nativeState.stressDefaultsLoaded) {
+        loadStressDefaults();
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Persistent Searchable Gallery
+  // -------------------------------------------------------------------------
+
+  async function loadPersistentGallery(offset = 0) {
+    nativeState.galleryOffset = Math.max(0, offset);
+    const q = ($("persGallerySearch") ? $("persGallerySearch").value : "").trim();
+    const lora = ($("persGalleryLoraFilter") ? $("persGalleryLoraFilter").value : "").trim();
+    const engine = ($("persGalleryEngineFilter") ? $("persGalleryEngineFilter").value : "all").trim();
+
+    const params = new URLSearchParams({
+      limit: String(nativeState.galleryLimit),
+      offset: String(nativeState.galleryOffset),
+    });
+    if (q) params.set("q", q);
+    if (lora) params.set("lora", lora);
+    if (engine && engine !== "all") params.set("engine", engine);
+
+    try {
+      const data = await apiJson("/api/gallery?" + params.toString());
+      nativeState.galleryItems = data.items || [];
+      nativeState.galleryTotal = Number(data.total || 0);
+      renderPersistentGallery();
+    } catch (err) {
+      toast("Failed to load gallery: " + err.message, 5000);
+    }
+  }
+
+  function renderPersistentGallery() {
+    const grid = $("persGalleryGrid");
+    const countBadge = $("persGalleryCountBadge");
+    if (countBadge) {
+      countBadge.textContent = nativeState.galleryTotal + " saved";
+    }
+    if (!grid) return;
+
+    if (!nativeState.galleryItems.length) {
+      grid.innerHTML = '<div class="empty-state">No saved gallery images match your filters yet.</div>';
+      return;
+    }
+
+    grid.innerHTML = "";
+    nativeState.galleryItems.forEach((item) => {
+      const card = document.createElement("div");
+      card.className = "gen-card pers-gallery-card";
+
+      const imgWrap = document.createElement("div");
+      imgWrap.className = "gen-card-img-wrap";
+      const img = document.createElement("img");
+      img.src = item.url;
+      img.alt = item.label || "Generated image";
+      img.loading = "lazy";
+      img.onclick = () => {
+        if (window.PlinthGen && typeof window.PlinthGen.openLightbox === "function") {
+          window.PlinthGen.openLightbox([{
+            dataUrl: item.url,
+            filename: item.filename,
+            seed: item.seed,
+            label: (item.engine === "native" ? "Plinth Native" : "Forge Neo") + " · Seed " + item.seed,
+            params: item.recipe || {},
+          }], 0);
+        }
+      };
+      imgWrap.appendChild(img);
+
+      const badge = document.createElement("span");
+      badge.className = "gen-seed-badge";
+      badge.textContent = (item.engine === "native" ? "Native" : "Forge") + " · " + item.seed;
+      imgWrap.appendChild(badge);
+
+      const body = document.createElement("div");
+      body.className = "gen-card-body";
+
+      const meta = document.createElement("div");
+      meta.className = "gen-card-meta";
+      meta.textContent = [
+        item.width && item.height ? item.width + "×" + item.height : "",
+        item.sampler || "",
+        item.steps ? item.steps + " steps" : "",
+        item.cfg_scale ? "CFG " + item.cfg_scale : "",
+        item.checkpoint || "",
+      ].filter(Boolean).join(" · ");
+
+      const promptPrev = document.createElement("div");
+      promptPrev.className = "muted small pers-gallery-prompt";
+      promptPrev.textContent = (item.prompt || "").slice(0, 120);
+
+      const actions = document.createElement("div");
+      actions.className = "gen-card-actions";
+
+      const reuseBtn = document.createElement("button");
+      reuseBtn.type = "button";
+      reuseBtn.className = "btn primary sm";
+      reuseBtn.textContent = "Reuse Settings";
+      reuseBtn.onclick = () => {
+        if (window.PlinthGen && typeof window.PlinthGen.applyRecipeToGenerate === "function") {
+          window.PlinthGen.applyRecipeToGenerate(item.recipe || item);
+          switchGenSubView("single");
+          toast("Loaded full recipe into Generate.");
+        }
+      };
+
+      const dl = document.createElement("a");
+      dl.className = "btn ghost sm";
+      dl.href = item.url + "?download=1";
+      dl.download = item.filename;
+      dl.textContent = "Download";
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn ghost sm danger-text";
+      delBtn.textContent = "Delete";
+      delBtn.onclick = async () => {
+        try {
+          await apiJson("/api/gallery/" + encodeURIComponent(item.id), { method: "DELETE" });
+          toast("Deleted from gallery.");
+          loadPersistentGallery(nativeState.galleryOffset);
+        } catch (err) {
+          toast("Delete failed: " + err.message, 5000);
+        }
+      };
+
+      actions.append(reuseBtn, dl, delBtn);
+      body.append(meta, promptPrev, actions);
+      card.append(imgWrap, body);
+      grid.appendChild(card);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // LoRA Evaluation Lab: Epoch x Weight Matrix & Prompt Stress-Test
+  // -------------------------------------------------------------------------
+
+  async function loadEvalLoraOptions() {
+    try {
+      const data = await apiJson("/api/engine/models");
+      const loras = data.loras || [];
+      nativeState.evalEpochs = loras;
+
+      const listEl = $("evalGridEpochsList");
+      if (listEl) {
+        if (!loras.length) {
+          listEl.innerHTML = '<div class="muted small">No local LoRAs or trained epochs found yet.</div>';
+        } else {
+          listEl.innerHTML = "";
+          loras.forEach((l, idx) => {
+            const label = document.createElement("label");
+            label.className = "eval-epoch-check";
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.value = l.name;
+            cb.dataset.path = l.path || "";
+            if (idx < 2) cb.checked = true;
+            const span = document.createElement("span");
+            span.textContent = (l.source === "project" ? "[Epoch] " : "") + l.name;
+            label.append(cb, span);
+            listEl.appendChild(label);
+          });
+        }
+      }
+
+      const stressSel = $("evalStressLoraSelect");
+      if (stressSel) {
+        const prev = stressSel.value;
+        stressSel.innerHTML = '<option value="">(No LoRA — Base Checkpoint Only)</option>';
+        loras.forEach((l) => {
+          const opt = document.createElement("option");
+          opt.value = l.name;
+          opt.dataset.path = l.path || "";
+          opt.textContent = (l.source === "project" ? "[Epoch] " : "") + l.name;
+          stressSel.appendChild(opt);
+        });
+        if (prev) stressSel.value = prev;
+      }
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  async function loadStressDefaults() {
+    try {
+      const data = await apiJson("/api/eval/defaults");
+      const prompts = data.stress_prompts || [];
+      const box = $("evalStressPromptsInput");
+      if (box && !box.value.trim()) {
+        box.value = prompts.map((p) => p.label + " :: " + p.prompt).join("\n");
+      }
+      nativeState.stressDefaultsLoaded = true;
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  function readBaseGenSettingsForEval() {
+    const p = window.PlinthGen && typeof window.PlinthGen.readGeneratePayload === "function"
+      ? window.PlinthGen.readGeneratePayload()
+      : {};
+    return {
+      engine: nativeState.engine,
+      checkpoint: $("genModelSelect") ? $("genModelSelect").value : "",
+      vae: $("genVaeSelect") ? $("genVaeSelect").value : "",
+      modules: window.PlinthGen && window.PlinthGen.state ? (window.PlinthGen.state.genActiveModules || []) : [],
+      prompt: $("genPrompt") ? $("genPrompt").value.trim() : (p.prompt || ""),
+      negative_prompt: $("genNegPrompt") ? $("genNegPrompt").value.trim() : (p.negative_prompt || ""),
+      sampler_name: p.sampler_name || "Euler a",
+      scheduler: p.scheduler || "Karras",
+      steps: p.steps || 28,
+      cfg_scale: p.cfg_scale || 6.5,
+      clip_skip: $("genClipSkip") ? Number($("genClipSkip").value || 2) : 2,
+      width: p.width || 832,
+      height: p.height || 1152,
+      seed: p.seed !== undefined ? Number(p.seed) : -1,
+      enable_hr: Boolean(p.enable_hr),
+      hr_scale: p.hr_scale || 1.5,
+      hr_upscaler: p.hr_upscaler || "Latent",
+      hr_second_pass_steps: p.hr_second_pass_steps || 0,
+      denoising_strength: p.denoising_strength || 0.35,
+      hr_cfg: p.hr_cfg || 0,
+      enable_face_detailer: Boolean($("genEnableFaceDetailer") && $("genEnableFaceDetailer").checked),
+    };
+  }
+
+  async function startEpochWeightGrid() {
+    const checked = Array.from(document.querySelectorAll("#evalGridEpochsList input[type='checkbox']:checked"));
+    if (!checked.length) {
+      toast("Select at least 1 LoRA / epoch for the matrix.", 4000);
+      return;
+    }
+    if (checked.length > 6) {
+      toast("Select at most 6 epochs per matrix.", 4000);
+      return;
+    }
+    const rawW = ($("evalGridWeightsInput") ? $("evalGridWeightsInput").value : "0.6, 0.8, 1.0").trim();
+    const weights = rawW.split(",").map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n >= -2 && n <= 3);
+    if (!weights.length) {
+      toast("Enter at least one valid weight (e.g. 0.6, 0.8, 1.0).", 4000);
+      return;
+    }
+
+    const base = readBaseGenSettingsForEval();
+    const epochs = checked.map((cb) => ({ name: cb.value, label: cb.value, path: cb.dataset.path || "" }));
+
+    try {
+      const job = await apiJson("/api/eval/grid", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...base, epochs, weights }),
+      });
+      nativeState.gridJobId = job.id;
+      $("evalGridRunBtn").disabled = true;
+      $("evalGridCancelBtn").classList.remove("hidden");
+      $("evalGridProgressWrap").classList.remove("hidden");
+      renderEvalGridJob(job);
+      pollEvalJob(job.id, "grid");
+    } catch (err) {
+      toast("Could not start matrix: " + err.message, 6000);
+    }
+  }
+
+  async function startStressTest() {
+    const raw = ($("evalStressPromptsInput") ? $("evalStressPromptsInput").value : "").trim();
+    const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) {
+      toast("Enter at least one stress-test prompt.", 4000);
+      return;
+    }
+    const prompts = lines.map((line, idx) => {
+      if (line.includes("::")) {
+        const [label, ...rest] = line.split("::");
+        return { label: label.trim() || ("Prompt " + (idx + 1)), prompt: rest.join("::").trim() };
+      }
+      return { label: "Prompt " + (idx + 1), prompt: line };
+    }).filter((p) => p.prompt);
+
+    const base = readBaseGenSettingsForEval();
+    const sel = $("evalStressLoraSelect");
+    const opt = sel && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
+    const lora_name = sel ? sel.value : "";
+    const lora_path = opt && opt.dataset ? (opt.dataset.path || "") : "";
+    const lora_weight = Number(($("evalStressWeightInput") ? $("evalStressWeightInput").value : "0.8") || 0.8);
+    const trigger_prefix = ($("evalStressTriggerInput") ? $("evalStressTriggerInput").value : "").trim();
+
+    try {
+      const job = await apiJson("/api/eval/stress-test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...base, prompts, lora_name, lora_path, lora_weight, trigger_prefix }),
+      });
+      nativeState.stressJobId = job.id;
+      $("evalStressRunBtn").disabled = true;
+      $("evalStressCancelBtn").classList.remove("hidden");
+      $("evalStressProgressWrap").classList.remove("hidden");
+      renderStressJob(job);
+      pollEvalJob(job.id, "stress");
+    } catch (err) {
+      toast("Could not start stress-test: " + err.message, 6000);
+    }
+  }
+
+  function pollEvalJob(jobId, mode) {
+    const timerKey = mode === "grid" ? "gridPollTimer" : "stressPollTimer";
+    clearTimeout(nativeState[timerKey]);
+
+    const tick = async () => {
+      try {
+        const job = await apiJson("/api/eval/jobs/" + encodeURIComponent(jobId));
+        if (mode === "grid") renderEvalGridJob(job);
+        else renderStressJob(job);
+
+        if (job.status === "running" || job.status === "cancelling") {
+          nativeState[timerKey] = setTimeout(tick, 900);
+        } else {
+          if (mode === "grid") {
+            $("evalGridRunBtn").disabled = false;
+            $("evalGridCancelBtn").classList.add("hidden");
+          } else {
+            $("evalStressRunBtn").disabled = false;
+            $("evalStressCancelBtn").classList.add("hidden");
+          }
+          if (job.status === "completed") {
+            toast((mode === "grid" ? "Epoch × Weight Matrix" : "Prompt Stress-Test") + " completed!");
+          } else if (job.status === "failed") {
+            toast("Eval failed: " + (job.error || "Unknown error"), 6000);
+          }
+        }
+      } catch (_err) {
+        nativeState[timerKey] = setTimeout(tick, 1500);
+      }
+    };
+    nativeState[timerKey] = setTimeout(tick, 500);
+  }
+
+  function renderEvalGridJob(job) {
+    const pct = Math.round(Number(job.percent || 0));
+    if ($("evalGridProgressBar")) $("evalGridProgressBar").style.width = pct + "%";
+    if ($("evalGridProgressPct")) $("evalGridProgressPct").textContent = pct + "%";
+    if ($("evalGridProgressText")) {
+      $("evalGridProgressText").textContent =
+        job.status === "completed"
+          ? "Completed " + job.total_cells + " cells (Seed " + job.seed + ")"
+          : (job.current_label || "Running…") + " (" + job.completed_cells + "/" + job.total_cells + ")";
+    }
+
+    const host = $("evalGridResults");
+    if (!host) return;
+    if (!job.cells || !job.cells.length) {
+      host.innerHTML = '<div class="empty-state">Rendering comparison cells…</div>';
+      return;
+    }
+
+    const cols = Number(job.cols || 1);
+    const wrap = document.createElement("div");
+    wrap.className = "eval-matrix-grid";
+    wrap.style.gridTemplateColumns = "repeat(" + cols + ", minmax(180px, 1fr))";
+
+    job.cells.forEach((cell) => {
+      const card = document.createElement("div");
+      card.className = "gen-card";
+      card.innerHTML =
+        '<div class="gen-card-img-wrap">' +
+          '<img src="' + escapeHtml(cell.url) + '" alt="' + escapeHtml(cell.cell_label) + '" />' +
+          '<span class="gen-seed-badge">' + escapeHtml(cell.cell_label) + '</span>' +
+        '</div>' +
+        '<div class="gen-card-body">' +
+          '<div class="gen-card-actions">' +
+            '<button type="button" class="btn primary sm eval-use-btn">Use this Epoch &amp; Weight</button>' +
+          '</div>' +
+        '</div>';
+
+      const img = card.querySelector("img");
+      if (img) {
+        img.onclick = () => {
+          if (window.PlinthGen && typeof window.PlinthGen.openLightbox === "function") {
+            const items = job.cells.map((c) => ({
+              dataUrl: c.url,
+              filename: c.filename,
+              seed: c.seed,
+              label: c.cell_label + " · Seed " + c.seed,
+              params: {},
+            }));
+            const idx = job.cells.indexOf(cell);
+            window.PlinthGen.openLightbox(items, Math.max(0, idx));
+          }
+        };
+      }
+      const useBtn = card.querySelector(".eval-use-btn");
+      if (useBtn) {
+        useBtn.onclick = () => {
+          if (window.PlinthGen && window.PlinthGen.state) {
+            window.PlinthGen.state.genLoras = [{ name: cell.epoch_name, weight: Number(cell.weight) }];
+            if (typeof window.PlinthGen.renderGenActiveLoras === "function") {
+              window.PlinthGen.renderGenActiveLoras();
+            }
+            if ($("genSeed")) $("genSeed").value = String(cell.seed);
+            switchGenSubView("single");
+            toast("Applied " + cell.epoch_name + " @ " + cell.weight + " to Generate.");
+          }
+        };
+      }
+      wrap.appendChild(card);
+    });
+
+    host.innerHTML = "";
+    if (job.grid_image_url) {
+      const dlBar = document.createElement("div");
+      dlBar.className = "row-actions";
+      dlBar.style.marginBottom = "10px";
+      dlBar.innerHTML = '<a class="btn secondary sm" href="' + escapeHtml(job.grid_image_url) + '?download=1" download>Download Composite Grid PNG</a>';
+      host.appendChild(dlBar);
+    }
+    host.appendChild(wrap);
+  }
+
+  function renderStressJob(job) {
+    const pct = Math.round(Number(job.percent || 0));
+    if ($("evalStressProgressBar")) $("evalStressProgressBar").style.width = pct + "%";
+    if ($("evalStressProgressPct")) $("evalStressProgressPct").textContent = pct + "%";
+    if ($("evalStressProgressText")) {
+      $("evalStressProgressText").textContent =
+        job.status === "completed"
+          ? "Completed " + job.total_cells + " prompts (Seed " + job.seed + ")"
+          : (job.current_label || "Running…") + " (" + job.completed_cells + "/" + job.total_cells + ")";
+    }
+
+    const host = $("evalStressResults");
+    if (!host) return;
+    if (!job.cells || !job.cells.length) {
+      host.innerHTML = '<div class="empty-state">Running stress-test prompts…</div>';
+      return;
+    }
+
+    const wrap = document.createElement("div");
+    wrap.className = "gen-gallery";
+    job.cells.forEach((cell) => {
+      const card = document.createElement("div");
+      card.className = "gen-card";
+      card.innerHTML =
+        '<div class="gen-card-img-wrap">' +
+          '<img src="' + escapeHtml(cell.url) + '" alt="' + escapeHtml(cell.cell_label) + '" />' +
+          '<span class="gen-seed-badge">' + escapeHtml(cell.cell_label) + '</span>' +
+        '</div>' +
+        '<div class="gen-card-body">' +
+          '<div class="muted small">' + escapeHtml((cell.prompt || "").slice(0, 120)) + '</div>' +
+        '</div>';
+      const img = card.querySelector("img");
+      if (img) {
+        img.onclick = () => {
+          if (window.PlinthGen && typeof window.PlinthGen.openLightbox === "function") {
+            const items = job.cells.map((c) => ({
+              dataUrl: c.url,
+              filename: c.filename,
+              seed: c.seed,
+              label: c.cell_label + " · Seed " + c.seed,
+              params: {},
+            }));
+            window.PlinthGen.openLightbox(items, Math.max(0, job.cells.indexOf(cell)));
+          }
+        };
+      }
+      wrap.appendChild(card);
+    });
+    host.innerHTML = "";
+    host.appendChild(wrap);
+  }
+
+  // -------------------------------------------------------------------------
+  // Init & Event Wiring
+  // -------------------------------------------------------------------------
+
+  function initNativePhase3() {
+    const pill = $("engineTogglePill");
+    if (pill) {
+      pill.querySelectorAll("button[data-engine]").forEach((btn) => {
+        btn.addEventListener("click", () => selectEngine(btn.dataset.engine));
+      });
+    }
+
+    if ($("nativeUnloadBtn")) {
+      $("nativeUnloadBtn").addEventListener("click", unloadNativeVram);
+    }
+
+    const subTabs = $("genSubViewTabs");
+    if (subTabs) {
+      subTabs.querySelectorAll("button[data-gen-subview]").forEach((btn) => {
+        btn.addEventListener("click", () => switchGenSubView(btn.dataset.genSubview));
+      });
+    }
+
+    const fdCheck = $("genEnableFaceDetailer");
+    const fdFields = $("genFaceDetailerFields");
+    if (fdCheck && fdFields) {
+      const syncFd = () => fdFields.classList.toggle("hidden", !fdCheck.checked);
+      fdCheck.addEventListener("change", syncFd);
+      syncFd();
+    }
+
+    if ($("persGalleryRefreshBtn")) $("persGalleryRefreshBtn").addEventListener("click", () => loadPersistentGallery(0));
+    if ($("persGallerySearch")) {
+      $("persGallerySearch").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") loadPersistentGallery(0);
+      });
+    }
+    if ($("persGalleryLoraFilter")) {
+      $("persGalleryLoraFilter").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") loadPersistentGallery(0);
+      });
+    }
+    if ($("persGalleryEngineFilter")) {
+      $("persGalleryEngineFilter").addEventListener("change", () => loadPersistentGallery(0));
+    }
+
+    if ($("evalGridRunBtn")) $("evalGridRunBtn").addEventListener("click", startEpochWeightGrid);
+    if ($("evalGridCancelBtn")) {
+      $("evalGridCancelBtn").addEventListener("click", async () => {
+        if (nativeState.gridJobId) {
+          await apiJson("/api/eval/jobs/" + encodeURIComponent(nativeState.gridJobId) + "/cancel", { method: "POST" }).catch(() => {});
+          toast("Cancelling matrix…");
+        }
+      });
+    }
+
+    if ($("evalStressRunBtn")) $("evalStressRunBtn").addEventListener("click", startStressTest);
+    if ($("evalStressCancelBtn")) {
+      $("evalStressCancelBtn").addEventListener("click", async () => {
+        if (nativeState.stressJobId) {
+          await apiJson("/api/eval/jobs/" + encodeURIComponent(nativeState.stressJobId) + "/cancel", { method: "POST" }).catch(() => {});
+          toast("Cancelling stress-test…");
+        }
+      });
+    }
+
+    refreshEngineStatus();
+  }
+
+  window.PlinthNative = {
+    state: nativeState,
+    refreshEngineStatus,
+    selectEngine,
+    switchGenSubView,
+    loadPersistentGallery,
+  };
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initNativePhase3);
+  } else {
+    initNativePhase3();
+  }
+})();
