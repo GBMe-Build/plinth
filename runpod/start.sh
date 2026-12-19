@@ -6,7 +6,7 @@ if [ -n "${STUDIO_REPO_URL:-}" ]; then REPO_URL="$STUDIO_REPO_URL"; fi
 STUDIO_DIR="/workspace/sdxl-lora-studio"
 LOG_DIR="/workspace/logs"
 
-mkdir -p /workspace/models/checkpoints /workspace/models/vae /workspace/models/text_encoder /workspace/models/loras /workspace/lora /workspace/plinth/presets "$LOG_DIR"
+mkdir -p /workspace/models/checkpoints /workspace/models/vae /workspace/models/text_encoder /workspace/models/loras /workspace/models/upscalers /workspace/lora /workspace/plinth/presets /workspace/plinth/gallery /workspace/plinth/native_extras "$LOG_DIR"
 
 echo "[Plinth] Ensuring uv is available..."
 if ! command -v uv >/dev/null 2>&1; then
@@ -47,6 +47,20 @@ for kohya_py in /venv/bin/python /venvs/kohya_ss/bin/python; do
       for pkg in transformers accelerate; do
         "$kohya_py" -c "import $pkg" 2>/dev/null || uv pip install --python "$kohya_py" "$pkg" || true
       done
+    fi
+    break
+  fi
+done
+
+
+# Install lightweight Phase 3 Plinth Native extras (compel, spandrel) into an isolated overlay
+# (/workspace/plinth/native_extras) so Kohya's pinned torch/diffusers/transformers are NEVER touched.
+for kohya_py in /workspace/kohya_ss/venv/bin/python /venvs/kohya_ss/bin/python /venv/bin/python; do
+  if [ -x "$kohya_py" ]; then
+    if ! PYTHONPATH="/workspace/plinth/native_extras" "$kohya_py" -c "import compel, spandrel" 2>/dev/null; then
+      echo "[Plinth] Installing lightweight native extras (compel, spandrel) into /workspace/plinth/native_extras..."
+      "$kohya_py" -m pip install --no-cache-dir --no-deps --target /workspace/plinth/native_extras compel pyparsing spandrel >/dev/null 2>&1 || \
+        echo "[Plinth] Native extras install skipped (built-in weighted prompt & Lanczos fallback remain active)."
     fi
     break
   fi

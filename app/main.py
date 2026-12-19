@@ -75,6 +75,10 @@ from app.services.png_info import (
 from app.services.trainer import detect_kohya_environment, training_runner
 from app.routes_merge import record_generate_active_state, router as merge_router
 from app.routes_models import router as models_router
+from app.routes_native import router as native_router
+from app.services.gallery_store import gallery_store
+from app.services.gpu_coordinator import gpu_coordinator
+from app.services.native_prompt import extract_loras_and_clean_prompt
 from app.services.model_manager import model_manager
 from app.services.checkpoint_sanitizer import prepare_checkpoint_for_kohya
 from app.services.training_plan import (
@@ -94,6 +98,16 @@ app = FastAPI(title=APP_TITLE, version=APP_VERSION)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 app.include_router(merge_router)
 app.include_router(models_router)
+app.include_router(native_router)
+
+gpu_coordinator.register_live_checker("training", lambda: bool(training_runner.list_active()))
+gpu_coordinator.register_live_checker(
+    "captioning",
+    lambda: any(
+        getattr(j, "get", lambda *_: None)("status") == "running"
+        for j in getattr(caption_job_manager, "_jobs", {}).values()
+    ),
+)
 
 
 def _require_project(slug: str) -> dict[str, Any]:
@@ -724,6 +738,7 @@ def api_generate_captions(slug: str, body: GenerateCaptionsRequest) -> dict[str,
         project["tags_only_captions"] = bool(body.tags_only)
     project_store.save_project(slug, project)
 
+    gpu_coordinator.acquire_for_heavy_task("captioning", detail=slug)
     try:
         job = caption_job_manager.start_tagging(
             slug=slug,
@@ -1005,6 +1020,7 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
     )
     training_toml_path.write_text(training_toml, encoding="utf-8")
 
+    gpu_coordinator.acquire_for_heavy_task("training", detail=slug)
     try:
         status = training_runner.start_training(
             slug=slug,
@@ -1032,6 +1048,7 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
 def api_stop_training(slug: str) -> dict[str, Any]:
     _require_project(slug)
     status = training_runner.stop_training(slug)
+    gpu_coordinator.release_heavy_task("training")
     return {"ok": True, "status": status}
 
 
@@ -1466,7 +1483,9 @@ async def api_forge_txt2img(payload: dict[str, Any] = Body(...)) -> Any:
 
     if isinstance(res, dict):
         res["parsed_info"] = info_obj
-    return save_generated_images(res, seeds_fallback=payload.get("seed"), hires=bool(_is_truthy(payload.get("enable_hr"))))
+    saved_res = save_generated_images(res, seeds_fallback=payload.get("seed"), hires=bool(_is_truthy(payload.get("enable_hr"))))
+    _record_forge_images_in_persistent_gallery(saved_res, payload, hires=bool(_is_truthy(payload.get("enable_hr"))))
+    return saved_res
 
 
 # ---------------------------------------------------------------------------
@@ -1510,6 +1529,65 @@ def _prune_gallery(directory: Path) -> None:
     except OSError:
         pass
 
+
+
+def _record_forge_images_in_persistent_gallery(res: Any, payload: dict[str, Any], hires: bool = False) -> None:
+    """Best-effort mirror of Forge Neo generated images into the persistent searchable GalleryStore."""
+    if not isinstance(res, dict) or not isinstance(res.get("images"), list):
+        return
+    try:
+        from app.routes_merge import get_recorded_generate_state
+
+        info = res.get("parsed_info") or {}
+        all_seeds = info.get("all_seeds") if isinstance(info.get("all_seeds"), list) else []
+        infotexts = info.get("infotexts") if isinstance(info.get("infotexts"), list) else []
+        clean_prompt, merged_loras = extract_loras_and_clean_prompt(str(payload.get("prompt") or ""))
+        ov = payload.get("override_settings") or {}
+        gen_state = get_recorded_generate_state()
+        ckpt = str(ov.get("sd_model_checkpoint") or gen_state.get("checkpoint") or "")
+        mods = list(ov.get("forge_additional_modules") or gen_state.get("modules") or [])
+        vae = str(ov.get("sd_vae") or "")
+        if vae.lower() in ("automatic", "none"):
+            vae = ""
+
+        for i, b64 in enumerate(res["images"]):
+            raw = _decode_image_b64(b64 if isinstance(b64, str) else "")
+            if not raw:
+                continue
+            used_seed = all_seeds[i] if i < len(all_seeds) else info.get("seed", payload.get("seed", 0))
+            recipe = {
+                "checkpoint": ckpt,
+                "vae": vae,
+                "modules": mods,
+                "prompt": clean_prompt,
+                "negative_prompt": str(payload.get("negative_prompt") or ""),
+                "loras": merged_loras,
+                "sampler_name": str(payload.get("sampler_name") or "Euler a"),
+                "scheduler": str(payload.get("scheduler") or "Automatic"),
+                "steps": int(payload.get("steps") or 28),
+                "cfg_scale": float(payload.get("cfg_scale") or 6.5),
+                "clip_skip": int(ov.get("CLIP_stop_at_last_layers") or 2),
+                "width": int(payload.get("width") or 832),
+                "height": int(payload.get("height") or 1152),
+                "seed": int(used_seed) if str(used_seed).lstrip("-").isdigit() else 0,
+                "enable_hr": bool(hires),
+                "hr_scale": float(payload.get("hr_scale") or 1.5),
+                "hr_upscaler": str(payload.get("hr_upscaler") or ""),
+                "hr_second_pass_steps": int(payload.get("hr_second_pass_steps") or 0),
+                "denoising_strength": float(payload.get("denoising_strength") or 0.35),
+                "hr_cfg": float(payload.get("hr_cfg") or 0),
+            }
+            saved = gallery_store.save_item(
+                image_bytes=raw,
+                recipe=recipe,
+                engine="forge",
+                label="Hires Fix" if hires else "Generated",
+                parameters_text=str(infotexts[i]) if i < len(infotexts) else "",
+            )
+            if isinstance(res.get("gallery"), list) and i < len(res["gallery"]):
+                res["gallery"][i]["gallery_id"] = saved["id"]
+    except Exception:
+        pass
 
 def save_generated_images(res: Any, seeds_fallback: Any = None, hires: bool = False) -> Any:
     """Persist each returned image under a unique filename and attach gallery metadata."""

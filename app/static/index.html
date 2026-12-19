@@ -88,9 +88,15 @@
           <h1>Generate Studio</h1>
           <p class="muted">Clean Alabaster interface powered by Forge Neo on port 7860 — test checkpoints, stack LoRAs, apply Hires Fix, and compare epochs side by side.</p>
         </div>
-        <div class="row-actions">
+        <div class="row-actions gen-engine-controls">
+          <div class="engine-toggle-pill" id="engineTogglePill" role="group" aria-label="Generation Engine">
+            <button type="button" class="engine-pill-btn active" data-engine="forge" aria-pressed="true">Forge Neo</button>
+            <button type="button" class="engine-pill-btn" data-engine="native" aria-pressed="false">Plinth Native</button>
+          </div>
+          <span id="nativeStatusBadge" class="badge slate hidden">VRAM Unloaded</span>
+          <button type="button" class="btn ghost sm hidden" id="nativeUnloadBtn" title="Unload Plinth Native model and free 100% of VRAM">Unload VRAM</button>
           <span id="forgeStatusBadge" class="badge slate">Checking Forge Neo…</span>
-          <button type="button" class="btn secondary sm" id="forgeRefreshBtn">Refresh Forge</button>
+          <button type="button" class="btn secondary sm" id="forgeRefreshBtn">Refresh</button>
         </div>
       </div>
 
@@ -114,15 +120,30 @@
           <button type="button" class="btn primary lg" id="genRunBtn">Generate</button>
         </div>
         <div id="genTopProgressWrap" class="progress-wrap gen-top-progress hidden">
-          <div class="progress-meta">
-            <span id="genProgressText">Generating…</span>
-            <span id="genProgressPct">0%</span>
+          <div class="gen-live-progress-row">
+            <div id="genLivePreviewWrap" class="gen-live-preview hidden">
+              <img id="genLivePreviewImg" alt="Live denoising preview" />
+            </div>
+            <div style="flex:1; min-width:0;">
+              <div class="progress-meta">
+                <span id="genProgressText">Generating…</span>
+                <span id="genProgressPct">0%</span>
+              </div>
+              <div class="progress-track lg"><div class="progress-fill" id="genProgressBar"></div></div>
+            </div>
           </div>
-          <div class="progress-track lg"><div class="progress-fill" id="genProgressBar"></div></div>
         </div>
       </div>
 
-      <div class="gen-layout">
+      <!-- Generate Sub-View Switcher -->
+      <div class="gen-subview-tabs" id="genSubViewTabs" role="tablist" aria-label="Generate Modes">
+        <button type="button" class="subview-tab active" data-gen-subview="single" aria-pressed="true">Single Generate</button>
+        <button type="button" class="subview-tab" data-gen-subview="grid" aria-pressed="false">Epoch × Weight Grid</button>
+        <button type="button" class="subview-tab" data-gen-subview="stress" aria-pressed="false">Prompt Stress-Test</button>
+        <button type="button" class="subview-tab" data-gen-subview="gallery" aria-pressed="false">Gallery History</button>
+      </div>
+
+      <div class="gen-layout" id="genSubView-single">
         <!-- Left Column: Generation Controls -->
         <div class="stack">
           <div class="card">
@@ -269,6 +290,13 @@
               </label>
             </div>
 
+            <div class="form-row-2" style="margin-top: 10px;">
+              <label class="field compact">
+                <span>Clip Skip <span class="muted">(2 = Pony / SDXL)</span></span>
+                <input type="number" id="genClipSkip" value="2" min="1" max="4" step="1" />
+              </label>
+            </div>
+
             <div class="form-row-2 hidden" id="genDistilledCfgWrap" style="margin-top: 12px;">
               <label class="field compact">
                 <span>Distilled CFG Scale <span class="muted">(Flux)</span></span>
@@ -324,6 +352,39 @@
             </div>
           </div>
 
+          <!-- Built-in Face Detailer (ADetailer-lite) -->
+          <div class="card" id="genFaceDetailerCard">
+            <div class="card-head-row">
+              <label class="checkbox-label">
+                <input type="checkbox" id="genEnableFaceDetailer" />
+                <span class="card-title" style="margin: 0;">Face Detailer</span>
+              </label>
+              <span class="muted small" id="genFaceDetailerEngineNote">ADetailer-lite feathered face refinement pass</span>
+            </div>
+            <div id="genFaceDetailerFields" class="hr-fields hidden">
+              <div class="form-row-2" style="margin-top: 10px;">
+                <label class="field compact">
+                  <span>Face Denoise</span>
+                  <input type="number" id="genFaceDenoise" value="0.4" step="0.05" min="0.1" max="0.85" />
+                </label>
+                <label class="field compact">
+                  <span>Face Steps</span>
+                  <input type="number" id="genFaceSteps" value="16" min="4" max="60" />
+                </label>
+              </div>
+              <div class="form-row-2" style="margin-top: 8px;">
+                <label class="field compact">
+                  <span>Crop Padding (px)</span>
+                  <input type="number" id="genFacePadding" value="48" min="8" max="160" step="8" />
+                </label>
+                <label class="field compact">
+                  <span>Max Faces</span>
+                  <input type="number" id="genFaceMaxFaces" value="3" min="1" max="8" />
+                </label>
+              </div>
+            </div>
+          </div>
+
         </div>
 
         <!-- Right Column: Generated Gallery + Quick Epoch Compare -->
@@ -374,6 +435,130 @@
             </div>
 
             <div id="epochCompareGrid" class="epoch-compare-grid"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- SUB-VIEW 2: EPOCH x WEIGHT MATRIX -->
+      <div id="genSubView-grid" class="gen-subview-panel hidden">
+        <div class="card">
+          <div class="card-head-row">
+            <div>
+              <h2 class="card-title">Epoch × Weight Matrix</h2>
+              <p class="muted small">Compare 1–6 LoRA epochs across multiple weights on the exact same seed &amp; prompt — zero checkpoint reloads in Plinth Native mode.</p>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="btn danger sm hidden" id="evalGridCancelBtn">Cancel</button>
+              <button type="button" class="btn primary" id="evalGridRunBtn">Run Matrix</button>
+            </div>
+          </div>
+
+          <div class="form-row-2" style="margin-top: 12px;">
+            <div class="field">
+              <span>Select LoRAs / Epochs (1–6)</span>
+              <div id="evalGridEpochsList" class="eval-epochs-box">
+                <div class="muted small">Loading available LoRAs…</div>
+              </div>
+            </div>
+            <div class="stack" style="gap: 10px;">
+              <label class="field compact">
+                <span>Weights (comma-separated)</span>
+                <input type="text" id="evalGridWeightsInput" value="0.6, 0.8, 1.0" placeholder="0.6, 0.8, 1.0" />
+              </label>
+              <p class="muted small">Uses your current Base Checkpoint, Prompt, Negative Prompt, Seed, Sampler, Steps, CFG, and Hires settings from <strong>Single Generate</strong>.</p>
+            </div>
+          </div>
+
+          <div id="evalGridProgressWrap" class="progress-wrap hidden" style="margin-top: 12px;">
+            <div class="progress-meta">
+              <span id="evalGridProgressText">Starting matrix…</span>
+              <span id="evalGridProgressPct">0%</span>
+            </div>
+            <div class="progress-track lg"><div class="progress-fill" id="evalGridProgressBar"></div></div>
+          </div>
+
+          <div id="evalGridResults" style="margin-top: 16px;">
+            <div class="empty-state">Select epochs and weights above, then click <strong>Run Matrix</strong> to compare side by side.</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- SUB-VIEW 3: PROMPT STRESS-TEST -->
+      <div id="genSubView-stress" class="gen-subview-panel hidden">
+        <div class="card">
+          <div class="card-head-row">
+            <div>
+              <h2 class="card-title">Prompt Stress-Test</h2>
+              <p class="muted small">Test one LoRA epoch &amp; weight across 4–6 pose and lighting prompts on a fixed seed.</p>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="btn danger sm hidden" id="evalStressCancelBtn">Cancel</button>
+              <button type="button" class="btn primary" id="evalStressRunBtn">Run Stress-Test</button>
+            </div>
+          </div>
+
+          <div class="form-row-3" style="margin-top: 12px;">
+            <label class="field compact">
+              <span>LoRA / Epoch</span>
+              <select id="evalStressLoraSelect">
+                <option value="">(No LoRA — Base Checkpoint Only)</option>
+              </select>
+            </label>
+            <label class="field compact">
+              <span>LoRA Weight</span>
+              <input type="number" id="evalStressWeightInput" value="0.8" step="0.05" min="-2" max="2" />
+            </label>
+            <label class="field compact">
+              <span>Trigger Prefix <span class="muted">(optional)</span></span>
+              <input type="text" id="evalStressTriggerInput" placeholder="e.g. ohwx woman" />
+            </label>
+          </div>
+
+          <label class="field" style="margin-top: 12px;">
+            <span>Stress-Test Prompts <span class="muted">(one per line: Label :: Prompt)</span></span>
+            <textarea id="evalStressPromptsInput" rows="5" placeholder="Close-up Portrait :: close-up portrait, natural window light…"></textarea>
+          </label>
+
+          <div id="evalStressProgressWrap" class="progress-wrap hidden" style="margin-top: 12px;">
+            <div class="progress-meta">
+              <span id="evalStressProgressText">Starting stress-test…</span>
+              <span id="evalStressProgressPct">0%</span>
+            </div>
+            <div class="progress-track lg"><div class="progress-fill" id="evalStressProgressBar"></div></div>
+          </div>
+
+          <div id="evalStressResults" style="margin-top: 16px;">
+            <div class="empty-state">Choose a LoRA epoch above and click <strong>Run Stress-Test</strong> to inspect generalization across poses &amp; lighting.</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- SUB-VIEW 4: PERSISTENT SEARCHABLE GALLERY -->
+      <div id="genSubView-gallery" class="gen-subview-panel hidden">
+        <div class="card">
+          <div class="card-head-row">
+            <div>
+              <h2 class="card-title">Persistent Searchable Gallery</h2>
+              <p class="muted small">Every image from both <strong>Plinth Native</strong> and <strong>Forge Neo</strong> is saved on disk with its full recipe — click <strong>Reuse Settings</strong> to load directly into Generate.</p>
+            </div>
+            <div class="row-actions">
+              <span id="persGalleryCountBadge" class="badge slate">0 saved</span>
+              <button type="button" class="btn secondary sm" id="persGalleryRefreshBtn">Refresh</button>
+            </div>
+          </div>
+
+          <div class="pers-gallery-toolbar" style="margin-top: 12px;">
+            <input type="text" id="persGallerySearch" placeholder="Search prompts, checkpoints, labels…" />
+            <input type="text" id="persGalleryLoraFilter" placeholder="Filter by LoRA name…" />
+            <select id="persGalleryEngineFilter">
+              <option value="all">All Engines</option>
+              <option value="native">Plinth Native</option>
+              <option value="forge">Forge Neo</option>
+            </select>
+          </div>
+
+          <div id="persGalleryGrid" class="gen-gallery" style="margin-top: 14px;">
+            <div class="empty-state">Loading saved gallery…</div>
           </div>
         </div>
       </div>
@@ -1734,5 +1919,6 @@
   <script src="/static/app.js"></script>
   <script src="/static/merge.js"></script>
   <script src="/static/models.js"></script>
+  <script src="/static/native.js"></script>
 </body>
 </html>

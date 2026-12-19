@@ -1,0 +1,978 @@
+"""Plinth Native PyTorch + diffusers persistent inference worker.
+
+Runs as a persistent subprocess inside Kohya's Python environment (with PYTHONPATH
+prepending /workspace/plinth/native_extras and the Plinth repo root) so Plinth's
+own lightweight venv never needs torch/diffusers.
+
+Protocol:
+  - Reads one JSON command per line from stdin.
+  - Writes one JSON event/response per line to the original stdout handle (sys.stdout
+    is redirected to sys.stderr so library logs/tqdm never corrupt IPC).
+  - Checks a dedicated --cancel-flag file inside every denoising step callback for
+    instant mid-step cancellation without stdin contention.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import gc
+import io
+import json
+import math
+import os
+import random
+import sys
+import time
+import traceback
+from pathlib import Path
+from typing import Any, Optional
+
+# Redirect stdout -> stderr immediately so third-party prints never corrupt JSON-lines IPC
+_PROTO_OUT = sys.stdout
+sys.stdout = sys.stderr
+
+from PIL import Image
+
+from app.services.native_prompt import (
+    blend_face_crop_feathered,
+    build_a1111_parameters,
+    embed_png_parameters,
+    extract_loras_and_clean_prompt,
+    parse_weighted_prompt,
+    to_compel_prompt,
+)
+
+
+class GenerationCancelled(Exception):
+    """Raised inside step callback when the cancel flag is set."""
+
+
+def emit(obj: dict[str, Any]) -> None:
+    _PROTO_OUT.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    _PROTO_OUT.flush()
+
+
+def round_to_8(value: float) -> int:
+    return max(64, int(round(float(value) / 8.0)) * 8)
+
+
+def _vram_stats_mb() -> dict[str, Any]:
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return {"cuda": False, "allocated_mb": 0, "reserved_mb": 0, "total_mb": 0, "device_name": "CPU"}
+        idx = torch.cuda.current_device()
+        props = torch.cuda.get_device_properties(idx)
+        return {
+            "cuda": True,
+            "allocated_mb": int(torch.cuda.memory_allocated(idx) // (1024 * 1024)),
+            "reserved_mb": int(torch.cuda.memory_reserved(idx) // (1024 * 1024)),
+            "total_mb": int(props.total_memory // (1024 * 1024)),
+            "device_name": str(props.name),
+        }
+    except Exception:
+        return {"cuda": False, "allocated_mb": 0, "reserved_mb": 0, "total_mb": 0, "device_name": "Unknown"}
+
+
+def _detect_checkpoint_arch(path: str) -> str:
+    """Return 'sdxl' or 'sd15' for a checkpoint path."""
+    try:
+        from app.services.safetensors_io import inspect_safetensors
+
+        info = inspect_safetensors(Path(path))
+        arch = str(info.get("architecture") or "").lower()
+        if arch == "sd15":
+            return "sd15"
+        if arch in ("sdxl", "pony", "illustrious"):
+            return "sdxl"
+    except Exception:
+        pass
+    low = Path(path).name.lower()
+    if "sd15" in low or "1.5" in low or "v1-5" in low:
+        return "sd15"
+    return "sdxl"
+
+
+def _latent_to_preview_b64(latents: Any, arch: str = "sdxl") -> Optional[str]:
+    """Fast approximate latent-to-RGB tiny JPEG preview (no full VAE decode overhead)."""
+    try:
+        import numpy as np
+
+        lat = latents[0].detach().float().cpu().numpy()  # (4, H, W)
+        if arch == "sdxl":
+            # Standard SDXL latent RGB projection matrix
+            factors = np.array(
+                [
+                    [0.3448, 0.4168, 0.4395],
+                    [-0.1953, -0.0290, 0.0250],
+                    [0.1074, 0.0886, -0.0163],
+                    [-0.3730, -0.2499, -0.2088],
+                ],
+                dtype=np.float32,
+            )
+            bias = np.array([0.085, 0.015, -0.025], dtype=np.float32)
+        else:
+            factors = np.array(
+                [
+                    [0.298, 0.207, 0.208],
+                    [0.187, 0.286, 0.173],
+                    [-0.158, 0.189, 0.264],
+                    [-0.184, -0.271, -0.473],
+                ],
+                dtype=np.float32,
+            )
+            bias = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+
+        rgb = np.einsum("chw,cd->hwc", lat, factors) + bias
+        rgb = np.clip((rgb + 1.0) * 127.5, 0, 255).astype(np.uint8)
+        img = Image.fromarray(rgb, mode="RGB")
+        # Scale up to ~256px max dimension for crisp preview
+        img.thumbnail((256, 256), Image.Resampling.BILINEAR)
+        if max(img.size) < 160:
+            scale = 192 / max(1, max(img.size))
+            img = img.resize((int(img.width * scale), int(img.height * scale)), Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=68)
+        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return None
+
+
+def _build_scheduler(pipe: Any, sampler_name: str, scheduler_name: str) -> Any:
+    """Map A1111/Forge sampler + scheduler names to a configured diffusers scheduler."""
+    from diffusers import (
+        DDIMScheduler,
+        DPMSolverMultistepScheduler,
+        DPMSolverSinglestepScheduler,
+        EulerAncestralDiscreteScheduler,
+        EulerDiscreteScheduler,
+        UniPCMultistepScheduler,
+    )
+
+    base_cfg = dict(pipe.scheduler.config)
+    # Remove incompatible keys that differ across scheduler classes
+    for stale in ("use_karras_sigmas", "use_exponential_sigmas", "algorithm_type", "timestep_spacing"):
+        base_cfg.pop(stale, None)
+
+    s = (sampler_name or "Euler a").strip().lower()
+    sch = (scheduler_name or "Automatic").strip().lower()
+
+    extra: dict[str, Any] = {}
+    if sch == "karras":
+        extra["use_karras_sigmas"] = True
+    elif sch == "exponential":
+        extra["use_exponential_sigmas"] = True
+    elif sch == "sgm uniform":
+        extra["timestep_spacing"] = "leading"
+    elif sch == "simple":
+        extra["timestep_spacing"] = "linspace"
+
+    if s in ("euler a", "euler_a", "euler ancestral"):
+        cls = EulerAncestralDiscreteScheduler
+        extra.pop("use_karras_sigmas", None)
+        extra.pop("use_exponential_sigmas", None)
+    elif s == "euler":
+        cls = EulerDiscreteScheduler
+    elif s in ("dpm++ 2m", "dpmpp_2m"):
+        cls = DPMSolverMultistepScheduler
+        extra["algorithm_type"] = "dpmsolver++"
+    elif s in ("dpm++ 2m sde", "dpmpp_2m_sde"):
+        cls = DPMSolverMultistepScheduler
+        extra["algorithm_type"] = "sde-dpmsolver++"
+    elif s in ("dpm++ sde", "dpmpp_sde"):
+        cls = DPMSolverSinglestepScheduler
+    elif s == "ddim":
+        cls = DDIMScheduler
+        extra.pop("use_karras_sigmas", None)
+        extra.pop("use_exponential_sigmas", None)
+    elif s == "unipc":
+        cls = UniPCMultistepScheduler
+    else:
+        cls = EulerAncestralDiscreteScheduler
+        extra.pop("use_karras_sigmas", None)
+        extra.pop("use_exponential_sigmas", None)
+
+    try:
+        return cls.from_config(base_cfg, **extra)
+    except Exception:
+        return cls.from_config(base_cfg)
+
+
+def _strip_prefix(key: str, prefixes: tuple[str, ...]) -> str:
+    for p in prefixes:
+        if key.startswith(p):
+            return key[len(p):]
+    return key
+
+
+def _apply_text_encoder_override(pipe: Any, te_path: str, role: str, device: Any, dtype: Any) -> bool:
+    """Load an external standalone CLIP-L (te1) or CLIP-G (te2) safetensors file into the active pipeline."""
+    from safetensors.torch import load_file
+
+    target_te = pipe.text_encoder if role == "te1" else getattr(pipe, "text_encoder_2", None)
+    if target_te is None:
+        return False
+
+    raw_sd = load_file(te_path, device="cpu")
+    target_keys = set(target_te.state_dict().keys())
+    remapped: dict[str, Any] = {}
+    prefixes = (
+        "conditioner.embedders.0.transformer.",
+        "conditioner.embedders.1.model.",
+        "cond_stage_model.transformer.",
+        "text_encoder.",
+        "text_encoder_2.",
+        "transformer.",
+        "model.",
+    )
+    for k, v in raw_sd.items():
+        if k in target_keys:
+            remapped[k] = v.to(dtype=dtype)
+            continue
+        stripped = _strip_prefix(k, prefixes)
+        if stripped in target_keys:
+            remapped[stripped] = v.to(dtype=dtype)
+        elif f"text_model.{stripped}" in target_keys:
+            remapped[f"text_model.{stripped}"] = v.to(dtype=dtype)
+
+    if not remapped:
+        return False
+    target_te.load_state_dict(remapped, strict=False)
+    target_te.to(device=device, dtype=dtype)
+    return True
+
+
+def _detect_faces_boxes(img: Image.Image, padding: int = 48, max_faces: int = 3) -> tuple[list[tuple[int, int, int, int]], str]:
+    """Detect face bounding boxes using OpenCV Haar cascade (if installed).
+
+    Returns (boxes, status_note) where each box is (x1, y1, x2, y2) with padding applied.
+    """
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return [], "Face Detailer skipped: opencv-python not installed in worker environment."
+
+    cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+    if not os.path.isfile(cascade_path):
+        return [], "Face Detailer skipped: Haar face cascade file not found."
+
+    detector = cv2.CascadeClassifier(cascade_path)
+    arr = np.array(img.convert("RGB"))
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    min_dim = max(32, min(img.width, img.height) // 16)
+    faces = detector.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(min_dim, min_dim))
+    if len(faces) == 0:
+        return [], "Face Detailer: no faces detected."
+
+    # Sort largest faces first
+    sorted_faces = sorted(faces, key=lambda f: int(f[2]) * int(f[3]), reverse=True)[: max(1, int(max_faces))]
+    boxes: list[tuple[int, int, int, int]] = []
+    pad = max(0, int(padding))
+    for (x, y, w, h) in sorted_faces:
+        cx = x + w / 2.0
+        cy = y + h / 2.0
+        side = max(w, h) + pad * 2
+        x1 = max(0, int(round(cx - side / 2.0)))
+        y1 = max(0, int(round(cy - side / 2.0)))
+        x2 = min(img.width, int(round(cx + side / 2.0)))
+        y2 = min(img.height, int(round(cy + side / 2.0)))
+        if x2 - x1 >= 32 and y2 - y1 >= 32:
+            boxes.append((x1, y1, x2, y2))
+    return boxes, f"Face Detailer refined {len(boxes)} face(s)."
+
+
+def _upscale_image(
+    img: Image.Image,
+    upscaler_name: str,
+    target_w: int,
+    target_h: int,
+    upscaler_dirs: list[Path],
+) -> Image.Image:
+    """Upscale a PIL image via spandrel (if an ESRGAN/upscaler model matches) or high-quality Lanczos."""
+    name = (upscaler_name or "Latent").strip()
+    low = name.lower()
+    if low in ("none", "lanczos", "latent", "latent (bicubic)", "latent (nearest)", ""):
+        resample = Image.Resampling.BICUBIC if "bicubic" in low else Image.Resampling.LANCZOS
+        return img.resize((target_w, target_h), resample)
+
+    # Search for matching model file in upscaler directories
+    model_path: Optional[Path] = None
+    for d in upscaler_dirs:
+        if not d.is_dir():
+            continue
+        for f in d.iterdir():
+            if f.is_file() and f.suffix.lower() in (".pth", ".pt", ".safetensors", ".ckpt"):
+                if f.stem.lower() == low or f.name.lower() == low:
+                    model_path = f
+                    break
+        if model_path:
+            break
+
+    if model_path is not None:
+        try:
+            import numpy as np
+            import spandrel
+            import torch
+
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            model_desc = spandrel.ModelLoader().load_from_file(str(model_path))
+            model_desc.to(device).eval()
+            arr = np.array(img.convert("RGB")).astype(np.float32) / 255.0
+            tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device)
+            with torch.no_grad():
+                out = model_desc(tensor).clamp(0, 1)
+            out_np = (out.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255.0).round().astype(np.uint8)
+            up_img = Image.fromarray(out_np, mode="RGB")
+            del model_desc, tensor, out
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if up_img.size != (target_w, target_h):
+                up_img = up_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            return up_img
+        except Exception as exc:
+            print(f"[native_worker] spandrel upscale fallback to Lanczos: {exc}", file=sys.stderr)
+
+    return img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+
+class NativeWorker:
+    def __init__(self, cancel_flag_path: str) -> None:
+        self.cancel_flag_path = cancel_flag_path
+        self.pipe: Any = None
+        self.img2img_pipe: Any = None
+        self.arch: str = "sdxl"
+        self.loaded_checkpoint: Optional[str] = None
+        self.loaded_vae: Optional[str] = None
+        self.loaded_modules: list[str] = []
+        self.loaded_loras: dict[str, str] = {}  # adapter_name -> file path
+        self.active_lora_signature: str = ""
+        self.compel_cache_key: Optional[str] = None
+        self.compel_instance: Any = None
+
+    def _is_cancelled(self) -> bool:
+        return bool(self.cancel_flag_path and os.path.exists(self.cancel_flag_path))
+
+    def _clear_cancel(self) -> None:
+        try:
+            if self.cancel_flag_path and os.path.exists(self.cancel_flag_path):
+                os.remove(self.cancel_flag_path)
+        except OSError:
+            pass
+
+    def _unload(self) -> None:
+        self.pipe = None
+        self.img2img_pipe = None
+        self.loaded_checkpoint = None
+        self.loaded_vae = None
+        self.loaded_modules = []
+        self.loaded_loras = {}
+        self.active_lora_signature = ""
+        self.compel_cache_key = None
+        self.compel_instance = None
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+        except Exception:
+            pass
+
+    def _ensure_loaded(
+        self,
+        checkpoint_path: str,
+        vae_path: Optional[str] = None,
+        module_paths: Optional[list[str]] = None,
+    ) -> None:
+        norm_ckpt = str(Path(checkpoint_path).resolve())
+        norm_vae = str(Path(vae_path).resolve()) if vae_path else None
+        norm_mods = sorted(str(Path(m).resolve()) for m in (module_paths or []) if m)
+
+        if (
+            self.pipe is not None
+            and self.loaded_checkpoint == norm_ckpt
+            and self.loaded_vae == norm_vae
+            and self.loaded_modules == norm_mods
+        ):
+            return
+
+        import torch
+        from diffusers import (
+            AutoencoderKL,
+            StableDiffusionImg2ImgPipeline,
+            StableDiffusionPipeline,
+            StableDiffusionXLImg2ImgPipeline,
+            StableDiffusionXLPipeline,
+        )
+
+        self._unload()
+        arch = _detect_checkpoint_arch(norm_ckpt)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        dtype = torch.float16 if device == "cuda" else torch.float32
+
+        emit({"type": "progress", "phase": "loading", "current_step": 0, "total_steps": 1, "percent": 5, "message": f"Loading {Path(norm_ckpt).name}…"})
+
+        pipe_cls = StableDiffusionXLPipeline if arch == "sdxl" else StableDiffusionPipeline
+        pipe = pipe_cls.from_single_file(
+            norm_ckpt,
+            torch_dtype=dtype,
+            use_safetensors=norm_ckpt.lower().endswith(".safetensors"),
+        )
+
+        # Apply external VAE or Text Encoder overrides
+        vae_override_path = norm_vae
+        te_overrides: list[tuple[str, str]] = []
+        for mp in norm_mods:
+            try:
+                from app.services.safetensors_io import detect_module_role
+
+                role_info = detect_module_role(Path(mp))
+                role = role_info.get("role", "unknown")
+            except Exception:
+                role = "vae" if "vae" in Path(mp).name.lower() else "unknown"
+            if role == "vae" and not vae_override_path:
+                vae_override_path = mp
+            elif role in ("te1", "te2"):
+                te_overrides.append((mp, role))
+
+        if vae_override_path and Path(vae_override_path).is_file():
+            try:
+                vae = AutoencoderKL.from_single_file(vae_override_path, torch_dtype=dtype)
+                pipe.vae = vae
+            except Exception as exc:
+                print(f"[native_worker] External VAE load warning: {exc}", file=sys.stderr)
+
+        pipe.to(device)
+        if hasattr(pipe, "enable_vae_slicing"):
+            pipe.enable_vae_slicing()
+        if hasattr(pipe, "enable_vae_tiling"):
+            pipe.enable_vae_tiling()
+
+        for te_path, role in te_overrides:
+            try:
+                _apply_text_encoder_override(pipe, te_path, role, device, dtype)
+            except Exception as exc:
+                print(f"[native_worker] External TE ({role}) load warning: {exc}", file=sys.stderr)
+
+        # Share components cleanly with img2img pipeline (zero extra VRAM!)
+        img2img_cls = StableDiffusionXLImg2ImgPipeline if arch == "sdxl" else StableDiffusionImg2ImgPipeline
+        img2img_pipe = img2img_cls(**pipe.components)
+
+        self.pipe = pipe
+        self.img2img_pipe = img2img_pipe
+        self.arch = arch
+        self.loaded_checkpoint = norm_ckpt
+        self.loaded_vae = norm_vae
+        self.loaded_modules = norm_mods
+        self.loaded_loras = {}
+        self.active_lora_signature = ""
+        self.compel_cache_key = None
+        self.compel_instance = None
+
+    def _sync_loras(self, loras: list[dict[str, Any]]) -> None:
+        """Hot-swap LoRA adapters on the pinned pipeline without reloading the base checkpoint."""
+        resolved: list[tuple[str, str, float]] = []
+        for idx, item in enumerate(loras or []):
+            fpath = str(item.get("path") or "").strip()
+            if not fpath or not os.path.isfile(fpath):
+                continue
+            adapter_name = f"lora_{idx}_{Path(fpath).stem[:24]}".replace(".", "_").replace("-", "_")
+            weight = float(item.get("weight", 1.0))
+            resolved.append((adapter_name, str(Path(fpath).resolve()), weight))
+
+        sig = json.dumps(resolved)
+        if sig == self.active_lora_signature:
+            return
+
+        if not resolved:
+            if self.loaded_loras:
+                try:
+                    self.pipe.unload_lora_weights()
+                except Exception:
+                    pass
+                self.loaded_loras = {}
+            self.active_lora_signature = sig
+            return
+
+        # Check if same files are already loaded and only weights changed (instant set_adapters!)
+        desired_paths = {a: p for a, p, _ in resolved}
+        if desired_paths != self.loaded_loras:
+            if self.loaded_loras:
+                try:
+                    self.pipe.unload_lora_weights()
+                except Exception:
+                    pass
+                self.loaded_loras = {}
+            for adapter_name, fpath, _ in resolved:
+                self.pipe.load_lora_weights(
+                    str(Path(fpath).parent),
+                    weight_name=Path(fpath).name,
+                    adapter_name=adapter_name,
+                )
+                self.loaded_loras[adapter_name] = fpath
+
+        names = [a for a, _, _ in resolved]
+        weights = [w for _, _, w in resolved]
+        self.pipe.set_adapters(names, adapter_weights=weights)
+        self.active_lora_signature = sig
+
+    def _encode_prompts(self, prompt: str, negative_prompt: str, clip_skip: int) -> dict[str, Any]:
+        """Use Compel when installed for exact prompt weighting; fall back cleanly to built-in weighting."""
+        try:
+            from compel import Compel, ReturnedEmbeddingsType
+
+            cache_key = f"{self.arch}:{clip_skip}:{self.loaded_checkpoint}"
+            if self.compel_cache_key != cache_key or self.compel_instance is None:
+                if self.arch == "sdxl":
+                    self.compel_instance = Compel(
+                        tokenizer=[self.pipe.tokenizer, self.pipe.tokenizer_2],
+                        text_encoder=[self.pipe.text_encoder, self.pipe.text_encoder_2],
+                        returned_embeddings_type=ReturnedEmbeddingsType.PENULTIMATE_HIDDEN_STATES_NON_NORMALIZED,
+                        requires_pooled=[False, True],
+                        truncate_long_prompts=False,
+                    )
+                else:
+                    self.compel_instance = Compel(
+                        tokenizer=self.pipe.tokenizer,
+                        text_encoder=self.pipe.text_encoder,
+                        truncate_long_prompts=False,
+                    )
+                self.compel_cache_key = cache_key
+
+            pos_c = to_compel_prompt(prompt)
+            neg_c = to_compel_prompt(negative_prompt) if negative_prompt else ""
+            if self.arch == "sdxl":
+                pos_embeds, pos_pooled = self.compel_instance(pos_c)
+                neg_embeds, neg_pooled = self.compel_instance(neg_c)
+                pos_embeds, neg_embeds = self.compel_instance.pad_conditioning_tensors_to_same_length(
+                    [pos_embeds, neg_embeds]
+                )
+                return {
+                    "prompt_embeds": pos_embeds,
+                    "pooled_prompt_embeds": pos_pooled,
+                    "negative_prompt_embeds": neg_embeds,
+                    "negative_pooled_prompt_embeds": neg_pooled,
+                }
+            else:
+                pos_embeds = self.compel_instance(pos_c)
+                neg_embeds = self.compel_instance(neg_c)
+                pos_embeds, neg_embeds = self.compel_instance.pad_conditioning_tensors_to_same_length(
+                    [pos_embeds, neg_embeds]
+                )
+                return {
+                    "prompt_embeds": pos_embeds,
+                    "negative_prompt_embeds": neg_embeds,
+                }
+        except Exception:
+            # Built-in fallback: strip weight syntax cleanly into chunked prompt string + pass clip_skip
+            chunks = parse_weighted_prompt(prompt)
+            flat_pos = ", ".join("".join(t for t, _ in c).strip() for c in chunks if c)
+            neg_chunks = parse_weighted_prompt(negative_prompt) if negative_prompt else []
+            flat_neg = ", ".join("".join(t for t, _ in c).strip() for c in neg_chunks if c)
+            out: dict[str, Any] = {"prompt": flat_pos, "negative_prompt": flat_neg}
+            if clip_skip and int(clip_skip) > 1:
+                out["clip_skip"] = int(clip_skip)
+            return out
+
+    def _make_step_callback(self, total_steps: int, phase: str, base_pct: float, span_pct: float):
+        def _cb(pipe: Any, step_index: int, timestep: Any, callback_kwargs: dict[str, Any]) -> dict[str, Any]:
+            if self._is_cancelled():
+                raise GenerationCancelled("Generation cancelled by user.")
+            step_num = step_index + 1
+            pct = min(99.0, base_pct + (step_num / max(1, total_steps)) * span_pct)
+            preview = None
+            if step_num == 1 or step_num % 3 == 0 or step_num == total_steps:
+                latents = callback_kwargs.get("latents")
+                if latents is not None:
+                    preview = _latent_to_preview_b64(latents, self.arch)
+            emit(
+                {
+                    "type": "progress",
+                    "phase": phase,
+                    "current_step": step_num,
+                    "total_steps": total_steps,
+                    "percent": round(pct, 1),
+                    "preview": preview,
+                }
+            )
+            return callback_kwargs
+
+        return _cb
+
+    def _run_face_detailer(
+        self,
+        img: Image.Image,
+        *,
+        cond_kwargs: dict[str, Any],
+        seed: int,
+        cfg_scale: float,
+        face_denoise: float,
+        face_steps: int,
+        face_padding: int,
+        face_max_faces: int,
+    ) -> tuple[Image.Image, str]:
+        import torch
+
+        boxes, note = _detect_faces_boxes(img, padding=face_padding, max_faces=face_max_faces)
+        if not boxes:
+            return img, note
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        crop_size = 768 if self.arch == "sdxl" else 512
+        out = img.copy()
+
+        for i, box in enumerate(boxes):
+            if self._is_cancelled():
+                raise GenerationCancelled("Generation cancelled by user.")
+            x1, y1, x2, y2 = box
+            crop = out.crop((x1, y1, x2, y2)).resize((crop_size, crop_size), Image.Resampling.LANCZOS)
+            gen = torch.Generator(device=device).manual_seed(int(seed) + 101 + i)
+            cb = self._make_step_callback(face_steps, f"face_detailer ({i + 1}/{len(boxes)})", 85.0, 14.0)
+            kwargs: dict[str, Any] = {
+                **cond_kwargs,
+                "image": crop,
+                "strength": float(face_denoise),
+                "num_inference_steps": max(4, int(face_steps)),
+                "guidance_scale": float(cfg_scale),
+                "generator": gen,
+                "callback_on_step_end": cb,
+            }
+            if self.arch == "sdxl":
+                kwargs["original_size"] = (crop_size, crop_size)
+                kwargs["target_size"] = (crop_size, crop_size)
+            refined = self.img2img_pipe(**kwargs).images[0]
+            out = blend_face_crop_feathered(out, refined, box, feather_ratio=0.18)
+
+        return out, note
+
+    def handle_txt2img(self, req: dict[str, Any]) -> dict[str, Any]:
+        import torch
+
+        self._clear_cancel()
+        ckpt_path = req["checkpoint_path"]
+        vae_path = req.get("vae_path")
+        module_paths = req.get("module_paths") or []
+        self._ensure_loaded(ckpt_path, vae_path=vae_path, module_paths=module_paths)
+
+        clean_prompt, prompt_loras = extract_loras_and_clean_prompt(
+            req.get("prompt", ""),
+            extra_loras=req.get("loras") or [],
+        )
+        # Merge resolved paths from req["resolved_loras"] if provided
+        resolved_loras = req.get("resolved_loras") or prompt_loras
+        self._sync_loras(resolved_loras)
+
+        sampler_name = req.get("sampler_name") or "Euler a"
+        scheduler_name = req.get("scheduler") or "Karras"
+        self.pipe.scheduler = _build_scheduler(self.pipe, sampler_name, scheduler_name)
+        self.img2img_pipe.scheduler = self.pipe.scheduler
+
+        width = round_to_8(req.get("width", 832))
+        height = round_to_8(req.get("height", 1152))
+        steps = max(1, int(req.get("steps", 28)))
+        cfg_scale = float(req.get("cfg_scale", 6.5))
+        clip_skip = int(req.get("clip_skip", 2))
+        n_iter = max(1, min(8, int(req.get("n_iter", 1))))
+        raw_seed = int(req.get("seed", -1))
+        base_seed = random.randint(1, 2**31 - 1) if raw_seed < 0 else raw_seed
+
+        enable_hr = bool(req.get("enable_hr", False))
+        hr_scale = float(req.get("hr_scale", 1.5))
+        hr_upscaler = str(req.get("hr_upscaler") or "Latent")
+        hr_steps_raw = int(req.get("hr_second_pass_steps", 0))
+        hr_steps = steps if hr_steps_raw == 0 else max(1, hr_steps_raw)
+        denoising = float(req.get("denoising_strength", 0.35))
+        hr_cfg_raw = float(req.get("hr_cfg", 0) or 0)
+        hr_cfg = hr_cfg_raw if hr_cfg_raw > 0 else cfg_scale
+
+        enable_fd = bool(req.get("enable_face_detailer", False))
+        face_denoise = float(req.get("face_denoise", 0.4))
+        face_steps = int(req.get("face_steps", 16))
+        face_padding = int(req.get("face_padding", 48))
+        face_max_faces = int(req.get("face_max_faces", 3))
+
+        cond_kwargs = self._encode_prompts(clean_prompt, req.get("negative_prompt", ""), clip_skip)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        upscaler_dirs = [Path(p) for p in (req.get("upscaler_dirs") or [])]
+
+        images_b64: list[str] = []
+        all_seeds: list[int] = []
+        infotexts: list[str] = []
+        notes: list[str] = []
+
+        for idx in range(n_iter):
+            if self._is_cancelled():
+                raise GenerationCancelled("Generation cancelled by user.")
+            used_seed = base_seed + idx
+            all_seeds.append(used_seed)
+            gen = torch.Generator(device=device).manual_seed(used_seed)
+
+            base_span = 55.0 if enable_hr else (80.0 if enable_fd else 95.0)
+            cb = self._make_step_callback(steps, "base", 5.0, base_span)
+            pipe_kwargs: dict[str, Any] = {
+                **cond_kwargs,
+                "width": width,
+                "height": height,
+                "num_inference_steps": steps,
+                "guidance_scale": cfg_scale,
+                "generator": gen,
+                "callback_on_step_end": cb,
+            }
+            img = self.pipe(**pipe_kwargs).images[0]
+
+            final_w, final_h = width, height
+            if enable_hr:
+                target_w = round_to_8(width * hr_scale)
+                target_h = round_to_8(height * hr_scale)
+                final_w, final_h = target_w, target_h
+                up_img = _upscale_image(img, hr_upscaler, target_w, target_h, upscaler_dirs)
+                gen_hr = torch.Generator(device=device).manual_seed(used_seed)
+                hr_cb = self._make_step_callback(hr_steps, "hires", 60.0, 25.0 if enable_fd else 38.0)
+                hr_kwargs: dict[str, Any] = {
+                    **cond_kwargs,
+                    "image": up_img,
+                    "strength": denoising,
+                    "num_inference_steps": hr_steps,
+                    "guidance_scale": hr_cfg,
+                    "generator": gen_hr,
+                    "callback_on_step_end": hr_cb,
+                }
+                if self.arch == "sdxl":
+                    hr_kwargs["original_size"] = (target_w, target_h)
+                    hr_kwargs["target_size"] = (target_w, target_h)
+                img = self.img2img_pipe(**hr_kwargs).images[0]
+
+            if enable_fd:
+                img, fd_note = self._run_face_detailer(
+                    img,
+                    cond_kwargs=cond_kwargs,
+                    seed=used_seed,
+                    cfg_scale=cfg_scale,
+                    face_denoise=face_denoise,
+                    face_steps=face_steps,
+                    face_padding=face_padding,
+                    face_max_faces=face_max_faces,
+                )
+                if fd_note:
+                    notes.append(fd_note)
+
+            params_text = build_a1111_parameters(
+                prompt=clean_prompt,
+                negative_prompt=req.get("negative_prompt", ""),
+                steps=steps,
+                sampler=sampler_name,
+                scheduler=scheduler_name,
+                cfg_scale=cfg_scale,
+                seed=used_seed,
+                width=final_w,
+                height=final_h,
+                model=Path(ckpt_path).stem,
+                clip_skip=clip_skip,
+                vae=Path(vae_path).name if vae_path else "",
+                text_encoders=[Path(m).name for m in module_paths if m != vae_path],
+                enable_hr=enable_hr,
+                hr_scale=hr_scale,
+                hr_steps=hr_steps_raw,
+                hr_upscaler=hr_upscaler,
+                hr_cfg=hr_cfg_raw if hr_cfg_raw > 0 else None,
+                denoising_strength=denoising,
+                enable_face_detailer=enable_fd,
+                face_denoise=face_denoise,
+                face_steps=face_steps,
+                loras=resolved_loras,
+                engine="Plinth Native",
+            )
+            png_bytes = embed_png_parameters(img, params_text)
+            images_b64.append(base64.b64encode(png_bytes).decode("ascii"))
+            infotexts.append(params_text)
+
+        return {
+            "images": images_b64,
+            "all_seeds": all_seeds,
+            "seed": all_seeds[0] if all_seeds else base_seed,
+            "infotexts": infotexts,
+            "notes": notes,
+            "checkpoint": Path(ckpt_path).name,
+            "arch": self.arch,
+        }
+
+    def handle_hires_fix(self, req: dict[str, Any]) -> dict[str, Any]:
+        import torch
+
+        self._clear_cancel()
+        ckpt_path = req["checkpoint_path"]
+        vae_path = req.get("vae_path")
+        module_paths = req.get("module_paths") or []
+        self._ensure_loaded(ckpt_path, vae_path=vae_path, module_paths=module_paths)
+
+        clean_prompt, prompt_loras = extract_loras_and_clean_prompt(
+            req.get("prompt", ""),
+            extra_loras=req.get("loras") or [],
+        )
+        resolved_loras = req.get("resolved_loras") or prompt_loras
+        self._sync_loras(resolved_loras)
+
+        sampler_name = req.get("sampler_name") or "Euler a"
+        scheduler_name = req.get("scheduler") or "Karras"
+        self.pipe.scheduler = _build_scheduler(self.pipe, sampler_name, scheduler_name)
+        self.img2img_pipe.scheduler = self.pipe.scheduler
+
+        raw_b64 = str(req["image_b64"])
+        if "," in raw_b64 and raw_b64.startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        src_img = Image.open(io.BytesIO(base64.b64decode(raw_b64))).convert("RGB")
+
+        hr_scale = float(req.get("hr_scale", 1.5))
+        target_w = round_to_8(src_img.width * hr_scale)
+        target_h = round_to_8(src_img.height * hr_scale)
+        upscaler = str(req.get("hr_upscaler") or "Latent")
+        upscaler_dirs = [Path(p) for p in (req.get("upscaler_dirs") or [])]
+
+        base_steps = max(1, int(req.get("steps", 28)))
+        hr_steps_raw = int(req.get("hr_second_pass_steps", 0))
+        hr_steps = base_steps if hr_steps_raw == 0 else max(1, hr_steps_raw)
+        denoising = float(req.get("denoising_strength", 0.35))
+        cfg_scale = float(req.get("cfg_scale", 6.5))
+        hr_cfg_raw = float(req.get("hr_cfg", 0) or 0)
+        hr_cfg = hr_cfg_raw if hr_cfg_raw > 0 else cfg_scale
+        clip_skip = int(req.get("clip_skip", 2))
+        used_seed = int(req.get("seed", 0))
+        if used_seed < 0:
+            used_seed = random.randint(1, 2**31 - 1)
+
+        up_img = _upscale_image(src_img, upscaler, target_w, target_h, upscaler_dirs)
+        cond_kwargs = self._encode_prompts(clean_prompt, req.get("negative_prompt", ""), clip_skip)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        gen = torch.Generator(device=device).manual_seed(used_seed)
+        cb = self._make_step_callback(hr_steps, "hires", 5.0, 92.0)
+
+        hr_kwargs: dict[str, Any] = {
+            **cond_kwargs,
+            "image": up_img,
+            "strength": denoising,
+            "num_inference_steps": hr_steps,
+            "guidance_scale": hr_cfg,
+            "generator": gen,
+            "callback_on_step_end": cb,
+        }
+        if self.arch == "sdxl":
+            hr_kwargs["original_size"] = (target_w, target_h)
+            hr_kwargs["target_size"] = (target_w, target_h)
+
+        out_img = self.img2img_pipe(**hr_kwargs).images[0]
+
+        params_text = build_a1111_parameters(
+            prompt=clean_prompt,
+            negative_prompt=req.get("negative_prompt", ""),
+            steps=base_steps,
+            sampler=sampler_name,
+            scheduler=scheduler_name,
+            cfg_scale=cfg_scale,
+            seed=used_seed,
+            width=target_w,
+            height=target_h,
+            model=Path(ckpt_path).stem,
+            clip_skip=clip_skip,
+            vae=Path(vae_path).name if vae_path else "",
+            text_encoders=[Path(m).name for m in module_paths if m != vae_path],
+            enable_hr=True,
+            hr_scale=hr_scale,
+            hr_steps=hr_steps_raw,
+            hr_upscaler=upscaler,
+            hr_cfg=hr_cfg_raw if hr_cfg_raw > 0 else None,
+            denoising_strength=denoising,
+            loras=resolved_loras,
+            engine="Plinth Native",
+        )
+        png_bytes = embed_png_parameters(out_img, params_text)
+        return {
+            "images": [base64.b64encode(png_bytes).decode("ascii")],
+            "all_seeds": [used_seed],
+            "seed": used_seed,
+            "infotexts": [params_text],
+            "target_width": target_w,
+            "target_height": target_h,
+        }
+
+    def serve_forever(self) -> None:
+        emit({"type": "ready", "vram": _vram_stats_mb()})
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError as exc:
+                emit({"type": "error", "error": f"Invalid JSON: {exc}"})
+                continue
+
+            req_id = msg.get("id")
+            cmd = msg.get("cmd")
+            try:
+                if cmd == "ping":
+                    emit({"type": "response", "id": req_id, "ok": True, "vram": _vram_stats_mb()})
+                elif cmd == "status":
+                    emit(
+                        {
+                            "type": "response",
+                            "id": req_id,
+                            "ok": True,
+                            "loaded_checkpoint": self.loaded_checkpoint,
+                            "loaded_vae": self.loaded_vae,
+                            "loaded_modules": self.loaded_modules,
+                            "arch": self.arch,
+                            "vram": _vram_stats_mb(),
+                        }
+                    )
+                elif cmd == "load":
+                    self._ensure_loaded(
+                        msg["checkpoint_path"],
+                        vae_path=msg.get("vae_path"),
+                        module_paths=msg.get("module_paths") or [],
+                    )
+                    emit(
+                        {
+                            "type": "response",
+                            "id": req_id,
+                            "ok": True,
+                            "loaded_checkpoint": self.loaded_checkpoint,
+                            "arch": self.arch,
+                            "vram": _vram_stats_mb(),
+                        }
+                    )
+                elif cmd == "txt2img":
+                    res = self.handle_txt2img(msg)
+                    emit({"type": "response", "id": req_id, "ok": True, "result": res, "vram": _vram_stats_mb()})
+                elif cmd == "hires_fix":
+                    res = self.handle_hires_fix(msg)
+                    emit({"type": "response", "id": req_id, "ok": True, "result": res, "vram": _vram_stats_mb()})
+                elif cmd == "unload":
+                    self._unload()
+                    emit({"type": "response", "id": req_id, "ok": True, "unloaded": True, "vram": _vram_stats_mb()})
+                elif cmd == "shutdown":
+                    self._unload()
+                    emit({"type": "response", "id": req_id, "ok": True, "shutdown": True})
+                    break
+                else:
+                    emit({"type": "response", "id": req_id, "ok": False, "error": f"Unknown command: {cmd}"})
+            except GenerationCancelled as exc:
+                emit({"type": "response", "id": req_id, "ok": False, "cancelled": True, "error": str(exc)})
+            except Exception as exc:
+                tb = traceback.format_exc(limit=8)
+                emit({"type": "response", "id": req_id, "ok": False, "error": f"{exc}", "traceback": tb})
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Plinth Native inference worker")
+    parser.add_argument("--cancel-flag", required=True, help="Path to cancel flag file")
+    args = parser.parse_args()
+    worker = NativeWorker(cancel_flag_path=args.cancel_flag)
+    worker.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

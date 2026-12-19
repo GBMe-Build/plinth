@@ -303,9 +303,26 @@ async def api_merge_active_model() -> dict[str, Any]:
     except ForgeOfflineError:
         forge_online = False
 
+    from app.services.native_engine import native_engine
+
+    selected_engine = native_engine.get_selected_engine()
+    native_st = native_engine.get_status()
     gen_state = get_recorded_generate_state()
-    effective_ckpt_name = gen_state.get("checkpoint") or forge_ckpt
-    effective_mod_names = gen_state.get("modules") or forge_mods
+
+    native_ckpt = native_st.get("loaded_checkpoint")
+    native_mods: list[str] = []
+    if native_st.get("loaded_vae"):
+        native_mods.append(str(native_st["loaded_vae"]))
+    for mp in native_st.get("loaded_modules") or []:
+        if str(mp) not in native_mods:
+            native_mods.append(str(mp))
+
+    if selected_engine == "native" or (native_ckpt and not forge_ckpt):
+        effective_ckpt_name = native_ckpt or gen_state.get("checkpoint") or forge_ckpt
+        effective_mod_names = native_mods or gen_state.get("modules") or forge_mods
+    else:
+        effective_ckpt_name = gen_state.get("checkpoint") or forge_ckpt or native_ckpt
+        effective_mod_names = gen_state.get("modules") or forge_mods or native_mods
 
     ckpt_path = _resolve_checkpoint_name_to_path(effective_ckpt_name or "")
     resolved_mods: list[dict[str, Any]] = []
@@ -329,7 +346,9 @@ async def api_merge_active_model() -> dict[str, Any]:
             unresolved_mods.append(mname)
 
     return {
+        "engine": selected_engine,
         "forge_online": forge_online,
+        "native_loaded": bool(native_ckpt),
         "has_active_model": ckpt_path is not None,
         "checkpoint_name": effective_ckpt_name,
         "checkpoint_path": str(ckpt_path) if ckpt_path else None,

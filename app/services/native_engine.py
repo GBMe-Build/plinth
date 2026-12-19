@@ -1,0 +1,650 @@
+"""Plinth Native Engine Manager — persistent worker subprocess IPC, engine toggle state, and VRAM lifecycle."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+from app.config import get_paths, get_workspace_root
+from app.services.gpu_coordinator import gpu_coordinator
+from app.services.native_prompt import extract_loras_and_clean_prompt
+
+NATIVE_SAMPLERS = [
+    "Euler a",
+    "Euler",
+    "DPM++ 2M",
+    "DPM++ 2M SDE",
+    "DPM++ SDE",
+    "DDIM",
+    "UniPC",
+]
+
+NATIVE_SCHEDULERS = [
+    "Automatic",
+    "Karras",
+    "Exponential",
+    "Simple",
+    "SGM Uniform",
+]
+
+
+def find_native_python() -> str:
+    """Locate Kohya's Python interpreter for the native inference worker (never bloats Plinth's venv)."""
+    env_py = os.environ.get("PLINTH_NATIVE_PYTHON", "").strip()
+    if env_py and Path(env_py).is_file():
+        return env_py
+
+    candidates = [
+        "/workspace/kohya_ss/venv/bin/python",
+        "/venvs/kohya_ss/bin/python",
+        "/venv/bin/python",
+        sys.executable,
+        shutil.which("python3") or "",
+    ]
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return cand
+    return sys.executable
+
+
+class NativeEngineManager:
+    """Manages engine selection ('forge' | 'native') and the persistent native_worker subprocess."""
+
+    def __init__(self, worker_cmd: Optional[list[str]] = None) -> None:
+        self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._worker_cmd_override = worker_cmd
+        self._cancel_flag_path: str = os.path.join(
+            tempfile.gettempdir(), f"plinth_native_cancel_{os.getpid()}.flag"
+        )
+        self._state: str = "stopped"  # stopped | idle | busy | loading
+        self._loaded_checkpoint: Optional[str] = None
+        self._loaded_vae: Optional[str] = None
+        self._loaded_modules: list[str] = []
+        self._arch: str = "sdxl"
+        self._vram: dict[str, Any] = {"cuda": False, "allocated_mb": 0, "reserved_mb": 0, "total_mb": 0}
+        self._progress: dict[str, Any] = {
+            "active": False,
+            "phase": "idle",
+            "current_step": 0,
+            "total_steps": 0,
+            "percent": 0.0,
+            "preview": None,
+            "message": "",
+        }
+        self._last_error: Optional[str] = None
+
+    # ------------------------------------------------------------------
+    # Engine Selection Persistence (default: "forge" until verified)
+    # ------------------------------------------------------------------
+
+    def _settings_path(self) -> Path:
+        p = get_workspace_root() / "plinth" / "engine_settings.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def get_selected_engine(self) -> str:
+        p = self._settings_path()
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                eng = str(data.get("engine") or "forge").strip().lower()
+                if eng in ("forge", "native"):
+                    return eng
+            except Exception:
+                pass
+        return "forge"
+
+    def set_selected_engine(self, engine: str) -> str:
+        eng = str(engine or "").strip().lower()
+        if eng not in ("forge", "native"):
+            raise ValueError(f"Unsupported engine '{engine}'. Must be 'forge' or 'native'.")
+        p = self._settings_path()
+        tmp = p.with_suffix(".json.part")
+        tmp.write_text(json.dumps({"engine": eng}, indent=2), encoding="utf-8")
+        tmp.replace(p)
+        return eng
+
+    # ------------------------------------------------------------------
+    # Subprocess Lifecycle
+    # ------------------------------------------------------------------
+
+    def _build_worker_cmd(self) -> tuple[list[str], dict[str, str]]:
+        env = os.environ.copy()
+        repo_root = str(Path(__file__).resolve().parents[2])
+        extras_dir = str(get_paths()["native_extras"])
+        py_parts = [p for p in [extras_dir, repo_root, env.get("PYTHONPATH", "")] if p]
+        env["PYTHONPATH"] = os.pathsep.join(py_parts)
+        env["PYTHONUNBUFFERED"] = "1"
+
+        if self._worker_cmd_override:
+            cmd = [*self._worker_cmd_override, "--cancel-flag", self._cancel_flag_path]
+            return cmd, env
+
+        env_cmd = os.environ.get("PLINTH_NATIVE_WORKER_CMD", "").strip()
+        if env_cmd:
+            cmd = [*shlex.split(env_cmd), "--cancel-flag", self._cancel_flag_path]
+            return cmd, env
+
+        py = find_native_python()
+        worker_script = str(Path(__file__).resolve().parent / "native_worker.py")
+        return [py, "-u", worker_script, "--cancel-flag", self._cancel_flag_path], env
+
+    def _ensure_worker_started_locked(self) -> subprocess.Popen[str]:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+
+        cmd, env = self._build_worker_cmd()
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        # Wait for initial {"type": "ready"} handshake
+        assert self._proc.stdout is not None
+        ready_line = self._proc.stdout.readline()
+        if not ready_line:
+            err = ""
+            if self._proc.stderr:
+                err = self._proc.stderr.read()[:1000]
+            self._proc = None
+            self._state = "stopped"
+            raise RuntimeError(f"Native worker failed to start: {err or 'no output'}")
+        try:
+            msg = json.loads(ready_line)
+            if msg.get("vram"):
+                self._vram = msg["vram"]
+        except ValueError:
+            pass
+        self._state = "idle"
+        return self._proc
+
+    def _send_command(self, cmd: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        req_id = uuid.uuid4().hex[:10]
+        req = {"id": req_id, "cmd": cmd, **(payload or {})}
+
+        with self._io_lock:
+            with self._lock:
+                proc = self._ensure_worker_started_locked()
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    stderr_tail = ""
+                    if proc.stderr:
+                        try:
+                            stderr_tail = proc.stderr.read()[-1000:]
+                        except Exception:
+                            pass
+                    with self._lock:
+                        self._proc = None
+                        self._state = "stopped"
+                        self._loaded_checkpoint = None
+                        self._progress["active"] = False
+                    raise RuntimeError(f"Native worker exited unexpectedly. {stderr_tail}".strip())
+
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+
+                mtype = msg.get("type")
+                if mtype == "progress":
+                    with self._lock:
+                        self._progress.update(
+                            {
+                                "active": True,
+                                "phase": msg.get("phase", self._progress.get("phase", "base")),
+                                "current_step": int(msg.get("current_step", 0)),
+                                "total_steps": int(msg.get("total_steps", 0)),
+                                "percent": float(msg.get("percent", 0.0)),
+                                "message": msg.get("message", ""),
+                            }
+                        )
+                        if msg.get("preview"):
+                            self._progress["preview"] = msg["preview"]
+                    continue
+
+                if mtype == "response" and msg.get("id") == req_id:
+                    if msg.get("vram"):
+                        with self._lock:
+                            self._vram = msg["vram"]
+                    if not msg.get("ok"):
+                        err_text = str(msg.get("error") or "Native worker error")
+                        if msg.get("cancelled"):
+                            raise InterruptedError(err_text)
+                        raise RuntimeError(err_text)
+                    return msg
+
+    # ------------------------------------------------------------------
+    # Model Path Resolution Helpers
+    # ------------------------------------------------------------------
+
+    def resolve_checkpoint_path(self, name_or_path: str) -> Path:
+        raw = str(name_or_path or "").strip()
+        if not raw:
+            # Pick first available local checkpoint
+            ckpts = self.list_local_checkpoints()
+            if not ckpts:
+                raise FileNotFoundError("No local checkpoints found in /workspace/models/checkpoints.")
+            return Path(ckpts[0]["path"])
+        p = Path(raw)
+        if p.is_file():
+            return p.resolve()
+        # Strip Forge hash suffix like "RealTastic_Pro_V2.safetensors [abc123]"
+        cleaned = raw.split(" [", 1)[0].strip()
+        ckpt_dir = get_paths()["checkpoints"]
+        for cand in (ckpt_dir / cleaned, ckpt_dir / Path(cleaned).name):
+            if cand.is_file():
+                return cand.resolve()
+        for f in ckpt_dir.rglob("*"):
+            if f.is_file() and f.suffix.lower() in (".safetensors", ".ckpt"):
+                if f.name.lower() == cleaned.lower() or f.stem.lower() == Path(cleaned).stem.lower():
+                    return f.resolve()
+        raise FileNotFoundError(f"Checkpoint not found: {raw}")
+
+    def resolve_module_path(self, name_or_path: str) -> Optional[Path]:
+        raw = str(name_or_path or "").strip()
+        if not raw or raw.lower() in ("automatic", "none"):
+            return None
+        p = Path(raw)
+        if p.is_file():
+            return p.resolve()
+        paths = get_paths()
+        for folder in (paths["vae"], paths["text_encoder"]):
+            for f in folder.rglob("*"):
+                if f.is_file() and f.suffix.lower() in (".safetensors", ".pt", ".ckpt"):
+                    if f.name.lower() == raw.lower() or f.stem.lower() == Path(raw).stem.lower():
+                        return f.resolve()
+        return None
+
+    def resolve_lora_path(self, name_or_path: str) -> Optional[Path]:
+        raw = str(name_or_path or "").strip()
+        if not raw:
+            return None
+        p = Path(raw)
+        if p.is_file():
+            return p.resolve()
+        paths = get_paths()
+        for folder in (paths["loras"], paths["projects"]):
+            if not folder.exists():
+                continue
+            for f in folder.rglob("*.safetensors"):
+                if f.name.lower() == raw.lower() or f.stem.lower() == Path(raw).stem.lower():
+                    return f.resolve()
+        return None
+
+    def list_local_checkpoints(self) -> list[dict[str, Any]]:
+        ckpt_dir = get_paths()["checkpoints"]
+        out: list[dict[str, Any]] = []
+        if ckpt_dir.exists():
+            for f in sorted(ckpt_dir.rglob("*")):
+                if f.is_file() and f.suffix.lower() in (".safetensors", ".ckpt") and not f.name.startswith("."):
+                    if ".kohya_cache" in f.parts:
+                        continue
+                    out.append({"title": f.name, "model_name": f.stem, "filename": f.name, "path": str(f.resolve())})
+        return out
+
+    def list_local_loras(self) -> list[dict[str, Any]]:
+        paths = get_paths()
+        seen: set[str] = set()
+        out: list[dict[str, Any]] = []
+        for folder, source in ((paths["loras"], "loras"), (paths["projects"], "project")):
+            if not folder.exists():
+                continue
+            for f in sorted(folder.rglob("*.safetensors")):
+                if not f.is_file() or f.name.startswith("."):
+                    continue
+                if source == "project" and "output" not in f.parts:
+                    continue
+                key = f.stem.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append({"name": f.stem, "alias": f.stem, "filename": f.name, "path": str(f.resolve()), "source": source})
+        return out
+
+    def list_local_upscalers(self) -> list[str]:
+        root = get_workspace_root()
+        names = ["Latent", "Latent (bicubic)", "None", "Lanczos"]
+        for d in (root / "models" / "ESRGAN", root / "models" / "upscalers"):
+            if d.is_dir():
+                for f in sorted(d.iterdir()):
+                    if f.is_file() and f.suffix.lower() in (".pth", ".pt", ".safetensors", ".ckpt"):
+                        if f.stem not in names:
+                            names.append(f.stem)
+        return names
+
+    def _upscaler_dirs(self) -> list[str]:
+        root = get_workspace_root()
+        return [str(root / "models" / "ESRGAN"), str(root / "models" / "upscalers")]
+
+    # ------------------------------------------------------------------
+    # Public Engine Operations
+    # ------------------------------------------------------------------
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            running = self._proc is not None and self._proc.poll() is None
+            if not running:
+                self._state = "stopped"
+                self._loaded_checkpoint = None
+                self._loaded_vae = None
+                self._loaded_modules = []
+            return {
+                "running": running,
+                "state": self._state,
+                "loaded_checkpoint": self._loaded_checkpoint,
+                "loaded_checkpoint_name": Path(self._loaded_checkpoint).name if self._loaded_checkpoint else None,
+                "loaded_vae": self._loaded_vae,
+                "loaded_modules": list(self._loaded_modules),
+                "arch": self._arch,
+                "vram": dict(self._vram),
+                "last_error": self._last_error,
+                "gpu": gpu_coordinator.get_status(),
+            }
+
+    def get_progress(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._progress)
+
+    def interrupt(self) -> dict[str, Any]:
+        try:
+            Path(self._cancel_flag_path).write_text("cancel", encoding="utf-8")
+        except OSError:
+            pass
+        return {"ok": True, "cancelled": True}
+
+    def unload_and_stop(self) -> dict[str, Any]:
+        """Unload model and terminate the worker process cleanly so 100% of VRAM (0 MB) is freed."""
+        self.interrupt()
+        proc: Optional[subprocess.Popen[str]] = None
+        with self._lock:
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.write(json.dumps({"id": "shutdown", "cmd": "shutdown"}) + "\n")
+                    proc.stdin.flush()
+                proc.wait(timeout=5.0)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        try:
+            if os.path.exists(self._cancel_flag_path):
+                os.remove(self._cancel_flag_path)
+        except OSError:
+            pass
+        with self._lock:
+            self._proc = None
+            self._state = "stopped"
+            self._loaded_checkpoint = None
+            self._loaded_vae = None
+            self._loaded_modules = []
+            self._vram = {"cuda": self._vram.get("cuda", False), "allocated_mb": 0, "reserved_mb": 0, "total_mb": self._vram.get("total_mb", 0)}
+            self._progress = {
+                "active": False,
+                "phase": "idle",
+                "current_step": 0,
+                "total_steps": 0,
+                "percent": 0.0,
+                "preview": None,
+                "message": "",
+            }
+        gpu_coordinator.release_native()
+        return {"ok": True, "state": "stopped", "vram_allocated_mb": 0}
+
+    def load_model(
+        self,
+        checkpoint: str,
+        vae: Optional[str] = None,
+        modules: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        ckpt_path = self.resolve_checkpoint_path(checkpoint)
+        gpu_coordinator.acquire_native(detail=ckpt_path.name)
+
+        vae_path = self.resolve_module_path(vae or "")
+        mod_paths = [str(p) for m in (modules or []) if (p := self.resolve_module_path(m)) is not None]
+
+        with self._lock:
+            self._state = "loading"
+            self._last_error = None
+        try:
+            resp = self._send_command(
+                "load",
+                {
+                    "checkpoint_path": str(ckpt_path),
+                    "vae_path": str(vae_path) if vae_path else None,
+                    "module_paths": mod_paths,
+                },
+            )
+            with self._lock:
+                self._loaded_checkpoint = str(ckpt_path)
+                self._loaded_vae = str(vae_path) if vae_path else None
+                self._loaded_modules = mod_paths
+                self._arch = str(resp.get("arch") or "sdxl")
+                self._state = "idle"
+            return self.get_status()
+        except Exception as exc:
+            with self._lock:
+                self._state = "idle" if (self._proc and self._proc.poll() is None) else "stopped"
+                self._last_error = str(exc)
+            raise
+
+    def txt2img(self, payload: dict[str, Any]) -> dict[str, Any]:
+        ov = payload.get("override_settings") or {}
+        ckpt_name = (
+            payload.get("checkpoint")
+            or ov.get("sd_model_checkpoint")
+            or self._loaded_checkpoint
+            or ""
+        )
+        ckpt_path = self.resolve_checkpoint_path(ckpt_name)
+        gpu_coordinator.acquire_native(detail=ckpt_path.name)
+
+        vae_name = payload.get("vae") or ov.get("sd_vae") or ""
+        vae_path = self.resolve_module_path(vae_name)
+        raw_mods = list(payload.get("modules") or ov.get("forge_additional_modules") or [])
+        mod_paths = [str(p) for m in raw_mods if (p := self.resolve_module_path(m)) is not None]
+
+        clean_prompt, merged_loras = extract_loras_and_clean_prompt(
+            payload.get("prompt", ""),
+            extra_loras=payload.get("loras") or [],
+        )
+        resolved_loras: list[dict[str, Any]] = []
+        for l in merged_loras:
+            lp = self.resolve_lora_path(l.get("path") or l["name"])
+            resolved_loras.append({**l, "path": str(lp) if lp else ""})
+
+        # Clear any stale cancel flag before starting
+        try:
+            if os.path.exists(self._cancel_flag_path):
+                os.remove(self._cancel_flag_path)
+        except OSError:
+            pass
+
+        with self._lock:
+            self._state = "busy"
+            self._last_error = None
+            self._progress = {
+                "active": True,
+                "phase": "starting",
+                "current_step": 0,
+                "total_steps": int(payload.get("steps", 28)),
+                "percent": 0.0,
+                "preview": None,
+                "message": f"Starting {ckpt_path.name}…",
+            }
+
+        try:
+            req = {
+                "checkpoint_path": str(ckpt_path),
+                "vae_path": str(vae_path) if vae_path else None,
+                "module_paths": mod_paths,
+                "prompt": clean_prompt,
+                "negative_prompt": payload.get("negative_prompt", ""),
+                "loras": merged_loras,
+                "resolved_loras": resolved_loras,
+                "sampler_name": payload.get("sampler_name") or "Euler a",
+                "scheduler": payload.get("scheduler") or "Karras",
+                "width": int(payload.get("width", 832)),
+                "height": int(payload.get("height", 1152)),
+                "steps": int(payload.get("steps", 28)),
+                "cfg_scale": float(payload.get("cfg_scale", 6.5)),
+                "clip_skip": int(payload.get("clip_skip") or ov.get("CLIP_stop_at_last_layers") or 2),
+                "seed": int(payload.get("seed", -1)),
+                "n_iter": int(payload.get("n_iter", 1)),
+                "enable_hr": bool(payload.get("enable_hr", False)),
+                "hr_scale": float(payload.get("hr_scale", 1.5)),
+                "hr_upscaler": payload.get("hr_upscaler") or "Latent",
+                "hr_second_pass_steps": int(payload.get("hr_second_pass_steps", 0)),
+                "denoising_strength": float(payload.get("denoising_strength", 0.35)),
+                "hr_cfg": float(payload.get("hr_cfg") or 0),
+                "enable_face_detailer": bool(payload.get("enable_face_detailer", False)),
+                "face_denoise": float(payload.get("face_denoise", 0.4)),
+                "face_steps": int(payload.get("face_steps", 16)),
+                "face_padding": int(payload.get("face_padding", 48)),
+                "face_max_faces": int(payload.get("face_max_faces", 3)),
+                "upscaler_dirs": self._upscaler_dirs(),
+            }
+            resp = self._send_command("txt2img", req)
+            result = resp.get("result") or {}
+            with self._lock:
+                self._loaded_checkpoint = str(ckpt_path)
+                self._loaded_vae = str(vae_path) if vae_path else None
+                self._loaded_modules = mod_paths
+                self._arch = str(result.get("arch") or self._arch)
+                self._state = "idle"
+                self._progress["active"] = False
+                self._progress["percent"] = 100.0
+            return {
+                **result,
+                "checkpoint_path": str(ckpt_path),
+                "vae_path": str(vae_path) if vae_path else None,
+                "module_paths": mod_paths,
+                "resolved_loras": resolved_loras,
+            }
+        except Exception as exc:
+            with self._lock:
+                self._state = "idle" if (self._proc and self._proc.poll() is None) else "stopped"
+                self._progress["active"] = False
+                self._last_error = str(exc)
+            raise
+
+    def hires_fix(self, payload: dict[str, Any]) -> dict[str, Any]:
+        ov = payload.get("override_settings") or {}
+        ckpt_name = (
+            payload.get("checkpoint")
+            or ov.get("sd_model_checkpoint")
+            or self._loaded_checkpoint
+            or ""
+        )
+        ckpt_path = self.resolve_checkpoint_path(ckpt_name)
+        gpu_coordinator.acquire_native(detail=ckpt_path.name)
+
+        vae_name = payload.get("vae") or ov.get("sd_vae") or ""
+        vae_path = self.resolve_module_path(vae_name)
+        raw_mods = list(payload.get("modules") or ov.get("forge_additional_modules") or [])
+        mod_paths = [str(p) for m in raw_mods if (p := self.resolve_module_path(m)) is not None]
+
+        clean_prompt, merged_loras = extract_loras_and_clean_prompt(
+            payload.get("prompt", ""),
+            extra_loras=payload.get("loras") or [],
+        )
+        resolved_loras: list[dict[str, Any]] = []
+        for l in merged_loras:
+            lp = self.resolve_lora_path(l.get("path") or l["name"])
+            resolved_loras.append({**l, "path": str(lp) if lp else ""})
+
+        try:
+            if os.path.exists(self._cancel_flag_path):
+                os.remove(self._cancel_flag_path)
+        except OSError:
+            pass
+
+        with self._lock:
+            self._state = "busy"
+            self._last_error = None
+            self._progress = {
+                "active": True,
+                "phase": "hires",
+                "current_step": 0,
+                "total_steps": int(payload.get("hr_second_pass_steps") or payload.get("steps") or 12),
+                "percent": 0.0,
+                "preview": None,
+                "message": "Applying Hires Fix…",
+            }
+
+        try:
+            req = {
+                "checkpoint_path": str(ckpt_path),
+                "vae_path": str(vae_path) if vae_path else None,
+                "module_paths": mod_paths,
+                "image_b64": payload["image_b64"],
+                "prompt": clean_prompt,
+                "negative_prompt": payload.get("negative_prompt", ""),
+                "loras": merged_loras,
+                "resolved_loras": resolved_loras,
+                "sampler_name": payload.get("sampler_name") or "Euler a",
+                "scheduler": payload.get("scheduler") or "Karras",
+                "steps": int(payload.get("steps", 28)),
+                "cfg_scale": float(payload.get("cfg_scale", 6.5)),
+                "clip_skip": int(payload.get("clip_skip") or ov.get("CLIP_stop_at_last_layers") or 2),
+                "seed": int(payload.get("seed", 0)),
+                "hr_scale": float(payload.get("hr_scale", 1.5)),
+                "hr_upscaler": payload.get("hr_upscaler") or "Latent",
+                "hr_second_pass_steps": int(payload.get("hr_second_pass_steps", 0)),
+                "denoising_strength": float(payload.get("denoising_strength", 0.35)),
+                "hr_cfg": float(payload.get("hr_cfg") or 0),
+                "upscaler_dirs": self._upscaler_dirs(),
+            }
+            resp = self._send_command("hires_fix", req)
+            result = resp.get("result") or {}
+            with self._lock:
+                self._loaded_checkpoint = str(ckpt_path)
+                self._loaded_vae = str(vae_path) if vae_path else None
+                self._loaded_modules = mod_paths
+                self._state = "idle"
+                self._progress["active"] = False
+                self._progress["percent"] = 100.0
+            return {
+                **result,
+                "checkpoint_path": str(ckpt_path),
+                "vae_path": str(vae_path) if vae_path else None,
+                "module_paths": mod_paths,
+                "resolved_loras": resolved_loras,
+            }
+        except Exception as exc:
+            with self._lock:
+                self._state = "idle" if (self._proc and self._proc.poll() is None) else "stopped"
+                self._progress["active"] = False
+                self._last_error = str(exc)
+            raise
+
+
+native_engine = NativeEngineManager()
+gpu_coordinator.register_native_unloader(native_engine.unload_and_stop)
