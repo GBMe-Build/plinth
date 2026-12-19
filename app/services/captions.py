@@ -128,8 +128,13 @@ def assemble_caption(
     tags: list[str],
     rating: str = "rating_safe",
     use_pony_score_tags: bool = False,
+    tags_only: bool = False,
 ) -> str:
-    """Assemble the final Kohya .txt caption string for Pony, Standard SDXL, or Illustrious."""
+    """Assemble the final Kohya .txt caption string for Pony, Standard SDXL, or Illustrious.
+
+    tags_only=True skips the plain-English JoyCaption description clauses entirely:
+    "<trigger>, [score tags], [photo, realistic, rating if pony], <kept booru tags>".
+    """
     parts: list[str] = []
     # Always lead with the trigger as its own comma-separated segment ("<trigger>, ...") so
     # Kohya shuffle_caption + keep_tokens = 1 protects ONLY the trigger.
@@ -146,8 +151,9 @@ def assemble_caption(
 
     # JoyCaption output is split into comma-separated clauses so caption shuffling works and a
     # whole sentence never becomes one giant unshuffleable segment.
-    for clause in split_caption_clauses(sentence):
-        parts.append(clause)
+    if not tags_only:
+        for clause in split_caption_clauses(sentence):
+            parts.append(clause)
 
     existing_lower = {p.lower() for p in parts}
     for tag in tags:
@@ -241,6 +247,7 @@ class CaptionJobManager:
         rating_default: str = "rating_safe",
         overwrite_existing: bool = True,
         mock_mode: bool = False,
+        tags_only: Optional[bool] = None,
     ) -> dict[str, Any]:
         project = project_store.load_project(slug)
         if not project:
@@ -249,6 +256,9 @@ class CaptionJobManager:
         subset_dir_str = project.get("cropped_dir")
         if not subset_dir_str or not Path(subset_dir_str).exists():
             raise ValueError("Please apply crops in Step 2 before generating captions.")
+
+        if tags_only is None:
+            tags_only = bool(project.get("tags_only_captions", False))
 
         subset_dir = Path(subset_dir_str)
         targets = []
@@ -285,6 +295,7 @@ class CaptionJobManager:
                 rating_default,
                 mock_mode,
                 project.get("training_goal", "person"),
+                bool(tags_only),
             ),
             daemon=True,
         )
@@ -301,6 +312,7 @@ class CaptionJobManager:
         rating_default: str,
         mock_mode: bool,
         training_goal: str = "person",
+        tags_only: bool = False,
     ) -> None:
         worker_script = Path(__file__).resolve().parent / "joycaption_worker.py"
         python_exe = sys.executable if mock_mode else _pick_joycaption_python()
@@ -320,6 +332,8 @@ class CaptionJobManager:
         cmd.extend(["--training-goal", training_goal or "person"])
         if mock_mode:
             cmd.append("--mock")
+        if tags_only:
+            cmd.append("--tags-only")
 
         try:
             proc = subprocess.Popen(
@@ -352,6 +366,7 @@ class CaptionJobManager:
                         rating=event.get("rating", rating_default),
                         use_pony_score_tags=use_pony_score_tags,
                         strip_goal_tags=strip_goal_tags,
+                        tags_only=tags_only,
                     )
                     self._update(
                         slug,
@@ -393,6 +408,7 @@ class CaptionJobManager:
         rating: str,
         use_pony_score_tags: bool,
         strip_goal_tags: bool,
+        tags_only: bool = False,
     ) -> None:
         project = project_store.load_project(slug)
         if not project:
@@ -424,11 +440,12 @@ class CaptionJobManager:
             tags=final_tags,
             rating=rating,
             use_pony_score_tags=use_pony_score_tags,
+            tags_only=tags_only,
         )
 
         for img in project.get("images", []):
             if img.get("id") == image_id:
-                img["caption_sentence"] = sentence
+                img["caption_sentence"] = "" if tags_only else sentence
                 img["caption_tags"] = final_tags
                 img["caption_stripped_tags"] = stripped_tags
                 img["caption_rating"] = rating

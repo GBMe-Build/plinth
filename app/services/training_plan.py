@@ -425,7 +425,9 @@ def build_default_sample_prompts(
             (f"{prefix}{note_part}, close-up profile view from the side, gentle smile, golden hour sunlight", tail, 1004),
         ]
 
-    return [f"{body}{t} --d {seed}" for body, t, seed in bodies]
+    # Default to ONE preview prompt out of the box so epoch sampling stays fast;
+    # users can add more with "+ Add Sample Prompt" on Step 4.
+    return [f"{body}{t} --d {seed}" for body, t, seed in bodies[:1]]
 
 
 def upgrade_legacy_sample_prompts(prompts: list[str], model_family: str = "pony", checkpoint_name: str = "") -> list[str]:

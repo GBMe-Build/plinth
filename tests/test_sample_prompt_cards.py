@@ -185,7 +185,7 @@ def test_browser_sample_prompt_cards(live_server: str) -> None:
         )
         page.wait_for_selector("#samplePromptCards .sample-prompt-card")
         cards = page.locator("#samplePromptCards .sample-prompt-card")
-        assert cards.count() == 4
+        assert cards.count() == 1  # single default preview prompt
         # No raw Kohya flags visible anywhere in the card text.
         text = page.locator("#samplePromptCards").inner_text()
         for flag in ("--n", "--w", "--h", "--s", "--l", "--d"):
@@ -196,7 +196,6 @@ def test_browser_sample_prompt_cards(live_server: str) -> None:
         assert first.locator(".sp-cfg").input_value() == "4.5"
         assert first.locator(".sp-seed").input_value() == "1001"
         assert first.locator(".sp-res").input_value() == "0"
-        assert cards.nth(2).locator(".sp-res").input_value() == "1"  # landscape suggestion
 
         # Edit first card: prompt, custom resolution, steps, cfg, seed, negative.
         first.locator(".sp-prompt").fill("holly hendrix, score_9, (soft light:1.1), portrait")
@@ -212,17 +211,19 @@ def test_browser_sample_prompt_cards(live_server: str) -> None:
 
         # Add a card with incremented seed, remove the last original card.
         page.click("#addSamplePromptBtn")
-        assert cards.count() == 5
-        assert cards.nth(4).locator(".sp-seed").input_value() == "2003"
-        cards.nth(3).locator('[data-action="remove"]').click()
-        assert cards.count() == 4
+        assert cards.count() == 2
+        assert cards.nth(1).locator(".sp-seed").input_value() == "2003"
+        page.click("#addSamplePromptBtn")
+        assert cards.count() == 3
+        cards.nth(2).locator('[data-action="remove"]').click()
+        assert cards.count() == 2
 
         page.click("#savePromptsBtn")
         page.wait_for_timeout(500)
         proj = json.loads(urllib.request.urlopen(f"{live_server}/api/projects/{slug}").read())["project"]
         saved = proj["sample_prompts"]
         assert saved[0] == "holly hendrix, score_9, (soft light:1.1), portrait --n blurry, low quality --w 1216 --h 832 --s 30 --l 5.5 --d 2002"
-        assert len(saved) == 4 and saved[-1].endswith("--d 2003")
+        assert len(saved) == 2 and saved[-1].endswith("--d 2003")
 
         # Reload: saved lines come back as structured cards, custom resolution preserved.
         page.reload()
@@ -246,7 +247,7 @@ def test_browser_sample_prompt_cards(live_server: str) -> None:
         # Reset Suggested restores Plinth's suggestions.
         page.click("#resetSuggestedPromptsBtn")
         page.wait_for_timeout(500)
-        assert cards.count() == 4
+        assert cards.count() == 1  # single default preview prompt
         assert cards.nth(0).locator(".sp-seed").input_value() == "1001"
         assert cards.nth(0).locator(".sp-res").input_value() == "0"
 

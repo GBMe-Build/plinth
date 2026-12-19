@@ -38,6 +38,7 @@ from app.models import (
     CaptionUpdateRequest,
     CivitaiKeyRequest,
     DownloadCheckpointRequest,
+    CaptionModeRequest,
     GenerateCaptionsRequest,
     ProjectSetupRequest,
     SamplePromptsRequest,
@@ -714,6 +715,8 @@ async def api_import_dataset_zip(slug: str, file: UploadFile = File(...)) -> dic
 def api_generate_captions(slug: str, body: GenerateCaptionsRequest) -> dict[str, Any]:
     project = _require_project(slug)
     project["use_pony_score_tags"] = body.use_pony_score_tags
+    if body.tags_only is not None:
+        project["tags_only_captions"] = bool(body.tags_only)
     project_store.save_project(slug, project)
 
     try:
@@ -724,6 +727,7 @@ def api_generate_captions(slug: str, body: GenerateCaptionsRequest) -> dict[str,
             rating_default=body.rating_default,
             overwrite_existing=body.overwrite_existing,
             mock_mode=body.mock_mode,
+            tags_only=bool(project.get("tags_only_captions", False)),
         )
         return {"ok": True, "job": job}
     except ValueError as exc:
@@ -734,6 +738,53 @@ def api_generate_captions(slug: str, body: GenerateCaptionsRequest) -> dict[str,
 def api_captions_status(slug: str) -> dict[str, Any]:
     _require_project(slug)
     return caption_job_manager.get_status(slug)
+
+
+def rebuild_captions_for_mode(project: dict[str, Any], tags_only: bool) -> int:
+    """Rebuild stored captions from each image's saved JoyCaption sentence + booru tags.
+
+    Lets the user flip Tags-only on/off after captioning without re-running JoyCaption.
+    Images without stored tags/sentence (e.g. imported ZIP captions or hand-written raw
+    captions) are left untouched.
+    """
+    subset_dir = Path(project["cropped_dir"]) if project.get("cropped_dir") else None
+    trigger = project.get("trigger_word", "ohwx")
+    rebuilt = 0
+    for img in project.get("images", []):
+        if not img.get("cropped"):
+            continue
+        tags = list(img.get("caption_tags") or [])
+        sentence = str(img.get("caption_sentence") or "")
+        if not tags and not sentence:
+            continue
+        img["caption_raw"] = assemble_caption(
+            trigger_word=trigger,
+            model_family=project.get("model_family", "pony"),
+            sentence=sentence,
+            tags=tags,
+            rating=img.get("caption_rating", "rating_safe"),
+            use_pony_score_tags=bool(project.get("use_pony_score_tags", False)),
+            tags_only=tags_only,
+        )
+        if subset_dir and img.get("cropped_filename"):
+            write_caption_file(subset_dir, img["cropped_filename"], img["caption_raw"])
+        rebuilt += 1
+    return rebuilt
+
+
+@app.put("/api/projects/{slug}/captions/mode")
+def api_set_caption_mode(slug: str, body: CaptionModeRequest) -> dict[str, Any]:
+    """Persist the Step 3 Tags-only toggle and optionally rebuild existing captions."""
+    project = _require_project(slug)
+    project["tags_only_captions"] = bool(body.tags_only)
+    rebuilt = rebuild_captions_for_mode(project, bool(body.tags_only)) if body.rebuild else 0
+    project_store.save_project(slug, project)
+    return {
+        "ok": True,
+        "tags_only_captions": bool(body.tags_only),
+        "rebuilt_count": rebuilt,
+        "images": project.get("images", []),
+    }
 
 
 @app.put("/api/projects/{slug}/captions/{image_id}")
@@ -758,6 +809,7 @@ def api_update_caption(slug: str, image_id: str, body: CaptionUpdateRequest) -> 
                     tags=img.get("caption_tags", []),
                     rating=img.get("caption_rating", "rating_safe"),
                     use_pony_score_tags=bool(project.get("use_pony_score_tags", False)),
+                    tags_only=bool(project.get("tags_only_captions", False)),
                 )
             if subset_dir and img.get("cropped_filename"):
                 write_caption_file(subset_dir, img["cropped_filename"], img["caption_raw"])
@@ -1243,6 +1295,25 @@ def normalize_txt2img_overrides(payload: dict[str, Any]) -> dict[str, Any]:
     if "hr_upscaler" in body and (body["hr_upscaler"] is None or str(body["hr_upscaler"]).strip() == ""):
         body["hr_upscaler"] = "None"
 
+    # Hires CFG: blank / 0 / invalid means "same as base CFG" in Forge, so don't forward it.
+    if "hr_cfg" in body:
+        try:
+            hr_cfg_val = float(body["hr_cfg"]) if body["hr_cfg"] is not None and str(body["hr_cfg"]).strip() != "" else 0.0
+        except (TypeError, ValueError):
+            hr_cfg_val = 0.0
+        if not _is_truthy(body.get("enable_hr")) or not (hr_cfg_val > 0):
+            body.pop("hr_cfg", None)
+        else:
+            body["hr_cfg"] = hr_cfg_val
+
+    # Forge: width/height only need to be multiples of 8 (latent grid), never force 64.
+    for dim in ("width", "height"):
+        if dim in body and body[dim] is not None:
+            try:
+                body[dim] = max(64, min(2048, round_to_8(float(body[dim]))))
+            except (TypeError, ValueError):
+                pass
+
     preset = str(body.pop("model_preset", "") or "").lower()
     if preset and preset != "flux":
         body.pop("distilled_cfg_scale", None)
@@ -1450,6 +1521,8 @@ def build_post_hires_img2img_payload(body: dict[str, Any]) -> tuple[dict[str, An
         hr_steps = int(params.get("steps") or 12)
     denoise = _num("denoising_strength", "denoising_strength", 0.35)
     denoise = min(1.0, max(0.01, denoise))
+    # Hires CFG (hr_cfg): use it for the refinement pass when > 0, else the image's base CFG.
+    hr_cfg = _num("hr_cfg", "hr_cfg", 0.0)
 
     target_w, target_h = hires_target_size(src_w, src_h, scale)
 
@@ -1463,7 +1536,7 @@ def build_post_hires_img2img_payload(body: dict[str, Any]) -> tuple[dict[str, An
         "width": target_w,
         "height": target_h,
         "steps": max(1, hr_steps),
-        "cfg_scale": params.get("cfg_scale", 6.5),
+        "cfg_scale": hr_cfg if hr_cfg > 0 else params.get("cfg_scale", 6.5),
         "denoising_strength": denoise,
         "batch_size": 1,
         "n_iter": 1,
@@ -1476,7 +1549,7 @@ def build_post_hires_img2img_payload(body: dict[str, Any]) -> tuple[dict[str, An
         payload["override_settings_restore_afterwards"] = True
     payload = normalize_txt2img_overrides(payload)
     # img2img never uses hires fields
-    for key in ("enable_hr", "hr_upscaler", "hr_scale", "hr_second_pass_steps", "hr_additional_modules"):
+    for key in ("enable_hr", "hr_upscaler", "hr_scale", "hr_second_pass_steps", "hr_additional_modules", "hr_cfg"):
         payload.pop(key, None)
     return payload, target_w, target_h
 

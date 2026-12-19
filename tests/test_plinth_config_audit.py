@@ -107,10 +107,9 @@ def test_noise_offset_override_zero_omits_key(tmp_path: Path):
 
 def test_sample_prompts_include_pony_scores_and_diverse_poses():
     prompts = build_default_sample_prompts("holly hendrix", "pony", "person")
+    assert len(prompts) == 1  # default is a single preview prompt; users add more on Step 4
     assert all(p.startswith("holly hendrix, score_9, score_8_up, score_7_up") for p in prompts)
-    joined = " ".join(prompts).lower()
-    for cue in ("full body", "side view", "sitting", "profile"):
-        assert cue in joined
+    assert "waist-up portrait" in prompts[0].lower()
     sdxl = build_default_sample_prompts("ohwx", "sdxl", "person")
     assert all("score_9" not in p for p in sdxl)
     upgraded = upgrade_legacy_sample_prompts(["holly hendrix, photo, realistic, portrait --d 1"], "pony")

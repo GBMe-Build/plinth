@@ -217,11 +217,11 @@
               <div class="form-row-2" style="margin-top: 8px;">
                 <label class="field compact">
                   <span>Width</span>
-                  <input type="number" id="genWidth" value="832" step="64" min="256" max="2048" />
+                  <input type="number" id="genWidth" value="832" step="8" min="64" max="2048" />
                 </label>
                 <label class="field compact">
                   <span>Height</span>
-                  <input type="number" id="genHeight" value="1152" step="64" min="256" max="2048" />
+                  <input type="number" id="genHeight" value="1152" step="8" min="64" max="2048" />
                 </label>
               </div>
             </div>
@@ -293,6 +293,12 @@
                 <label class="field compact">
                   <span>Denoising Strength</span>
                   <input type="number" id="genHrDenoising" value="0.35" step="0.05" min="0.05" max="1.0" />
+                </label>
+              </div>
+              <div class="form-row-2" style="margin-top: 8px;">
+                <label class="field compact">
+                  <span>Hires CFG <span class="muted">(blank = same as CFG)</span></span>
+                  <input type="number" id="genHrCfg" value="" placeholder="Same as CFG" step="0.5" min="0" max="30" title="CFG scale for the Hires Fix second pass. Leave blank or 0 to use the base CFG Scale." />
                 </label>
               </div>
             </div>
@@ -622,6 +628,20 @@
             <span class="muted small">Automatic blur, low-resolution, and near-duplicate checks run on upload.</span>
           </div>
         </div>
+        <div id="photoUploadProgressWrap" class="progress-wrap upload-progress hidden" role="status" aria-live="polite">
+          <div class="progress-meta">
+            <span id="photoUploadProgressText">Uploading…</span>
+            <span id="photoUploadProgressPct">0%</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" id="photoUploadProgressBar"></div></div>
+        </div>
+        <div id="zipImportProgressWrap" class="progress-wrap upload-progress hidden" role="status" aria-live="polite">
+          <div class="progress-meta">
+            <span id="zipImportProgressText">Uploading…</span>
+            <span id="zipImportProgressPct">0%</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" id="zipImportProgressBar"></div></div>
+        </div>
       </div>
 
       <div id="cropErrorBanner" class="alert red hidden" role="alert"></div>
@@ -702,6 +722,10 @@
               <input type="checkbox" id="stripGoalTagsToggle" checked />
               <span>Goal-aware tag stripping</span>
             </label>
+            <label class="checkbox-label" id="tagsOnlyToggleWrap" title="When checked, captions use only the trigger, Pony tags, and booru tags — the plain-English JoyCaption description is left out.">
+              <input type="checkbox" id="tagsOnlyCaptionsToggle" />
+              <span>Tags only <span class="muted">(skip plain-English description)</span></span>
+            </label>
             <label class="checkbox-label" id="ponyScoreToggleWrap">
               <input type="checkbox" id="ponyScoreTagsToggle" />
               <span>Add Pony score tags <span class="muted">(off by default)</span></span>
@@ -744,7 +768,12 @@
         <div class="card inspector-pane">
           <div class="card-head-row">
             <h2 class="card-title">Caption Inspector</h2>
-            <button type="button" class="btn primary sm" id="saveCaptionBtn" disabled>Save Caption</button>
+            <div class="row-actions inspector-nav">
+              <button type="button" class="btn secondary sm" id="captionPrevBtn" title="Previous photo (←) — unsaved edits are saved first" disabled>← Previous</button>
+              <span id="captionNavCounter" class="muted small inspector-nav-counter">0 / 0</span>
+              <button type="button" class="btn secondary sm" id="captionNextBtn" title="Next photo (→) — unsaved edits are saved first" disabled>Next →</button>
+              <button type="button" class="btn primary sm" id="saveCaptionBtn" disabled>Save Caption</button>
+            </div>
           </div>
 
           <div id="captionInspectorBody" class="hidden">
@@ -925,6 +954,13 @@
             <span class="muted small">Extracts A1111 / Forge Neo generation parameters locally via Pillow (with Forge API fallback).</span>
           </div>
         </div>
+      </div>
+      <div id="pngInfoUploadProgressWrap" class="progress-wrap upload-progress hidden" role="status" aria-live="polite">
+        <div class="progress-meta">
+          <span id="pngInfoUploadProgressText">Uploading…</span>
+          <span id="pngInfoUploadProgressPct">0%</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="pngInfoUploadProgressBar"></div></div>
       </div>
 
       <div id="pngInfoResultWrap" class="grid-2-wide hidden" style="margin-top: 16px;">

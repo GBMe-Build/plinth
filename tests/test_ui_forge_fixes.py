@@ -137,7 +137,7 @@ def test_frontend_contains_fix_hooks() -> None:
     static = Path(__file__).resolve().parents[1] / "app" / "static"
     js = (static / "app.js").read_text(encoding="utf-8")
     html = (static / "index.html").read_text(encoding="utf-8")
-    assert 'hr_additional_modules: ["Use same choices"]' in js
+    assert 'hr_additional_modules = ["Use same choices"]' in js
     assert "/api/training/active" in js
     assert "lora-chip-weight-input" in js
     assert 'id="trainingIndicatorPill"' in html

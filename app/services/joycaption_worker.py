@@ -75,11 +75,20 @@ def parse_tags_and_rating(raw_text: str, default_rating: str = "rating_safe") ->
     return tags, rating
 
 
-def run_mock(items: list[dict[str, Any]], default_rating: str, training_goal: str = "person") -> None:
+def run_mock(
+    items: list[dict[str, Any]],
+    default_rating: str,
+    training_goal: str = "person",
+    tags_only: bool = False,
+) -> None:
     total = len(items)
     for idx, item in enumerate(items, start=1):
         stem = Path(item["path"]).stem.replace("_", " ")
-        sentence = f"standing, facing camera, waist-up framing, slight smile, casual shirt, softly lit indoor setting, {stem}"
+        sentence = (
+            ""
+            if tags_only
+            else f"standing, facing camera, waist-up framing, slight smile, casual shirt, softly lit indoor setting, {stem}"
+        )
         tags = [
             "1girl",
             "solo",
@@ -106,7 +115,12 @@ def run_mock(items: list[dict[str, Any]], default_rating: str, training_goal: st
         )
 
 
-def run_joycaption(items: list[dict[str, Any]], default_rating: str, training_goal: str = "person") -> None:
+def run_joycaption(
+    items: list[dict[str, Any]],
+    default_rating: str,
+    training_goal: str = "person",
+    tags_only: bool = False,
+) -> None:
     import torch
     from PIL import Image
     from transformers import AutoProcessor, BitsAndBytesConfig, LlavaForConditionalGeneration
@@ -155,8 +169,12 @@ def run_joycaption(items: list[dict[str, Any]], default_rating: str, training_go
         img_path = Path(item["path"])
         with Image.open(img_path) as im:
             rgb = im.convert("RGB")
-            sentence = ask(rgb, sentence_prompt_for_goal(training_goal), max_new_tokens=110)
-            sentence = re.sub(r"\s+", " ", sentence).strip().rstrip(".")
+            # Tags-only mode skips the plain-English description pass entirely (~half the time).
+            if tags_only:
+                sentence = ""
+            else:
+                sentence = ask(rgb, sentence_prompt_for_goal(training_goal), max_new_tokens=110)
+                sentence = re.sub(r"\s+", " ", sentence).strip().rstrip(".")
             raw_tags = ask(rgb, TAGS_PROMPT, max_new_tokens=120)
             tags, rating = parse_tags_and_rating(raw_tags, default_rating=default_rating)
 
@@ -184,6 +202,11 @@ def main() -> int:
     parser.add_argument("--default-rating", default="rating_safe")
     parser.add_argument("--mock", action="store_true", help="Run deterministic mock tagger (CPU/dev)")
     parser.add_argument("--training-goal", default="person", help="Training goal (person, detail, style, pose)")
+    parser.add_argument(
+        "--tags-only",
+        action="store_true",
+        help="Skip the plain-English description pass and only produce booru tags + rating",
+    )
     args = parser.parse_args()
 
     items = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
@@ -191,9 +214,9 @@ def main() -> int:
 
     try:
         if args.mock:
-            run_mock(items, args.default_rating, args.training_goal)
+            run_mock(items, args.default_rating, args.training_goal, args.tags_only)
         else:
-            run_joycaption(items, args.default_rating, args.training_goal)
+            run_joycaption(items, args.default_rating, args.training_goal, args.tags_only)
         emit({"type": "done", "count": len(items)})
         return 0
     except Exception as exc:

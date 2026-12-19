@@ -109,6 +109,13 @@ class GenerateCaptionsRequest(BaseModel):
     rating_default: str = "rating_safe"
     overwrite_existing: bool = True
     mock_mode: bool = False
+    # None = use the project's saved tags_only_captions setting
+    tags_only: Optional[bool] = None
+
+
+class CaptionModeRequest(BaseModel):
+    tags_only: bool = False
+    rebuild: bool = True
 
 
 class CaptionUpdateRequest(BaseModel):

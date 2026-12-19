@@ -117,6 +117,7 @@ def parse_a1111_parameters(raw_text: str) -> dict[str, Any]:
         "hr_scale": None,
         "hr_second_pass_steps": None,
         "denoising_strength": None,
+        "hr_cfg": None,
         "clip_skip": None,
         "vae": None,
         "vae_hash": None,
@@ -215,6 +216,7 @@ def parse_a1111_parameters(raw_text: str) -> dict[str, Any]:
     result["hr_scale"] = hr_scale
     result["hr_second_pass_steps"] = hr_steps
     result["denoising_strength"] = denoising
+    result["hr_cfg"] = _parse_float(kv.get("Hires CFG Scale") or kv.get("Hires CFG"))
 
     known_keys = {
         "Steps",
@@ -235,6 +237,8 @@ def parse_a1111_parameters(raw_text: str) -> dict[str, Any]:
         "Hires steps",
         "Hires resize",
         "Denoising strength",
+        "Hires CFG Scale",
+        "Hires CFG",
     }
     result["extra"] = {k: v for k, v in kv.items() if k not in known_keys}
 

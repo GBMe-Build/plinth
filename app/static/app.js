@@ -74,9 +74,83 @@ async function api(path, options = {}) {
   return data;
 }
 
+/* ------------------------------------------------------------------------
+   Upload progress (XMLHttpRequest so xhr.upload.onprogress is available).
+   Shows "Uploading N files… 64%" while bytes go up, then a processing label
+   until the server responds, and hides cleanly on success or error.
+   ------------------------------------------------------------------------ */
+function setUploadProgress(prefix, visible, text, pct) {
+  const wrap = $(prefix + "Wrap");
+  if (!wrap) return;
+  wrap.classList.toggle("hidden", !visible);
+  if (text != null && $(prefix + "Text")) $(prefix + "Text").textContent = text;
+  if (pct != null) {
+    const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+    if ($(prefix + "Pct")) $(prefix + "Pct").textContent = clamped + "%";
+    if ($(prefix + "Bar")) $(prefix + "Bar").style.width = clamped + "%";
+  }
+}
+
+function uploadWithProgress(url, formData, prefix, uploadLabel, processingLabel) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    setUploadProgress(prefix, true, uploadLabel + " 0%", 0);
+    xhr.upload.onprogress = (e) => {
+      if (!e.lengthComputable) return;
+      const pct = e.total ? (e.loaded / e.total) * 100 : 0;
+      setUploadProgress(prefix, true, uploadLabel + " " + Math.round(pct) + "%", pct);
+    };
+    xhr.upload.onload = () => {
+      setUploadProgress(prefix, true, processingLabel || "Processing…", 100);
+      if ($(prefix + "Wrap")) $(prefix + "Wrap").classList.add("processing");
+    };
+    xhr.onload = () => {
+      setUploadProgress(prefix, false);
+      if ($(prefix + "Wrap")) $(prefix + "Wrap").classList.remove("processing");
+      let data = null;
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+      } catch {
+        data = null;
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        let detail = data && data.detail ? data.detail : "Request failed (HTTP " + xhr.status + ")";
+        if (typeof detail !== "string") detail = JSON.stringify(detail);
+        reject(new Error(detail));
+        return;
+      }
+      resolve(data);
+    };
+    xhr.onerror = () => {
+      setUploadProgress(prefix, false);
+      if ($(prefix + "Wrap")) $(prefix + "Wrap").classList.remove("processing");
+      reject(new Error("Network error during upload"));
+    };
+    xhr.onabort = () => {
+      setUploadProgress(prefix, false);
+      reject(new Error("Upload cancelled"));
+    };
+    xhr.send(formData);
+  });
+}
+
 function snapTo64(val) {
   const clamped = Math.max(256, Math.min(2048, Math.round(Number(val) || 832)));
   return Math.max(256, Math.min(2048, Math.round(clamped / 64) * 64));
+}
+
+function snapGenDim(val, fallback) {
+  // Forge only requires multiples of 8; never snap Generate sizes to 64 (keeps 800×1200 etc.).
+  const n = Number(val);
+  const base = Number.isFinite(n) && n > 0 ? n : fallback;
+  return Math.max(64, Math.min(2048, Math.round(base / 8) * 8));
+}
+
+function numberOr(val, fallback) {
+  if (val === null || val === undefined || String(val).trim() === "") return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
 }
 
 function computeForgeUrl() {
@@ -250,6 +324,7 @@ async function loadProject(slug) {
   setVaeMode(state.project.vae_mode || "baked");
   if (state.project.vae_path) $("customVaePath").value = state.project.vae_path;
   $("ponyScoreTagsToggle").checked = Boolean(state.project.use_pony_score_tags);
+  if ($("tagsOnlyCaptionsToggle")) $("tagsOnlyCaptionsToggle").checked = Boolean(state.project.tags_only_captions);
   if ($("keepFullResToggle")) $("keepFullResToggle").checked = Boolean(state.project.keep_full_resolution);
 
   if (state.project.images && state.project.images.length > 0) {
@@ -767,7 +842,8 @@ async function uploadPhotoFiles(fileList) {
   }
   const fd = new FormData();
   Array.from(fileList).forEach((f) => fd.append("files", f));
-  showToast("Uploading " + fileList.length + " photo(s)…");
+  const uploadLabel = "Uploading " + fileList.length + " file" + (fileList.length === 1 ? "" : "s") + "…";
+  showToast(uploadLabel);
 
   try {
     // Keep crop edits on photos already in the dataset (the server copy may
@@ -777,10 +853,13 @@ async function uploadPhotoFiles(fileList) {
     if (current) {
       try { await queueCropSave(current); } catch (e) { console.warn(e); }
     }
-    const res = await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/images", {
-      method: "POST",
-      body: fd,
-    });
+    const res = await uploadWithProgress(
+      "/api/projects/" + encodeURIComponent(state.project.slug) + "/images",
+      fd,
+      "photoUploadProgress",
+      uploadLabel,
+      "Processing images…"
+    );
     state.project.images = res.images.map((srv) => {
       const loc = localById.get(srv.id);
       if (loc && loc.crop) {
@@ -797,6 +876,7 @@ async function uploadPhotoFiles(fileList) {
     renderCropper();
     showToast("Uploaded " + res.added_count + " photo(s).");
   } catch (err) {
+    setUploadProgress("photoUploadProgress", false);
     showToast("Upload failed: " + err.message);
   }
 }
@@ -1109,7 +1189,15 @@ function renderCaptionGallery() {
   cropped.forEach((img) => {
     const tile = document.createElement("div");
     tile.className = "photo-tile" + (img.id === state.selectedCaptionId ? " selected" : "");
-    tile.onclick = () => {
+    tile.onclick = async () => {
+      if (img.id !== state.selectedCaptionId) {
+        try {
+          await saveCaptionInspectorEdits({ silent: true });
+        } catch (err) {
+          showToast("Could not save caption: " + err.message);
+          return;
+        }
+      }
       state.selectedCaptionId = img.id;
       renderCaptionGallery();
       renderCaptionInspector();
@@ -1151,7 +1239,129 @@ function renderCaptionInspector() {
 
   $("captionSentenceInput").value = img.caption_sentence || "";
   $("captionRawInput").value = img.caption_raw || "";
+  const sentenceField = $("captionSentenceInput").closest("label");
+  if (sentenceField) sentenceField.classList.toggle("hidden", isTagsOnlyCaptions());
   renderTagChips(img);
+  updateCaptionInspectorNav();
+  state.captionInspectorSnapshot = captionInspectorSnapshot(img);
+}
+
+function isTagsOnlyCaptions() {
+  return Boolean(state.project && state.project.tags_only_captions);
+}
+
+function captionInspectorImages() {
+  return ((state.project && state.project.images) || []).filter((i) => i.cropped);
+}
+
+function getCaptionInspectorImage() {
+  return captionInspectorImages().find((i) => i.id === state.selectedCaptionId) || null;
+}
+
+function captionInspectorSnapshot(img) {
+  return {
+    id: img.id,
+    sentence: $("captionSentenceInput").value.trim(),
+    raw: $("captionRawInput").value.trim(),
+    tags: JSON.stringify(img.caption_tags || []),
+  };
+}
+
+function captionInspectorHasUnsavedEdits(img) {
+  const snap = state.captionInspectorSnapshot;
+  if (!img || !snap || snap.id !== img.id) return false;
+  return (
+    $("captionSentenceInput").value.trim() !== snap.sentence ||
+    $("captionRawInput").value.trim() !== snap.raw ||
+    JSON.stringify(img.caption_tags || []) !== snap.tags
+  );
+}
+
+function updateCaptionInspectorNav() {
+  const list = captionInspectorImages();
+  const idx = list.findIndex((i) => i.id === state.selectedCaptionId);
+  if ($("captionNavCounter")) $("captionNavCounter").textContent = (idx >= 0 ? idx + 1 : 0) + " / " + list.length;
+  if ($("captionPrevBtn")) $("captionPrevBtn").disabled = idx <= 0;
+  if ($("captionNextBtn")) $("captionNextBtn").disabled = idx < 0 || idx >= list.length - 1;
+}
+
+async function saveCaptionInspectorEdits({ silent = false } = {}) {
+  const img = getCaptionInspectorImage();
+  if (!img) return false;
+  if (silent && !captionInspectorHasUnsavedEdits(img)) return false;
+  const rawEdited = $("captionRawInput").value.trim();
+  const sentence = $("captionSentenceInput").value.trim();
+  const payload =
+    rawEdited !== (img.caption_raw || "").trim()
+      ? { raw_caption: rawEdited }
+      : { sentence, tags: img.caption_tags || [] };
+
+  const res = await api(
+    "/api/projects/" + encodeURIComponent(state.project.slug) + "/captions/" + encodeURIComponent(img.id),
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  Object.assign(img, res.image);
+  state.captionInspectorSnapshot = null;
+  if (!silent) {
+    renderCaptionGallery();
+    renderCaptionInspector();
+    showToast("Caption saved to .txt file.");
+  }
+  return true;
+}
+
+async function stepCaptionInspector(delta) {
+  const list = captionInspectorImages();
+  const idx = list.findIndex((i) => i.id === state.selectedCaptionId);
+  if (idx < 0) return;
+  const next = idx + delta;
+  if (next < 0 || next >= list.length) return;
+  if (state.captionNavBusy) return;
+  state.captionNavBusy = true;
+  try {
+    const saved = await saveCaptionInspectorEdits({ silent: true });
+    state.selectedCaptionId = list[next].id;
+    renderCaptionGallery();
+    renderCaptionInspector();
+    if (saved) showToast("Caption saved — showing photo " + (next + 1) + " / " + list.length + ".", 1800);
+  } catch (err) {
+    showToast("Could not save caption: " + err.message);
+  } finally {
+    state.captionNavBusy = false;
+  }
+}
+
+async function applyTagsOnlyCaptionMode(tagsOnly) {
+  if (!state.project) return;
+  try {
+    await saveCaptionInspectorEdits({ silent: true });
+  } catch (err) {
+    console.warn(err);
+  }
+  try {
+    const res = await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/captions/mode", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tags_only: Boolean(tagsOnly), rebuild: true }),
+    });
+    state.project.tags_only_captions = Boolean(res.tags_only_captions);
+    state.project.images = res.images;
+    renderCaptionGallery();
+    renderCaptionInspector();
+    const n = res.rebuilt_count || 0;
+    showToast(
+      (tagsOnly ? "Tags only: plain-English descriptions removed" : "Plain-English descriptions restored") +
+        (n ? " in " + n + " caption" + (n === 1 ? "" : "s") + "." : "."),
+      4500
+    );
+  } catch (err) {
+    if ($("tagsOnlyCaptionsToggle")) $("tagsOnlyCaptionsToggle").checked = isTagsOnlyCaptions();
+    showToast("Could not change caption mode: " + err.message);
+  }
 }
 
 function renderTagChips(img) {
@@ -1186,6 +1396,7 @@ async function startJoyCaption() {
       body: JSON.stringify({
         use_pony_score_tags: $("ponyScoreTagsToggle").checked,
         strip_goal_tags: $("stripGoalTagsToggle").checked,
+        tags_only: $("tagsOnlyCaptionsToggle") ? $("tagsOnlyCaptionsToggle").checked : false,
         rating_default: "rating_safe",
         overwrite_existing: true,
         mock_mode: !gpuAvailable,
@@ -1730,7 +1941,9 @@ function wireEvents() {
   $("targetHeight").onchange = () => updateGlobalResolution($("targetWidth").value, $("targetHeight").value);
   $("globalFlipBtn").onclick = () => updateGlobalResolution($("targetHeight").value, $("targetWidth").value);
 
-  document.querySelectorAll(".preset-chips .chip").forEach((ch) => {
+  // Only the Step 2 crop presets — a broader ".preset-chips .chip" selector also matched the
+  // Generate resolution pills and overwrote their click handlers.
+  document.querySelectorAll("#step-2 .preset-chips .chip").forEach((ch) => {
     ch.onclick = () => updateGlobalResolution(Number(ch.dataset.w), Number(ch.dataset.h));
   });
 
@@ -1756,10 +1969,13 @@ function wireEvents() {
     const fd = new FormData();
     fd.append("file", file);
     try {
-      const res = await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/import-zip", {
-        method: "POST",
-        body: fd,
-      });
+      const res = await uploadWithProgress(
+        "/api/projects/" + encodeURIComponent(state.project.slug) + "/import-zip",
+        fd,
+        "zipImportProgress",
+        "Uploading dataset ZIP…",
+        "Processing images…"
+      );
       state.project.images = res.images;
       state.readiness = res.readiness;
       if (res.images.length) {
@@ -1771,6 +1987,7 @@ function wireEvents() {
       renderCropper();
       showToast("Imported " + res.imported_count + " photos and " + res.captions_count + " captions from ZIP!");
     } catch (err) {
+      setUploadProgress("zipImportProgress", false);
       showToast("ZIP import failed: " + err.message);
     }
     e.target.value = "";
@@ -1889,32 +2106,30 @@ function wireEvents() {
   };
 
   $("saveCaptionBtn").onclick = async () => {
-    const img = ((state.project && state.project.images) || []).find((i) => i.id === state.selectedCaptionId);
-    if (!img) return;
-    const rawEdited = $("captionRawInput").value.trim();
-    const sentence = $("captionSentenceInput").value.trim();
-    const payload =
-      rawEdited !== (img.caption_raw || "").trim()
-        ? { raw_caption: rawEdited }
-        : { sentence, tags: img.caption_tags || [] };
-
     try {
-      const res = await api(
-        "/api/projects/" + encodeURIComponent(state.project.slug) + "/captions/" + encodeURIComponent(img.id),
-        {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        }
-      );
-      Object.assign(img, res.image);
-      renderCaptionGallery();
-      renderCaptionInspector();
-      showToast("Caption saved to .txt file.");
+      await saveCaptionInspectorEdits();
     } catch (err) {
       showToast(err.message);
     }
   };
+
+  if ($("captionPrevBtn")) $("captionPrevBtn").onclick = () => stepCaptionInspector(-1);
+  if ($("captionNextBtn")) $("captionNextBtn").onclick = () => stepCaptionInspector(1);
+  if ($("tagsOnlyCaptionsToggle")) {
+    $("tagsOnlyCaptionsToggle").onchange = (e) => applyTagsOnlyCaptionMode(e.target.checked);
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    if (state.mode !== "trainer" || state.step !== 3 || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (state.lightbox) return;
+    const t = e.target;
+    if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName))) return;
+    if (!$("step-3") || !$("step-3").classList.contains("active")) return;
+    if (!getCaptionInspectorImage()) return;
+    e.preventDefault();
+    stepCaptionInspector(e.key === "ArrowLeft" ? -1 : 1);
+  });
 
   $("toggleAdvancedBtn").onclick = () => {
     $("advancedDrawer").classList.toggle("hidden");
@@ -2023,6 +2238,16 @@ function renderSampleGalleryIncremental(slug, samples) {
     const card = document.createElement("div");
     card.className = "sample-card";
     card.dataset.sampleKey = key;
+    card.dataset.filename = s.filename;
+    card.title = "Click to view full screen";
+    card.tabIndex = 0;
+    card.onclick = () => openLightbox("training", trainingSampleCards().indexOf(card));
+    card.onkeydown = (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        card.click();
+      }
+    };
 
     const img = document.createElement("img");
     img.src =
@@ -2371,15 +2596,31 @@ function renderActiveLoraChips() {
   });
 }
 
+function formatLoraWeight(w) {
+  const n = Number(w);
+  if (!Number.isFinite(n)) return "1";
+  // Clean weight text like Forge's extra-networks UI: 0.8 not 0.80, 1 not 1.00.
+  return String(Math.round(n * 1000) / 1000);
+}
+
 function buildEffectivePrompt(basePrompt, loras) {
+  // Forge's extra-networks UI appends " <lora:name:weight>" separated by a space (no comma),
+  // so the CLIP token layout matches what the same prompt produces in the Forge UI.
   let prompt = (basePrompt || "").trim();
   (loras || []).forEach((l) => {
-    const tag = "<lora:" + l.name + ":" + Number(l.weight).toFixed(2) + ">";
-    if (!prompt.toLowerCase().includes("<lora:" + l.name.toLowerCase() + ":")) {
-      prompt = prompt ? prompt + ", " + tag : tag;
+    const tag = "<lora:" + l.name + ":" + formatLoraWeight(l.weight) + ">";
+    if (!prompt.toLowerCase().includes("<lora:" + String(l.name).toLowerCase() + ":")) {
+      prompt = prompt ? prompt + " " + tag : tag;
     }
   });
   return prompt;
+}
+
+function readHrCfgInput() {
+  const el = $("genHrCfg");
+  if (!el) return 0;
+  const n = numberOr(el.value, 0);
+  return n > 0 ? n : 0;
 }
 
 function readGeneratePayload(overrides = {}) {
@@ -2393,24 +2634,29 @@ function readGeneratePayload(overrides = {}) {
     negative_prompt: $("genNegPrompt").value.trim(),
     sampler_name: $("genSamplerSelect").value || "Euler a",
     scheduler: $("genSchedulerSelect").value || "Automatic",
-    width: snapTo64($("genWidth").value),
-    height: snapTo64($("genHeight").value),
-    steps: Math.max(1, Number($("genSteps").value) || 24),
-    cfg_scale: Math.max(1, Number($("genCfg").value) || 4.5),
+    width: snapGenDim($("genWidth").value, 832),
+    height: snapGenDim($("genHeight").value, 1152),
+    steps: Math.max(1, Math.round(numberOr($("genSteps").value, 28))),
+    cfg_scale: Math.max(1, numberOr($("genCfg").value, 6.5)),
     batch_size: 1,
     n_iter: overrides.n_iter !== undefined ? overrides.n_iter : Math.max(1, Math.min(8, Number($("genBatchCount").value) || 1)),
     seed: overrides.seed !== undefined ? overrides.seed : readSeedInput(),
     enable_hr: Boolean(enableHr),
-    hr_upscaler: $("genHrUpscaler").value || "None",
-    hr_scale: Number($("genHrScale").value) || 1.5,
-    hr_second_pass_steps: Number($("genHrSteps").value) || 12,
-    denoising_strength: Number($("genHrDenoising").value) || 0.35,
-    // Forge Neo requires a list here when enable_hr is true (None crashes the hires pass).
-    hr_additional_modules: ["Use same choices"],
     model_preset: state.genModelPreset || "sdxl",
   };
+  if (enableHr) {
+    payload.hr_upscaler = $("genHrUpscaler").value || "None";
+    payload.hr_scale = numberOr($("genHrScale").value, 1.5);
+    // 0 = "use the same number of steps as the first pass" in Forge — must not become 12.
+    payload.hr_second_pass_steps = Math.max(0, Math.round(numberOr($("genHrSteps").value, 0)));
+    payload.denoising_strength = numberOr($("genHrDenoising").value, 0.35);
+    // Forge Neo requires a list here when enable_hr is true (None crashes the hires pass).
+    payload.hr_additional_modules = ["Use same choices"];
+    const hrCfg = readHrCfgInput();
+    if (hrCfg > 0) payload.hr_cfg = hrCfg;
+  }
   if (state.genModelPreset === "flux" && $("genDistilledCfg")) {
-    payload.distilled_cfg_scale = Number($("genDistilledCfg").value) || 3.5;
+    payload.distilled_cfg_scale = numberOr($("genDistilledCfg").value, 3.5);
   }
   const overrideSettings = {};
   const clipSkip = $("genClipSkipSelect") ? $("genClipSkipSelect").value : "auto";
@@ -2705,9 +2951,11 @@ async function applyHiresFixToGalleryItem(item) {
     showToast("Set the Hires Fix Upscale Factor above 1.0 to enlarge the image.", 5000);
     return;
   }
-  const hrSteps = Math.max(0, Number($("genHrSteps").value) || 0);
-  const denoise = Number($("genHrDenoising").value) || 0.35;
+  const hrSteps = Math.max(0, Math.round(numberOr($("genHrSteps").value, 0)));
+  const denoise = numberOr($("genHrDenoising").value, 0.35);
   const upscaler = $("genHrUpscaler").value || "None";
+  let hrCfg = readHrCfgInput();
+  if (!(hrCfg > 0) && item.params && numberOr(item.params.hr_cfg, 0) > 0) hrCfg = Number(item.params.hr_cfg);
 
   let srcW = item.width;
   let srcH = item.height;
@@ -2751,6 +2999,7 @@ async function applyHiresFixToGalleryItem(item) {
         hr_second_pass_steps: hrSteps,
         denoising_strength: denoise,
         hr_upscaler: upscaler,
+        hr_cfg: hrCfg > 0 ? hrCfg : null,
         params: item.params,
       }),
     });
@@ -2785,6 +3034,7 @@ async function applyHiresFixToGalleryItem(item) {
       hr_scale: scale,
       hr_second_pass_steps: hrSteps,
       denoising_strength: denoise,
+      hr_cfg: hrCfg > 0 ? hrCfg : null,
     };
     showToast("Hires Fix applied: " + srcW + "×" + srcH + " → " + newW + "×" + newH, 5000);
   } catch (err) {
@@ -2947,10 +3197,17 @@ async function inspectPngInfoFile(file) {
   form.append("file", file);
 
   try {
-    const res = await api("/api/forge/png-info", { method: "POST", body: form });
+    const res = await uploadWithProgress(
+      "/api/forge/png-info",
+      form,
+      "pngInfoUploadProgress",
+      "Uploading image…",
+      "Reading PNG info…"
+    );
     state.pngInfoData = res;
     renderPngInfoResult(res);
   } catch (err) {
+    setUploadProgress("pngInfoUploadProgress", false);
     showToast("PNG Info error: " + err.message, 5000);
   }
 }
@@ -3212,8 +3469,15 @@ async function sendPngInfoToGenerate() {
     if (p.hr_scale != null) $("genHrScale").value = String(p.hr_scale);
     if (p.hr_second_pass_steps != null) $("genHrSteps").value = String(p.hr_second_pass_steps);
     if (p.denoising_strength != null) $("genHrDenoising").value = String(p.denoising_strength);
+    if ($("genHrCfg")) {
+      $("genHrCfg").value = p.hr_cfg != null && Number(p.hr_cfg) > 0 ? String(p.hr_cfg) : "";
+      if (p.hr_cfg != null && Number(p.hr_cfg) > 0) applied.push("Hires CFG " + p.hr_cfg);
+    }
     applied.push("Hires Fix (" + ($("genHrUpscaler").value || "None") + ")");
-  } else if (p.denoising_strength != null && p.hr_scale == null) {
+  } else if ($("genHrCfg")) {
+    $("genHrCfg").value = "";
+  }
+  if (!hrOn && p.denoising_strength != null && p.hr_scale == null) {
     // img2img-style denoise without hires: leave Hires Fix off
   }
 
@@ -3516,6 +3780,25 @@ async function loadForgeVaes() {
    FULLSCREEN IMAGE LIGHTBOX (Generate gallery + Quick Epoch Compare)
    ======================================================================== */
 
+function trainingSampleCards() {
+  return Array.from(document.querySelectorAll("#samplesGrid .sample-card"));
+}
+
+function collectTrainingLightboxItems() {
+  return trainingSampleCards().map((card) => {
+    const img = card.querySelector("img");
+    const filename = card.dataset.filename || (img ? img.alt : "");
+    return {
+      dataUrl: img ? img.src : "",
+      filename,
+      label: "Training preview · " + filename,
+      seed: "",
+      params: null,
+      source: "training",
+    };
+  });
+}
+
 function collectCompareLightboxItems() {
   return Array.from(document.querySelectorAll("#epochCompareGrid .compare-card")).map((card) => {
     const img = card.querySelector("img");
@@ -3533,7 +3816,9 @@ function collectCompareLightboxItems() {
 function openLightbox(source, index) {
   const items = source === "compare"
     ? collectCompareLightboxItems()
-    : state.genGallery.map((g) => galleryLightboxItem(g));
+    : source === "training"
+      ? collectTrainingLightboxItems()
+      : state.genGallery.map((g) => galleryLightboxItem(g));
   if (!items.length) return;
   state.lightbox = { items, index: Math.max(0, Math.min(index, items.length - 1)), source };
   renderLightbox();
@@ -3575,6 +3860,8 @@ function renderLightbox() {
   $("lightboxPrevBtn").classList.toggle("hidden", !multi);
   $("lightboxNextBtn").classList.toggle("hidden", !multi);
   $("lightboxHiresBtn").classList.toggle("hidden", !item.params);
+  // Training previews are not gallery generations: hide Generate-only actions.
+  if ($("lightboxPngInfoBtn")) $("lightboxPngInfoBtn").classList.toggle("hidden", item.source === "training");
 }
 
 async function sendLightboxToPngInfo() {
