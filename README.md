@@ -30,6 +30,8 @@ Once the pod boots:
 1. Open **HTTP Service Port `8080`** for **SDXL LoRA Studio** (ready in ~15–30 seconds).
 2. Open **HTTP Service Port `7860`** (or click **Open Forge Neo ↗** inside Step 4) for **Forge Neo** (installs in the background in ~2–3 minutes).
 
+Forge Neo automatically comes with two extensions pre-installed: [CivitAI Browser Neo](https://github.com/eduardoabreu81/sd-civitai-browser-neo) for browsing and downloading Civitai models, and [NeoMerger](https://github.com/AkiumAI/NeoMerger) for merging checkpoints and baking LoRAs in.
+
 ---
 
 ## Local Development & Testing

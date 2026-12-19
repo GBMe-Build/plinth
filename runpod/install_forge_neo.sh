@@ -53,6 +53,29 @@ elif [ -f "$FORGE_DIR/requirements.txt" ]; then
   uv pip install --python "$FORGE_DIR/.venv/bin/python" -r "$FORGE_DIR/requirements.txt" || true
 fi
 
+# Pre-install the extensions from the original Forge Neo setup:
+#   CivitAI Browser Neo  https://github.com/eduardoabreu81/sd-civitai-browser-neo
+#   NeoMerger            https://github.com/AkiumAI/NeoMerger
+# Each extension's install.py runs automatically when Forge Neo launches and
+# installs any missing Python requirements into the Forge Neo venv.
+# Failures here are logged but never block Forge Neo from starting.
+EXT_DIR="$FORGE_DIR/extensions"
+mkdir -p "$EXT_DIR"
+install_extension() {
+  local name="$1" url="$2" dest="$EXT_DIR/$1"
+  if [ -d "$dest/.git" ]; then
+    echo "[Forge Neo] Updating extension $name..."
+    git -C "$dest" pull --ff-only || echo "[Forge Neo] Warning: could not update $name; keeping existing copy."
+  elif [ -e "$dest" ]; then
+    echo "[Forge Neo] $dest exists but is not a git checkout; leaving it as is."
+  else
+    echo "[Forge Neo] Installing extension $name from $url..."
+    git clone --depth 1 "$url" "$dest" || { echo "[Forge Neo] Warning: could not install $name."; rm -rf "$dest"; }
+  fi
+}
+install_extension "sd-civitai-browser-neo" "https://github.com/eduardoabreu81/sd-civitai-browser-neo.git" || true
+install_extension "NeoMerger" "https://github.com/AkiumAI/NeoMerger.git" || true
+
 echo "[Forge Neo] Launching Forge Neo on 0.0.0.0:7860..."
 exec "$FORGE_DIR/.venv/bin/python" launch.py \
   --listen \
