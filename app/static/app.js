@@ -2499,16 +2499,26 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
     const info = res.parsed_info || {};
     const allSeeds = Array.isArray(info.all_seeds) ? info.all_seeds : [];
 
+    const galleryMeta = Array.isArray(res.gallery) ? res.gallery : [];
     images.forEach((b64, i) => {
       const usedSeed = resolveUsedSeed(info, i, payload.seed);
       if (usedSeed >= 0) state.genLastSeed = usedSeed;
+      const meta = galleryMeta[i] || {};
+      const dataUrl = b64.startsWith("data:") ? b64 : "data:image/png;base64," + b64;
+      const isHires = Boolean(payload.enable_hr);
       state.genGallery.unshift({
         id: "gen_" + Date.now() + "_" + i,
-        dataUrl: b64.startsWith("data:") ? b64 : "data:image/png;base64," + b64,
+        dataUrl: meta.url || dataUrl,
+        filename: meta.filename || clientFallbackFilename(usedSeed, isHires),
+        width: meta.width || null,
+        height: meta.height || null,
         seed: usedSeed,
-        isHires: Boolean(payload.enable_hr),
+        isHires,
         params: { ...payload, seed: usedSeed, n_iter: 1 },
-        label: labelPrefix || (payload.enable_hr ? "Hires Fix" : "Generated"),
+        label: labelPrefix || (isHires ? "Hires Fix" : "Generated"),
+        hiresBusy: false,
+        hiresStatus: "",
+        hiresProgress: 0,
       });
     });
 
@@ -2526,6 +2536,45 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
   }
 }
 
+function clientFallbackFilename(seed, hires) {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const stamp = d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + "-" + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds());
+  const id = Math.random().toString(36).slice(2, 6).padEnd(4, "0");
+  const seedPart = Number.isFinite(Number(seed)) ? String(Math.trunc(Number(seed))) : "0";
+  return "plinth_" + stamp + "_" + seedPart + (hires ? "_hr" : "") + "_" + id + ".png";
+}
+
+function roundTo8(n) {
+  return Math.max(8, Math.floor(Number(n) / 8 + 0.5) * 8);
+}
+
+function readImageDimensions(src) {
+  return new Promise((resolve) => {
+    const im = new Image();
+    im.onload = () => resolve({ width: im.naturalWidth, height: im.naturalHeight });
+    im.onerror = () => resolve(null);
+    im.src = src;
+  });
+}
+
+async function imageSrcToDataUrl(src) {
+  if (String(src).startsWith("data:")) return src;
+  const blob = await (await fetch(src)).blob();
+  return await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error("Could not read image data."));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function itemDimensionsText(item) {
+  const w = item.width || (item.params && item.params.width);
+  const h = item.height || (item.params && item.params.height);
+  return w && h ? w + "×" + h : "";
+}
+
 function renderGenGallery() {
   const wrap = $("genGallery");
   if (!wrap) return;
@@ -2536,22 +2585,41 @@ function renderGenGallery() {
   wrap.innerHTML = "";
   state.genGallery.forEach((item) => {
     const card = document.createElement("div");
-    card.className = "gen-card";
+    card.className = "gen-card" + (item.hiresBusy ? " hires-busy" : "");
+    card.dataset.itemId = item.id;
 
     const imgWrap = document.createElement("div");
     imgWrap.className = "gen-card-img-wrap";
     const img = document.createElement("img");
     img.src = item.dataUrl;
-    img.alt = "Generated seed " + item.seed;
+    img.alt = (item.filename || "Generated seed " + item.seed);
     img.title = "Click to view full screen";
     imgWrap.classList.add("lightbox-clickable");
     imgWrap.onclick = () => openLightbox("gallery", state.genGallery.indexOf(item));
     imgWrap.appendChild(img);
 
     const badge = document.createElement("span");
-    badge.className = "gen-card-badge";
-    badge.textContent = (item.isHires ? "Hires · " : "") + "Seed " + item.seed;
+    badge.className = "gen-card-badge" + (item.isHires ? " hires-done" : "");
+    const dims = itemDimensionsText(item);
+    badge.textContent = (item.isHires ? "Hires Fix ✓ · " : "") + (dims ? dims + " · " : "") + "Seed " + item.seed;
     imgWrap.appendChild(badge);
+
+    if (item.hiresBusy) {
+      const overlay = document.createElement("div");
+      overlay.className = "gen-card-hires-overlay";
+      const status = document.createElement("div");
+      status.className = "gen-card-hires-status";
+      status.textContent = item.hiresStatus || "Applying Hires Fix…";
+      const track = document.createElement("div");
+      track.className = "progress-track";
+      const fill = document.createElement("div");
+      fill.className = "progress-fill";
+      fill.style.width = Math.round(item.hiresProgress || 0) + "%";
+      track.appendChild(fill);
+      overlay.appendChild(status);
+      overlay.appendChild(track);
+      imgWrap.appendChild(overlay);
+    }
 
     const body = document.createElement("div");
     body.className = "gen-card-body";
@@ -2559,10 +2627,12 @@ function renderGenGallery() {
     const meta = document.createElement("div");
     meta.className = "gen-card-meta";
     meta.textContent =
-      item.params.width + "×" + item.params.height +
-      " · " + item.params.sampler_name +
+      (dims ? dims + " · " : "") +
+      item.params.sampler_name +
       " · " + item.params.steps + " steps" +
-      " · CFG " + item.params.cfg_scale;
+      " · CFG " + item.params.cfg_scale +
+      (item.isHires && item.hiresSummary ? " · " + item.hiresSummary : "");
+    if (item.filename) meta.title = item.filename;
 
     const actions = document.createElement("div");
     actions.className = "gen-card-actions";
@@ -2570,20 +2640,9 @@ function renderGenGallery() {
     const hrBtn = document.createElement("button");
     hrBtn.type = "button";
     hrBtn.className = "btn primary sm";
-    hrBtn.textContent = "Apply Hires Fix";
-    hrBtn.onclick = () => {
-      const hrPayload = {
-        ...item.params,
-        n_iter: 1,
-        enable_hr: true,
-        hr_upscaler: $("genHrUpscaler").value || "None",
-        hr_additional_modules: ["Use same choices"],
-        hr_scale: Number($("genHrScale").value) || 1.5,
-        hr_second_pass_steps: Number($("genHrSteps").value) || 12,
-        denoising_strength: Number($("genHrDenoising").value) || 0.35,
-      };
-      runForgeGenerate(hrPayload, "Applying Hires Fix");
-    };
+    hrBtn.textContent = item.hiresBusy ? "Applying Hires Fix…" : (item.isHires ? "Apply Hires Fix Again" : "Apply Hires Fix");
+    hrBtn.disabled = Boolean(item.hiresBusy) || state.genGenerating;
+    hrBtn.onclick = () => applyHiresFixToGalleryItem(item);
 
     const seedBtn = document.createElement("button");
     seedBtn.type = "button";
@@ -2597,7 +2656,7 @@ function renderGenGallery() {
     const dlLink = document.createElement("a");
     dlLink.className = "btn ghost sm";
     dlLink.href = item.dataUrl;
-    dlLink.download = "plinth_" + item.seed + (item.isHires ? "_hires" : "") + ".png";
+    dlLink.download = item.filename || clientFallbackFilename(item.seed, item.isHires);
     dlLink.textContent = "Save PNG";
 
     actions.appendChild(hrBtn);
@@ -2610,6 +2669,154 @@ function renderGenGallery() {
     card.appendChild(body);
     wrap.appendChild(card);
   });
+}
+
+function startCardHiresProgress(item) {
+  clearTimeout(item._hiresTimer);
+  const poll = async () => {
+    if (!item.hiresBusy) return;
+    try {
+      const p = await api("/api/forge/progress");
+      item.hiresProgress = Math.round((Number(p.progress) || 0) * 100);
+      const card = document.querySelector('.gen-card[data-item-id="' + item.id + '"]');
+      if (card) {
+        const fill = card.querySelector(".gen-card-hires-overlay .progress-fill");
+        if (fill) fill.style.width = item.hiresProgress + "%";
+      }
+      const pct = item.hiresProgress;
+      $("genProgressBar").style.width = pct + "%";
+      $("genProgressPct").textContent = pct + "%";
+    } catch {
+      // ignore transient errors
+    }
+    if (item.hiresBusy) item._hiresTimer = setTimeout(poll, 500);
+  };
+  item._hiresTimer = setTimeout(poll, 400);
+}
+
+async function applyHiresFixToGalleryItem(item) {
+  if (!item) return;
+  if (state.genGenerating || item.hiresBusy) {
+    showToast("Forge Neo is busy — wait for the current job to finish.");
+    return;
+  }
+  const scale = Number($("genHrScale").value) || 1.5;
+  if (!(scale > 1)) {
+    showToast("Set the Hires Fix Upscale Factor above 1.0 to enlarge the image.", 5000);
+    return;
+  }
+  const hrSteps = Math.max(0, Number($("genHrSteps").value) || 0);
+  const denoise = Number($("genHrDenoising").value) || 0.35;
+  const upscaler = $("genHrUpscaler").value || "None";
+
+  let srcW = item.width;
+  let srcH = item.height;
+  if (!srcW || !srcH) {
+    const dims = await readImageDimensions(item.dataUrl);
+    if (dims) {
+      srcW = dims.width;
+      srcH = dims.height;
+    } else {
+      srcW = item.params.width;
+      srcH = item.params.height;
+    }
+  }
+  const targetW = roundTo8(srcW * scale);
+  const targetH = roundTo8(srcH * scale);
+
+  item.hiresBusy = true;
+  item.hiresProgress = 0;
+  item.hiresStatus = "Applying Hires Fix (" + scale + "× → " + targetW + "×" + targetH + ")…";
+  state.genGenerating = true;
+  $("genRunBtn").disabled = true;
+  $("genInterruptBtn").classList.remove("hidden");
+  $("genTopProgressWrap").classList.remove("hidden");
+  $("genProgressText").textContent = item.hiresStatus;
+  $("genProgressPct").textContent = "0%";
+  $("genProgressBar").style.width = "0%";
+  renderGenGallery();
+  startCardHiresProgress(item);
+
+  try {
+    const imageData = await imageSrcToDataUrl(item.dataUrl);
+    const res = await api("/api/forge/hires-fix", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        image: imageData,
+        width: srcW,
+        height: srcH,
+        seed: item.seed,
+        hr_scale: scale,
+        hr_second_pass_steps: hrSteps,
+        denoising_strength: denoise,
+        hr_upscaler: upscaler,
+        params: item.params,
+      }),
+    });
+    const b64 = (res.images || [])[0];
+    if (!b64) throw new Error("Forge Neo returned no image.");
+    const meta = (Array.isArray(res.gallery) && res.gallery[0]) || {};
+    const newSrc = meta.url || (b64.startsWith("data:") ? b64 : "data:image/png;base64," + b64);
+    let newW = meta.width;
+    let newH = meta.height;
+    if (!newW || !newH) {
+      const dims = await readImageDimensions(newSrc);
+      if (dims) {
+        newW = dims.width;
+        newH = dims.height;
+      }
+    }
+    if (!newW || !newH || (newW <= srcW && newH <= srcH)) {
+      throw new Error("Forge Neo returned an image that was not upscaled (" + (newW || "?") + "×" + (newH || "?") + ").");
+    }
+
+    item.dataUrl = newSrc;
+    item.filename = meta.filename || clientFallbackFilename(item.seed, true);
+    item.width = newW;
+    item.height = newH;
+    item.isHires = true;
+    item.label = "Hires Fix";
+    item.hiresSummary = "Hires " + upscaler + " " + scale + "× · denoise " + denoise;
+    item.params = {
+      ...item.params,
+      enable_hr: true,
+      hr_upscaler: upscaler,
+      hr_scale: scale,
+      hr_second_pass_steps: hrSteps,
+      denoising_strength: denoise,
+    };
+    showToast("Hires Fix applied: " + srcW + "×" + srcH + " → " + newW + "×" + newH, 5000);
+  } catch (err) {
+    showToast("Hires Fix failed: " + err.message, 6000);
+  } finally {
+    item.hiresBusy = false;
+    clearTimeout(item._hiresTimer);
+    state.genGenerating = false;
+    $("genRunBtn").disabled = false;
+    $("genInterruptBtn").classList.add("hidden");
+    $("genTopProgressWrap").classList.add("hidden");
+    renderGenGallery();
+    if (state.lightbox && state.lightbox.source === "gallery") {
+      // Refresh lightbox items so it shows the updated image if it is open.
+      const idx = state.lightbox.index;
+      state.lightbox.items = state.genGallery.map((g) => galleryLightboxItem(g));
+      state.lightbox.index = Math.min(idx, state.lightbox.items.length - 1);
+      if (!$("imageLightbox").classList.contains("hidden")) renderLightbox();
+    }
+  }
+}
+
+function galleryLightboxItem(g) {
+  return {
+    dataUrl: g.dataUrl,
+    filename: g.filename,
+    label: (g.label || "Generated") + (itemDimensionsText(g) ? " · " + itemDimensionsText(g) : "") + " · Seed " + g.seed + (g.isHires ? " · Hires Fix ✓" : ""),
+    seed: g.seed,
+    params: g.params,
+    galleryItem: g,
+    source: "gallery",
+  };
 }
 
 /* ========================================================================
@@ -2697,7 +2904,9 @@ async function runEpochCompare() {
         const card = document.createElement("div");
         card.className = "compare-card lightbox-clickable";
         const img = document.createElement("img");
-        img.src = b64.startsWith("data:") ? b64 : "data:image/png;base64," + b64;
+        const cmpMeta = (Array.isArray(res.gallery) && res.gallery[0]) || {};
+        img.src = cmpMeta.url || (b64.startsWith("data:") ? b64 : "data:image/png;base64," + b64);
+        card.dataset.filename = cmpMeta.filename || clientFallbackFilename(sharedSeed, Boolean(payload.enable_hr));
         img.alt = epochStem;
         img.title = "Click to view full screen";
         card.dataset.label = epochStem + " (w=" + weight.toFixed(2) + ", seed " + sharedSeed + ")";
@@ -3312,6 +3521,7 @@ function collectCompareLightboxItems() {
     const img = card.querySelector("img");
     return {
       dataUrl: img ? img.src : "",
+      filename: card.dataset.filename || "",
       label: card.dataset.label || (img ? img.alt : ""),
       seed: card.dataset.seed || "",
       params: card._plinthParams || null,
@@ -3323,14 +3533,7 @@ function collectCompareLightboxItems() {
 function openLightbox(source, index) {
   const items = source === "compare"
     ? collectCompareLightboxItems()
-    : state.genGallery.map((g) => ({
-        dataUrl: g.dataUrl,
-        label: (g.label || "Generated") + " · Seed " + g.seed + (g.isHires ? " · Hires" : ""),
-        seed: g.seed,
-        params: g.params,
-        galleryItem: g,
-        source: "gallery",
-      }));
+    : state.genGallery.map((g) => galleryLightboxItem(g));
   if (!items.length) return;
   state.lightbox = { items, index: Math.max(0, Math.min(index, items.length - 1)), source };
   renderLightbox();
@@ -3367,7 +3570,7 @@ function renderLightbox() {
   $("lightboxCounter").textContent = (state.lightbox.index + 1) + " / " + state.lightbox.items.length;
   const dl = $("lightboxDownloadBtn");
   dl.href = item.dataUrl;
-  dl.download = "plinth_" + (item.seed !== "" && item.seed != null ? item.seed : "image") + ".png";
+  dl.download = item.filename || (item.galleryItem && item.galleryItem.filename) || clientFallbackFilename(item.seed, false);
   const multi = state.lightbox.items.length > 1;
   $("lightboxPrevBtn").classList.toggle("hidden", !multi);
   $("lightboxNextBtn").classList.toggle("hidden", !multi);
@@ -3379,7 +3582,7 @@ async function sendLightboxToPngInfo() {
   if (!item) return;
   try {
     const blob = await (await fetch(item.dataUrl)).blob();
-    const file = new File([blob], "plinth_" + (item.seed || "image") + ".png", { type: blob.type || "image/png" });
+    const file = new File([blob], item.filename || "plinth_" + (item.seed || "image") + ".png", { type: blob.type || "image/png" });
     closeLightbox();
     setWorkspaceMode("png-info");
     await inspectPngInfoFile(file);
@@ -3390,20 +3593,28 @@ async function sendLightboxToPngInfo() {
 
 function applyLightboxHiresFix() {
   const item = currentLightboxItem();
-  if (!item || !item.params) return;
-  const hrPayload = {
-    ...item.params,
-    n_iter: 1,
-    enable_hr: true,
-    hr_upscaler: $("genHrUpscaler").value || "None",
-    hr_additional_modules: ["Use same choices"],
-    hr_scale: Number($("genHrScale").value) || 1.5,
-    hr_second_pass_steps: Number($("genHrSteps").value) || 12,
-    denoising_strength: Number($("genHrDenoising").value) || 0.35,
-  };
+  if (!item) return;
+  let target = item.galleryItem || null;
+  if (!target && item.params) {
+    // Epoch compare image: add it to the gallery so the hires result has a card to live in.
+    target = {
+      id: "gen_" + Date.now() + "_cmp",
+      dataUrl: item.dataUrl,
+      filename: item.filename || clientFallbackFilename(item.seed, false),
+      width: null,
+      height: null,
+      seed: item.seed,
+      isHires: false,
+      params: { ...item.params },
+      label: item.label || "Generated",
+      hiresBusy: false,
+    };
+    state.genGallery.unshift(target);
+  }
+  if (!target) return;
   closeLightbox();
   setWorkspaceMode("generate");
-  runForgeGenerate(hrPayload, "Applying Hires Fix");
+  applyHiresFixToGalleryItem(target);
 }
 
 function initLightboxAndPresets() {

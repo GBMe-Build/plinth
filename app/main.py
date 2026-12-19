@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import os
+import re
+import time
+from datetime import datetime
 import shutil
 import threading
 import uuid
@@ -11,7 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import Body, FastAPI, File, HTTPException, Response, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response as StarletteResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import (
@@ -1272,7 +1277,266 @@ async def api_forge_txt2img(payload: dict[str, Any] = Body(...)) -> Any:
 
     if isinstance(res, dict):
         res["parsed_info"] = info_obj
+    return save_generated_images(res, seeds_fallback=payload.get("seed"), hires=bool(_is_truthy(payload.get("enable_hr"))))
+
+
+# ---------------------------------------------------------------------------
+# Generated image gallery files (unique filenames so Save / Save As never collide)
+# ---------------------------------------------------------------------------
+
+GALLERY_FILENAME_RE = re.compile(r"^plinth_\d{8}-\d{6}_-?\d+(?:_hr)?_[a-z0-9]{4}\.png$")
+GALLERY_MAX_AGE_SECONDS = 7 * 24 * 3600
+
+
+def gallery_dir() -> Path:
+    from app.config import get_workspace_root
+
+    d = get_workspace_root() / "gallery"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def make_gallery_filename(seed: Any, hires: bool = False) -> str:
+    try:
+        seed_part = str(int(seed))
+    except (TypeError, ValueError):
+        seed_part = "0"
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    suffix = "_hr" if hires else ""
+    return f"plinth_{stamp}_{seed_part}{suffix}_{uuid.uuid4().hex[:4]}.png"
+
+
+def _decode_image_b64(b64: str) -> bytes:
+    if "," in b64 and b64.strip().startswith("data:"):
+        b64 = b64.split(",", 1)[1]
+    return base64.b64decode(b64)
+
+
+def _prune_gallery(directory: Path) -> None:
+    cutoff = time.time() - GALLERY_MAX_AGE_SECONDS
+    try:
+        for f in directory.glob("plinth_*.png"):
+            if f.is_file() and f.stat().st_mtime < cutoff:
+                f.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def save_generated_images(res: Any, seeds_fallback: Any = None, hires: bool = False) -> Any:
+    """Persist each returned image under a unique filename and attach gallery metadata."""
+    if not isinstance(res, dict) or not isinstance(res.get("images"), list):
+        return res
+    from PIL import Image
+
+    info = res.get("parsed_info") or {}
+    all_seeds = info.get("all_seeds") if isinstance(info.get("all_seeds"), list) else []
+    directory = gallery_dir()
+    _prune_gallery(directory)
+    gallery: list[dict[str, Any]] = []
+    for i, b64 in enumerate(res["images"]):
+        entry: dict[str, Any] = {"index": i}
+        try:
+            raw = _decode_image_b64(b64 if isinstance(b64, str) else "")
+            with Image.open(io.BytesIO(raw)) as im:
+                width, height = im.size
+                fmt = (im.format or "PNG").upper()
+            seed = all_seeds[i] if i < len(all_seeds) else info.get("seed", seeds_fallback)
+            filename = make_gallery_filename(seed, hires=hires)
+            while (directory / filename).exists():
+                filename = make_gallery_filename(seed, hires=hires)
+            (directory / filename).write_bytes(raw)
+            entry.update(
+                {
+                    "filename": filename,
+                    "url": f"/api/forge/gallery/{filename}",
+                    "width": width,
+                    "height": height,
+                    "format": fmt,
+                    "seed": seed,
+                }
+            )
+        except Exception:
+            entry.update({"filename": None, "url": None})
+        gallery.append(entry)
+    res["gallery"] = gallery
     return res
+
+
+@app.get("/api/forge/gallery/{filename}")
+def api_forge_gallery_image(filename: str, download: bool = False) -> Any:
+    """Serve a generated image from the gallery folder with its unique filename."""
+    if not GALLERY_FILENAME_RE.match(filename):
+        raise HTTPException(status_code=404, detail="Image not found.")
+    path = gallery_dir() / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Image not found.")
+    disposition = "attachment" if download else "inline"
+    return FileResponse(
+        path,
+        media_type="image/png",
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{filename}"',
+            "Cache-Control": "no-cache",
+        },
+    )
+
+
+def _attach_parsed_info(res: Any) -> Any:
+    """Enrich a Forge txt2img/img2img response with parsed info/seeds."""
+    info_obj: dict[str, Any] = {}
+    raw_info = res.get("info") if isinstance(res, dict) else None
+    if isinstance(raw_info, str):
+        try:
+            info_obj = json.loads(raw_info)
+        except ValueError:
+            info_obj = {}
+    elif isinstance(raw_info, dict):
+        info_obj = raw_info
+    if isinstance(res, dict):
+        res["parsed_info"] = info_obj
+    return res
+
+
+def round_to_8(value: float) -> int:
+    """Round to the nearest multiple of 8 (minimum 8), matching Forge's sRound."""
+    import math
+
+    return max(8, int(math.floor(float(value) / 8.0 + 0.5)) * 8)
+
+
+def hires_target_size(width: int, height: int, scale: float) -> tuple[int, int]:
+    return round_to_8(width * scale), round_to_8(height * scale)
+
+
+_PIXEL_UPSCALE_SKIP = {"", "none", "latent"}
+
+
+def build_post_hires_img2img_payload(body: dict[str, Any]) -> tuple[dict[str, Any], int, int]:
+    """Build a Forge img2img request that refines an already-generated image at the hires target size.
+
+    Only the hires steps are run (steps = hr_second_pass_steps), using the image's own
+    prompt / negative / sampler / scheduler / cfg / seed / overrides.
+    """
+    image = body.get("image") or body.get("init_image")
+    if not isinstance(image, str) or not image.strip():
+        raise HTTPException(status_code=400, detail="Apply Hires Fix needs the generated image.")
+    if "," in image and image.strip().startswith("data:"):
+        image = image.split(",", 1)[1]
+
+    params = dict(body.get("params") or {})
+    try:
+        src_w = int(body.get("width") or params.get("width") or 0)
+        src_h = int(body.get("height") or params.get("height") or 0)
+    except (TypeError, ValueError):
+        src_w = src_h = 0
+    if src_w <= 0 or src_h <= 0:
+        raise HTTPException(status_code=400, detail="Apply Hires Fix needs the image's current width and height.")
+
+    def _num(key_body: str, key_param: str, default: float) -> float:
+        for src, key in ((body, key_body), (params, key_param)):
+            val = src.get(key)
+            if val is not None and str(val).strip() != "":
+                try:
+                    return float(val)
+                except (TypeError, ValueError):
+                    pass
+        return default
+
+    scale = _num("hr_scale", "hr_scale", 1.5)
+    if scale <= 1.0:
+        raise HTTPException(status_code=400, detail="Hires upscale factor must be greater than 1.0 to enlarge the image.")
+    hr_steps = int(_num("hr_second_pass_steps", "hr_second_pass_steps", 12))
+    if hr_steps <= 0:
+        hr_steps = int(params.get("steps") or 12)
+    denoise = _num("denoising_strength", "denoising_strength", 0.35)
+    denoise = min(1.0, max(0.01, denoise))
+
+    target_w, target_h = hires_target_size(src_w, src_h, scale)
+
+    payload: dict[str, Any] = {
+        "init_images": [image],
+        "resize_mode": 0,
+        "prompt": params.get("prompt", ""),
+        "negative_prompt": params.get("negative_prompt", ""),
+        "sampler_name": params.get("sampler_name") or "Euler a",
+        "scheduler": params.get("scheduler") or "Automatic",
+        "width": target_w,
+        "height": target_h,
+        "steps": max(1, hr_steps),
+        "cfg_scale": params.get("cfg_scale", 6.5),
+        "denoising_strength": denoise,
+        "batch_size": 1,
+        "n_iter": 1,
+        "seed": body.get("seed", params.get("seed", -1)),
+    }
+    if params.get("distilled_cfg_scale") is not None:
+        payload["distilled_cfg_scale"] = params["distilled_cfg_scale"]
+    if params.get("override_settings"):
+        payload["override_settings"] = dict(params["override_settings"])
+        payload["override_settings_restore_afterwards"] = True
+    payload = normalize_txt2img_overrides(payload)
+    # img2img never uses hires fields
+    for key in ("enable_hr", "hr_upscaler", "hr_scale", "hr_second_pass_steps", "hr_additional_modules"):
+        payload.pop(key, None)
+    return payload, target_w, target_h
+
+
+async def _upscale_with_forge_upscaler(image_b64: str, upscaler: str, target_w: int, target_h: int) -> str:
+    """Use Forge Extras to upscale with a named upscaler (e.g. 4x-UltraSharp) to the exact target size."""
+    res = await forge_request(
+        "POST",
+        "/sdapi/v1/extra-single-image",
+        json_body={
+            "image": image_b64,
+            "resize_mode": 1,
+            "upscaling_resize_w": target_w,
+            "upscaling_resize_h": target_h,
+            "upscaler_1": upscaler,
+            "upscaler_2": "None",
+        },
+        timeout=300.0,
+    )
+    out = res.get("image") if isinstance(res, dict) else None
+    if not isinstance(out, str) or not out:
+        raise ForgeOfflineError("Forge Neo did not return an upscaled image.", status_code=502)
+    return out
+
+
+@app.post("/api/forge/hires-fix")
+async def api_forge_post_hires_fix(body: dict[str, Any] = Body(...)) -> Any:
+    """Apply Hires Fix to an already generated image (img2img at the hires target size, hires steps only)."""
+    payload, target_w, target_h = build_post_hires_img2img_payload(body)
+    upscaler = str(body.get("hr_upscaler") or (body.get("params") or {}).get("hr_upscaler") or "None").strip()
+    upscaled_first = False
+    if upscaler.lower() not in _PIXEL_UPSCALE_SKIP and not upscaler.lower().startswith("latent"):
+        try:
+            payload["init_images"] = [await _upscale_with_forge_upscaler(payload["init_images"][0], upscaler, target_w, target_h)]
+            upscaled_first = True
+        except ForgeOfflineError as exc:
+            if exc.status_code in (503, 504):
+                raise _handle_forge_error(exc) from exc
+            # Upscaler unavailable: fall back to img2img's own resize (Lanczos) to the target size.
+            upscaled_first = False
+    try:
+        res = await forge_request("POST", "/sdapi/v1/img2img", json_body=payload, timeout=300.0)
+    except ForgeOfflineError as exc:
+        raise _handle_forge_error(exc) from exc
+    res = _attach_parsed_info(res)
+    res = save_generated_images(res, seeds_fallback=payload.get("seed"), hires=True)
+    if isinstance(res, dict):
+        res["hires_target"] = {"width": target_w, "height": target_h}
+        res["hires_upscaler_used"] = upscaler if upscaled_first or upscaler.lower() in _PIXEL_UPSCALE_SKIP or upscaler.lower().startswith("latent") else "None"
+    return res
+
+
+@app.post("/api/forge/img2img")
+async def api_forge_img2img(payload: dict[str, Any] = Body(...)) -> Any:
+    payload = normalize_txt2img_overrides(payload)
+    try:
+        res = await forge_request("POST", "/sdapi/v1/img2img", json_body=payload, timeout=300.0)
+    except ForgeOfflineError as exc:
+        raise _handle_forge_error(exc) from exc
+    return save_generated_images(_attach_parsed_info(res), seeds_fallback=payload.get("seed"))
 
 
 @app.get("/api/forge/progress")

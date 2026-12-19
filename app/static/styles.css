@@ -1343,3 +1343,21 @@ body.lightbox-open { overflow: hidden; }
 }
 .lora-chip-weight-input::-webkit-outer-spin-button,
 .lora-chip-weight-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+
+/* Post-generation Hires Fix progress on a gallery card */
+.gen-card-hires-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  background: rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(2px);
+  text-align: center;
+}
+.gen-card-hires-overlay .progress-track { width: 80%; }
+.gen-card-hires-status { font-size: 13px; font-weight: 700; color: var(--primary); }
+.gen-card-badge.hires-done { background: rgba(16, 185, 129, 0.92); color: #fff; }
