@@ -973,6 +973,16 @@ def api_stop_training(slug: str) -> dict[str, Any]:
     return {"ok": True, "status": status}
 
 
+@app.get("/api/training/active")
+def api_active_training() -> dict[str, Any]:
+    """List training runs that are currently running/stopping so the UI can reattach after reload."""
+    active = training_runner.list_active()
+    for item in active:
+        project = project_store.load_project(item["slug"]) or {}
+        item["name"] = project.get("name") or item["slug"]
+    return {"active": active, "running": bool(active)}
+
+
 @app.get("/api/projects/{slug}/training/status")
 def api_training_status(slug: str) -> dict[str, Any]:
     _require_project(slug)
@@ -1181,6 +1191,12 @@ async def api_forge_set_options(body: ForgeOptionsRequest) -> Any:
         raise _handle_forge_error(exc) from exc
 
 
+def _is_truthy(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
 def normalize_txt2img_overrides(payload: dict[str, Any]) -> dict[str, Any]:
     """Clean Plinth Generate overrides before forwarding to Forge Neo txt2img.
 
@@ -1204,6 +1220,23 @@ def normalize_txt2img_overrides(payload: dict[str, Any]) -> dict[str, Any]:
     vae = overrides.get("sd_vae")
     if vae is None or str(vae).strip() == "" or str(vae).strip().lower() == "automatic":
         overrides.pop("sd_vae", None)
+
+    # Forge Neo crashes in the Hires Fix pass ("'NoneType' object is not iterable") when
+    # enable_hr is true and hr_additional_modules is missing/None. "Use same choices" keeps
+    # the currently loaded VAE/TE modules for the hires pass ([] would unload them).
+    if _is_truthy(body.get("enable_hr")):
+        mods = body.get("hr_additional_modules")
+        if isinstance(mods, str):
+            mods = [mods] if mods.strip() else []
+        if not isinstance(mods, list) or not [m for m in mods if str(m).strip()]:
+            body["hr_additional_modules"] = ["Use same choices"]
+        else:
+            body["hr_additional_modules"] = [str(m) for m in mods]
+    elif body.get("hr_additional_modules", "__missing__") is None:
+        body.pop("hr_additional_modules", None)
+
+    if "hr_upscaler" in body and (body["hr_upscaler"] is None or str(body["hr_upscaler"]).strip() == ""):
+        body["hr_upscaler"] = "None"
 
     preset = str(body.pop("model_preset", "") or "").lower()
     if preset and preset != "flux":

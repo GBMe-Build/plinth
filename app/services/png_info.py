@@ -118,6 +118,9 @@ def parse_a1111_parameters(raw_text: str) -> dict[str, Any]:
         "hr_second_pass_steps": None,
         "denoising_strength": None,
         "clip_skip": None,
+        "vae": None,
+        "vae_hash": None,
+        "lora_hashes": {},
         "extra": {},
         "raw_parameters": text,
     }
@@ -171,12 +174,31 @@ def parse_a1111_parameters(raw_text: str) -> dict[str, Any]:
     result["model"] = kv.get("Model") or None
     result["model_hash"] = kv.get("Model hash") or None
     result["clip_skip"] = _parse_int(kv.get("Clip skip"))
+    result["vae"] = kv.get("VAE") or None
+    result["vae_hash"] = kv.get("VAE hash") or None
 
     size_str = kv.get("Size", "")
     size_m = re.match(r"^(\d+)\s*[xX×]\s*(\d+)$", size_str.strip())
     if size_m:
         result["width"] = int(size_m.group(1))
         result["height"] = int(size_m.group(2))
+
+    # LoRAs recorded only in "Lora hashes: name: hash, name2: hash" (no <lora:> tags in prompt)
+    lora_hashes: dict[str, str] = {}
+    raw_hashes = kv.get("Lora hashes") or ""
+    if raw_hashes:
+        for part in raw_hashes.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if ":" in part:
+                lname, lhash = part.rsplit(":", 1)
+                lora_hashes[lname.strip()] = lhash.strip()
+            else:
+                lora_hashes[part] = ""
+    result["lora_hashes"] = lora_hashes
+    if not loras and lora_hashes:
+        result["loras"] = [{"name": n, "weight": 1.0} for n in lora_hashes]
 
     # Hires Fix parameters
     hr_upscaler = kv.get("Hires upscaler") or None
@@ -205,6 +227,9 @@ def parse_a1111_parameters(raw_text: str) -> dict[str, Any]:
         "Model",
         "Model hash",
         "Clip skip",
+        "VAE",
+        "VAE hash",
+        "Lora hashes",
         "Hires upscaler",
         "Hires upscale",
         "Hires steps",

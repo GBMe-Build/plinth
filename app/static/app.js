@@ -40,6 +40,10 @@ const state = {
   lightbox: null,
   // PNG Info state
   pngInfoData: null,
+  // Active training reattach
+  activeTraining: [],
+  trainingIndicatorTimer: null,
+  bootReattachDone: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -97,6 +101,10 @@ function setWorkspaceMode(mode) {
     refreshForgeState();
     refreshCompareProjects();
   }
+  if (mode === "trainer") {
+    reattachTrainingOnTrainerOpen();
+  }
+  rememberUiLocation();
 }
 
 function goToStep(stepNum) {
@@ -107,6 +115,7 @@ function goToStep(stepNum) {
   });
   const panel = $("step-" + stepNum);
   if (panel) panel.classList.add("active");
+  rememberUiLocation();
 
   if (stepNum === 2) {
     renderGuideAndReadiness();
@@ -146,6 +155,7 @@ async function init() {
 
   await refreshLocalModels();
   await refreshProjectsList();
+  await restoreUiAfterReload();
 }
 
 function updateCivitaiBadge(hasKey) {
@@ -219,6 +229,8 @@ async function loadProject(slug) {
     state.project = null;
     state.selectedImageId = null;
     state.selectedCaptionId = null;
+    clearTimeout(state.trainPollTimer);
+    rememberUiLocation();
     return;
   }
   const data = await api("/api/projects/" + encodeURIComponent(slug));
@@ -255,6 +267,126 @@ async function loadProject(slug) {
   renderCropper();
   renderCaptionGallery();
   renderCaptionInspector();
+  rememberUiLocation();
+}
+
+/* ========================================================================
+   ACTIVE TRAINING REATTACH (tab switches + page reload)
+   ======================================================================== */
+
+const UI_LOCATION_KEY = "plinthUiLocation";
+
+function readUiLocation() {
+  try {
+    return JSON.parse(localStorage.getItem(UI_LOCATION_KEY) || "{}") || {};
+  } catch {
+    return {};
+  }
+}
+
+function rememberUiLocation() {
+  if (!state.bootReattachDone) return; // don't overwrite saved location during boot
+  try {
+    localStorage.setItem(
+      UI_LOCATION_KEY,
+      JSON.stringify({
+        mode: state.mode,
+        step: state.step,
+        project: state.project ? state.project.slug : "",
+      })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function setTrainingIndicator(active) {
+  state.activeTraining = Array.isArray(active) ? active : [];
+  const pill = $("trainingIndicatorPill");
+  if (!pill) return;
+  const first = state.activeTraining[0];
+  pill.classList.toggle("hidden", !first);
+  if (first) {
+    pill.dataset.slug = first.slug;
+    const label = $("trainingIndicatorLabel");
+    if (label) label.textContent = first.status === "stopping" ? "Stopping…" : "Training…";
+    pill.title = (first.name || first.slug) + " is training — click to open LoRA Trainer";
+  }
+}
+
+async function refreshTrainingIndicator() {
+  try {
+    const res = await api("/api/training/active");
+    setTrainingIndicator(res.active || []);
+  } catch {
+    // backend briefly unavailable — keep the last known indicator state
+  }
+  return state.activeTraining;
+}
+
+function startTrainingIndicatorWatch() {
+  clearTimeout(state.trainingIndicatorTimer);
+  const tick = async () => {
+    await refreshTrainingIndicator();
+    state.trainingIndicatorTimer = setTimeout(tick, 5000);
+  };
+  state.trainingIndicatorTimer = setTimeout(tick, 5000);
+}
+
+async function openTrainingProject(slug, step) {
+  if (!state.project || state.project.slug !== slug) {
+    await loadProject(slug);
+    await refreshProjectsList();
+    if ($("projectSwitcher")) $("projectSwitcher").value = slug;
+  }
+  goToStep(step);
+}
+
+async function reattachTrainingOnTrainerOpen() {
+  const active = await refreshTrainingIndicator();
+  const running = active[0];
+  if (running && (!state.project || !active.some((a) => a.slug === state.project.slug))) {
+    // No project open (e.g. after reload) or a different project is open: attach to the running run.
+    try {
+      await openTrainingProject(running.slug, 4);
+      return;
+    } catch (err) {
+      console.warn("Could not reattach to running training:", err);
+    }
+  }
+  if (state.project && state.step === 4) {
+    await pollTrainingStatus(true);
+  } else if (running && state.project && running.slug === state.project.slug) {
+    goToStep(4);
+  }
+}
+
+async function restoreUiAfterReload() {
+  const saved = readUiLocation();
+  const active = await refreshTrainingIndicator();
+  const running = active[0];
+  try {
+    if (saved.project && state.projects.some((p) => p.slug === saved.project)) {
+      await loadProject(saved.project);
+      if ($("projectSwitcher")) $("projectSwitcher").value = saved.project;
+    }
+    if (running && (!state.project || (saved.mode === "trainer" && !active.some((a) => a.slug === state.project.slug)))) {
+      await openTrainingProject(running.slug, 4);
+    } else if (saved.project && state.project && saved.step) {
+      goToStep(Number(saved.step) || 1);
+    }
+    if (running && state.project && running.slug === state.project.slug && saved.mode === "trainer") {
+      goToStep(4);
+    }
+    if (saved.mode && ["generate", "trainer", "png-info"].includes(saved.mode)) {
+      setWorkspaceMode(saved.mode);
+    }
+  } catch (err) {
+    console.warn("Could not restore previous view:", err);
+  }
+  state.bootReattachDone = true;
+  rememberUiLocation();
+  startTrainingIndicatorWatch();
 }
 
 /* ========================================================================
@@ -1365,7 +1497,7 @@ async function refreshTrainingView() {
     renderTrainingPlan(state.plan);
 
     loadSamplePromptsIntoCards(state.project.sample_prompts || []);
-    await pollTrainingStatus(false);
+    await pollTrainingStatus(true);
   } catch (err) {
     console.warn(err);
   }
@@ -1419,6 +1551,7 @@ function readAdvancedOverrides() {
 
 async function pollTrainingStatus(keepPolling = true) {
   if (!state.project) return;
+  const polledSlug = state.project.slug;
   clearTimeout(state.trainPollTimer);
   try {
     const st = await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/training/status");
@@ -1477,10 +1610,21 @@ async function pollTrainingStatus(keepPolling = true) {
     updateTrainingLogOutput(st.logs && st.logs.length ? st.logs.join("\n") : "No training output yet.");
 
     if (keepPolling && running) {
-      state.trainPollTimer = setTimeout(() => pollTrainingStatus(true), 2000);
+      state.trainPollTimer = setTimeout(() => {
+        // Don't keep polling a project the user has since switched away from.
+        if (state.project && state.project.slug === polledSlug) pollTrainingStatus(true);
+      }, 2000);
+    }
+    if (!running && state.activeTraining.some((a) => a.slug === polledSlug)) {
+      refreshTrainingIndicator();
+    } else if (running) {
+      setTrainingIndicator([{ slug: polledSlug, name: (state.project && state.project.name) || polledSlug, status: st.status }]);
     }
   } catch (err) {
     console.warn("Training poll error:", err);
+    if (keepPolling && state.project && state.project.slug === polledSlug) {
+      state.trainPollTimer = setTimeout(() => pollTrainingStatus(true), 4000);
+    }
   }
 }
 
@@ -2119,12 +2263,10 @@ async function loadForgeCatalogs(currentModel) {
   }
 
   if (upscalersRes.status === "fulfilled" && Array.isArray(upscalersRes.value)) {
-    const upscalers = upscalersRes.value
-      .filter((u) => u.name && u.name !== "None")
-      .map((u) => ({ value: u.name, label: u.name }));
-    if (upscalers.length) {
-      populateSelectOptions($("genHrUpscaler"), upscalers, $("genHrUpscaler").value || "Latent");
-    }
+    const names = upscalersRes.value.map((u) => u && u.name).filter((n) => n && n !== "None");
+    const upscalers = ["None", ...names].map((n) => ({ value: n, label: n }));
+    populateSelectOptions($("genHrUpscaler"), upscalers, $("genHrUpscaler").value || "None");
+    if (!$("genHrUpscaler").value) $("genHrUpscaler").value = "None";
   }
 }
 
@@ -2149,13 +2291,66 @@ function renderActiveLoraChips() {
     slider.step = "0.05";
     slider.value = String(lora.weight);
 
-    const readout = document.createElement("span");
-    readout.className = "lora-chip-weight";
-    readout.textContent = Number(lora.weight).toFixed(2);
+    const weightInput = document.createElement("input");
+    weightInput.type = "number";
+    weightInput.className = "lora-chip-weight-input";
+    weightInput.step = "0.05";
+    weightInput.inputMode = "decimal";
+    weightInput.value = Number(lora.weight).toFixed(2);
+    weightInput.title = "LoRA weight — type a value (e.g. 0.75, -0.5, 1.25)";
+    weightInput.setAttribute("aria-label", "Weight for " + lora.name);
+
+    const sliderMin = Math.min(-2, Number(lora.weight) || 0);
+    const sliderMax = Math.max(2, Number(lora.weight) || 0);
+    slider.min = String(sliderMin);
+    slider.max = String(sliderMax);
+    slider.value = String(lora.weight);
+
+    const syncSliderTo = (n) => {
+      if (n < Number(slider.min)) slider.min = String(n);
+      if (n > Number(slider.max)) slider.max = String(n);
+      slider.value = String(n);
+    };
 
     slider.oninput = (e) => {
       lora.weight = Number(e.target.value);
-      readout.textContent = lora.weight.toFixed(2);
+      weightInput.value = lora.weight.toFixed(2);
+    };
+
+    // While typing, update state + slider only when the text is a complete number,
+    // and never rewrite the input, so partial entries ("-", "0.", "1.2") aren't fought.
+    weightInput.oninput = () => {
+      const raw = weightInput.value.trim();
+      if (raw === "" || raw === "-" || raw === "." || raw === "-." || /[.]$/.test(raw)) return;
+      const n = Number(raw);
+      if (!Number.isFinite(n)) return;
+      lora.weight = n;
+      syncSliderTo(n);
+    };
+
+    const commitWeightInput = () => {
+      const raw = weightInput.value.trim();
+      let n = Number(raw);
+      if (raw === "" || !Number.isFinite(n)) n = Number(lora.weight);
+      if (!Number.isFinite(n)) n = 1;
+      n = Math.round(n * 1000) / 1000;
+      lora.weight = n;
+      syncSliderTo(n);
+      weightInput.value = n.toFixed(2);
+    };
+    weightInput.onblur = commitWeightInput;
+    weightInput.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        commitWeightInput();
+      }
+    };
+    weightInput.onchange = () => {
+      const n = Number(weightInput.value);
+      if (weightInput.value.trim() !== "" && Number.isFinite(n)) {
+        lora.weight = n;
+        syncSliderTo(n);
+      }
     };
 
     const removeBtn = document.createElement("button");
@@ -2170,7 +2365,7 @@ function renderActiveLoraChips() {
 
     row.appendChild(name);
     row.appendChild(slider);
-    row.appendChild(readout);
+    row.appendChild(weightInput);
     row.appendChild(removeBtn);
     wrap.appendChild(row);
   });
@@ -2204,12 +2399,14 @@ function readGeneratePayload(overrides = {}) {
     cfg_scale: Math.max(1, Number($("genCfg").value) || 4.5),
     batch_size: 1,
     n_iter: overrides.n_iter !== undefined ? overrides.n_iter : Math.max(1, Math.min(8, Number($("genBatchCount").value) || 1)),
-    seed: overrides.seed !== undefined ? overrides.seed : (Number($("genSeed").value) || -1),
+    seed: overrides.seed !== undefined ? overrides.seed : readSeedInput(),
     enable_hr: Boolean(enableHr),
-    hr_upscaler: $("genHrUpscaler").value || "Latent",
+    hr_upscaler: $("genHrUpscaler").value || "None",
     hr_scale: Number($("genHrScale").value) || 1.5,
     hr_second_pass_steps: Number($("genHrSteps").value) || 12,
     denoising_strength: Number($("genHrDenoising").value) || 0.35,
+    // Forge Neo requires a list here when enable_hr is true (None crashes the hires pass).
+    hr_additional_modules: ["Use same choices"],
     model_preset: state.genModelPreset || "sdxl",
   };
   if (state.genModelPreset === "flux" && $("genDistilledCfg")) {
@@ -2225,6 +2422,33 @@ function readGeneratePayload(overrides = {}) {
     payload.override_settings_restore_afterwards = true;
   }
   return payload;
+}
+
+function readSeedInput() {
+  const raw = String($("genSeed").value || "").trim();
+  if (raw === "") return -1;
+  const n = Math.trunc(Number(raw));
+  return Number.isFinite(n) ? n : -1;
+}
+
+function resolveUsedSeed(info, index, fallback) {
+  const candidates = [];
+  if (info && Array.isArray(info.all_seeds)) candidates.push(info.all_seeds[index], info.all_seeds[0]);
+  if (info) candidates.push(info.seed);
+  candidates.push(fallback);
+  for (const c of candidates) {
+    if (c === undefined || c === null || c === "") continue;
+    const n = Number(c);
+    if (Number.isFinite(n) && n >= 0) return Math.trunc(n);
+  }
+  return -1;
+}
+
+function flashSeedButton(btn) {
+  if (!btn) return;
+  btn.classList.add("flash");
+  clearTimeout(btn._flashTimer);
+  btn._flashTimer = setTimeout(() => btn.classList.remove("flash"), 900);
 }
 
 function startForgeProgressPolling() {
@@ -2276,8 +2500,8 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
     const allSeeds = Array.isArray(info.all_seeds) ? info.all_seeds : [];
 
     images.forEach((b64, i) => {
-      const usedSeed = allSeeds[i] !== undefined ? allSeeds[i] : (info.seed !== undefined ? info.seed : payload.seed);
-      state.genLastSeed = usedSeed;
+      const usedSeed = resolveUsedSeed(info, i, payload.seed);
+      if (usedSeed >= 0) state.genLastSeed = usedSeed;
       state.genGallery.unshift({
         id: "gen_" + Date.now() + "_" + i,
         dataUrl: b64.startsWith("data:") ? b64 : "data:image/png;base64," + b64,
@@ -2352,7 +2576,8 @@ function renderGenGallery() {
         ...item.params,
         n_iter: 1,
         enable_hr: true,
-        hr_upscaler: $("genHrUpscaler").value || "Latent",
+        hr_upscaler: $("genHrUpscaler").value || "None",
+        hr_additional_modules: ["Use same choices"],
         hr_scale: Number($("genHrScale").value) || 1.5,
         hr_second_pass_steps: Number($("genHrSteps").value) || 12,
         denoising_strength: Number($("genHrDenoising").value) || 0.35,
@@ -2583,78 +2808,210 @@ function renderPngInfoResult(res) {
   }
 }
 
-function sendPngInfoToGenerate() {
+function modelKeyOf(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/\\/g, "/")
+    .split("/")
+    .pop()
+    .replace(/\s*\[[0-9a-f]+\]\s*$/i, "")
+    .replace(/\.(safetensors|ckpt|pt|pth|bin)$/i, "")
+    .trim();
+}
+
+function findModelOption(selectEl, modelName) {
+  const want = modelKeyOf(modelName);
+  if (!selectEl || !want) return null;
+  const opts = Array.from(selectEl.options).filter((o) => o.value);
+  return (
+    opts.find((o) => modelKeyOf(o.value) === want || modelKeyOf(o.textContent) === want) ||
+    opts.find((o) => modelKeyOf(o.value).includes(want) || modelKeyOf(o.textContent).includes(want)) ||
+    null
+  );
+}
+
+function selectOptionCaseInsensitive(selectEl, value) {
+  if (!selectEl || value == null || String(value).trim() === "") return false;
+  const want = String(value).trim();
+  const opts = Array.from(selectEl.options);
+  const match =
+    opts.find((o) => o.value === want) ||
+    opts.find((o) => o.value.toLowerCase() === want.toLowerCase() || o.textContent.trim().toLowerCase() === want.toLowerCase());
+  if (match) {
+    selectEl.value = match.value;
+    return true;
+  }
+  const opt = document.createElement("option");
+  opt.value = want;
+  opt.textContent = want;
+  selectEl.appendChild(opt);
+  selectEl.value = want;
+  return true;
+}
+
+function inferModelPresetFromPngInfo(p, modelLabel) {
+  const name = String(modelLabel || p.model || "").toLowerCase();
+  if (/flux/.test(name)) return "flux";
+  if (/(sdxl|pony|xl[_\- ]|[_\- ]xl\b|illustrious|noob)/.test(name)) return "sdxl";
+  if (/(sd[_\- ]?1[._\-]?5|v1[_\- ]?5|1\.5)/.test(name)) return "sd15";
+  const w = Number(p.width) || 0;
+  const h = Number(p.height) || 0;
+  if (w && h && Math.max(w, h) <= 768) return "sd15";
+  return null;
+}
+
+function highlightModelPresetPill(presetId) {
+  if (!presetId || !MODEL_PRESETS[presetId]) return;
+  state.genModelPreset = presetId;
+  document.querySelectorAll("#genModelPresetPills .chip").forEach((c) => {
+    const on = c.dataset.preset === presetId;
+    c.classList.toggle("active", on);
+    c.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  const distilledWrap = $("genDistilledCfgWrap");
+  if (distilledWrap) distilledWrap.classList.toggle("hidden", presetId !== "flux");
+  try {
+    localStorage.setItem("plinthGenPreset", presetId);
+  } catch {
+    // ignore
+  }
+}
+
+function stripLoraTagsFromPrompt(text) {
+  return String(text || "")
+    .replace(/<lora:[^>]+>/gi, "")
+    .replace(/\s*,\s*,+/g, ", ")
+    .replace(/^[\s,]+|[\s,]+$/g, "")
+    .replace(/ {2,}/g, " ");
+}
+
+async function sendPngInfoToGenerate() {
   if (!state.pngInfoData || !state.pngInfoData.parsed) return;
   const p = state.pngInfoData.parsed;
+  const applied = [];
+  const missing = [];
 
-  $("genPrompt").value = p.prompt || p.full_prompt || "";
+  // If Forge catalogs have not loaded yet (e.g. Forge was still booting), try once more.
+  const modelSel = $("genModelSelect");
+  if (modelSel && Array.from(modelSel.options).filter((o) => o.value).length === 0) {
+    try {
+      await refreshForgeState();
+    } catch {
+      // ignore
+    }
+  }
+
+  // Prompts — LoRA tags are moved into the LoRA chips; readGeneratePayload re-adds them once.
+  const promptText = p.prompt != null && p.prompt !== "" ? p.prompt : stripLoraTagsFromPrompt(p.full_prompt || "");
+  $("genPrompt").value = stripLoraTagsFromPrompt(promptText);
   $("genNegPrompt").value = p.negative_prompt || "";
+  applied.push("prompt");
 
+  // Checkpoint
+  let modelLabel = "";
   if (p.model) {
-    const sel = $("genModelSelect");
-    const match = Array.from(sel.options).find(
-      (o) => o.value.toLowerCase().includes(p.model.toLowerCase()) || o.textContent.toLowerCase().includes(p.model.toLowerCase())
-    );
-    if (match) sel.value = match.value;
+    const match = findModelOption(modelSel, p.model);
+    if (match) {
+      modelLabel = match.textContent || match.value;
+      if (modelSel.value !== match.value) {
+        modelSel.value = match.value;
+        modelSel.dispatchEvent(new Event("change"));
+      }
+      applied.push("model " + p.model);
+    } else {
+      missing.push("model " + p.model + " (not found in Forge)");
+    }
   }
 
+  // LoRAs
   if (Array.isArray(p.loras)) {
-    state.genLoras = p.loras.map((l) => ({ name: l.name, weight: Number(l.weight) || 1.0 }));
+    state.genLoras = p.loras.map((l) => ({
+      name: l.name,
+      weight: Number.isFinite(Number(l.weight)) ? Number(l.weight) : 1.0,
+    }));
     renderActiveLoraChips();
+    if (state.genLoras.length) applied.push(state.genLoras.length + " LoRA" + (state.genLoras.length === 1 ? "" : "s"));
   }
 
-  if (p.sampler) {
-    const sel = $("genSamplerSelect");
-    if (!Array.from(sel.options).some((o) => o.value === p.sampler)) {
+  // VAE
+  if (p.vae && $("genVaeSelect")) {
+    const vaeSel = $("genVaeSelect");
+    const want = String(p.vae).trim();
+    const wantKey = modelKeyOf(want);
+    const match = Array.from(vaeSel.options).find(
+      (o) => o.value.toLowerCase() === want.toLowerCase() || modelKeyOf(o.value) === wantKey || modelKeyOf(o.textContent) === wantKey
+    );
+    if (match) {
+      vaeSel.value = match.value;
+    } else {
       const opt = document.createElement("option");
-      opt.value = p.sampler;
-      opt.textContent = p.sampler;
-      sel.appendChild(opt);
+      opt.value = want;
+      opt.textContent = want;
+      vaeSel.appendChild(opt);
+      vaeSel.value = want;
     }
-    sel.value = p.sampler;
+    applied.push("VAE " + want);
   }
 
-  if (p.scheduler) {
-    const sel = $("genSchedulerSelect");
-    if (!Array.from(sel.options).some((o) => o.value === p.scheduler)) {
-      const opt = document.createElement("option");
-      opt.value = p.scheduler;
-      opt.textContent = p.scheduler;
-      sel.appendChild(opt);
-    }
-    sel.value = p.scheduler;
+  // CLIP skip
+  if (p.clip_skip != null && $("genClipSkipSelect")) {
+    ensureSelectOption($("genClipSkipSelect"), String(p.clip_skip));
+    applied.push("CLIP skip " + p.clip_skip);
   }
 
+  // Sampler & scheduler (case-insensitive match against Forge's options first)
+  if (p.sampler && selectOptionCaseInsensitive($("genSamplerSelect"), p.sampler)) applied.push("sampler " + p.sampler);
+  if (p.scheduler && selectOptionCaseInsensitive($("genSchedulerSelect"), p.scheduler)) applied.push("scheduler " + p.scheduler);
+
+  // Model type pill (highlight only — never overwrite imported values)
+  const inferred = inferModelPresetFromPngInfo(p, modelLabel);
+  if (inferred) highlightModelPresetPill(inferred);
+
+  // Size + resolution pill
   if (p.width && p.height) {
     $("genWidth").value = String(p.width);
     $("genHeight").value = String(p.height);
     updateGenResPillHighlight(p.width, p.height);
+    applied.push(p.width + "×" + p.height);
   }
 
-  if (p.steps != null) $("genSteps").value = String(p.steps);
-  if (p.clip_skip != null && $("genClipSkipSelect")) {
-    ensureSelectOption($("genClipSkipSelect"), String(p.clip_skip));
+  if (p.steps != null) {
+    $("genSteps").value = String(p.steps);
+    applied.push(p.steps + " steps");
   }
-  if (p.cfg_scale != null) $("genCfg").value = String(p.cfg_scale);
-  if (p.seed != null) $("genSeed").value = String(p.seed);
+  if (p.cfg_scale != null) {
+    $("genCfg").value = String(p.cfg_scale);
+    applied.push("CFG " + p.cfg_scale);
+  }
+  if (p.seed != null) {
+    $("genSeed").value = String(p.seed);
+    applied.push("seed " + p.seed);
+  }
 
-  $("genEnableHr").checked = Boolean(p.enable_hr);
-  if (p.hr_upscaler) {
-    const sel = $("genHrUpscaler");
-    if (!Array.from(sel.options).some((o) => o.value === p.hr_upscaler)) {
-      const opt = document.createElement("option");
-      opt.value = p.hr_upscaler;
-      opt.textContent = p.hr_upscaler;
-      sel.appendChild(opt);
-    }
-    sel.value = p.hr_upscaler;
+  // Hires Fix — check the box and make sure the settings are visible
+  const hrOn = Boolean(p.enable_hr);
+  $("genEnableHr").checked = hrOn;
+  const hrFields = $("genHrFields");
+  if (hrFields) {
+    hrFields.classList.remove("hidden");
+    hrFields.classList.toggle("disabled-panel", !hrOn);
+    const details = hrFields.closest("details");
+    if (details && hrOn) details.open = true;
   }
-  if (p.hr_scale != null) $("genHrScale").value = String(p.hr_scale);
-  if (p.hr_second_pass_steps != null) $("genHrSteps").value = String(p.hr_second_pass_steps);
-  if (p.denoising_strength != null) $("genHrDenoising").value = String(p.denoising_strength);
+  if (hrOn) {
+    selectOptionCaseInsensitive($("genHrUpscaler"), p.hr_upscaler || "None");
+    if (p.hr_scale != null) $("genHrScale").value = String(p.hr_scale);
+    if (p.hr_second_pass_steps != null) $("genHrSteps").value = String(p.hr_second_pass_steps);
+    if (p.denoising_strength != null) $("genHrDenoising").value = String(p.denoising_strength);
+    applied.push("Hires Fix (" + ($("genHrUpscaler").value || "None") + ")");
+  } else if (p.denoising_strength != null && p.hr_scale == null) {
+    // img2img-style denoise without hires: leave Hires Fix off
+  }
 
   setWorkspaceMode("generate");
-  showToast("Copied PNG Info settings to Generate!");
+  let msg = "Imported to Generate: " + applied.join(", ") + ".";
+  if (missing.length) msg += " Not applied: " + missing.join(", ") + ".";
+  showToast(msg, 6000);
 }
 
 function updateGenResPillHighlight(w, h) {
@@ -2668,6 +3025,20 @@ function wirePlinthEvents() {
   document.querySelectorAll(".nav-mode-btn").forEach((btn) => {
     btn.onclick = () => setWorkspaceMode(btn.dataset.mode);
   });
+  if ($("trainingIndicatorPill")) {
+    $("trainingIndicatorPill").onclick = async () => {
+      const slug = $("trainingIndicatorPill").dataset.slug || (state.activeTraining[0] && state.activeTraining[0].slug);
+      if (slug) {
+        try {
+          await openTrainingProject(slug, 4);
+        } catch (err) {
+          showToast("Could not open training project: " + err.message);
+        }
+      }
+      setWorkspaceMode("trainer");
+      if (state.project) goToStep(4);
+    };
+  }
 
   // Step 2: Auto-Match Orientations & Keep Full Resolution toggle
   if ($("autoMatchOrientationsBtn")) {
@@ -2774,14 +3145,27 @@ function wirePlinthEvents() {
     }
   });
 
-  if ($("genRandomSeedBtn")) $("genRandomSeedBtn").onclick = () => { $("genSeed").value = "-1"; };
+  if ($("genRandomSeedBtn")) {
+    $("genRandomSeedBtn").onclick = () => {
+      $("genSeed").value = "-1";
+      flashSeedButton($("genRandomSeedBtn"));
+      showToast("Seed set to -1 — a new random seed is used on every Generate.");
+    };
+  }
   if ($("genReuseSeedBtn")) {
     $("genReuseSeedBtn").onclick = () => {
-      if (state.genLastSeed >= 0) {
-        $("genSeed").value = String(state.genLastSeed);
-        showToast("Reusing last seed: " + state.genLastSeed);
+      let last = Number(state.genLastSeed);
+      if (!(last >= 0) && state.genGallery.length) {
+        const g = state.genGallery.find((it) => Number(it.seed) >= 0);
+        if (g) last = Number(g.seed);
+      }
+      if (last >= 0) {
+        $("genSeed").value = String(last);
+        state.genLastSeed = last;
+        flashSeedButton($("genReuseSeedBtn"));
+        showToast("Reusing last seed: " + last);
       } else {
-        showToast("Generate an image first to reuse its seed.");
+        showToast("No previous seed yet — generate an image first to reuse its seed.");
       }
     };
   }
@@ -2873,7 +3257,9 @@ function applyModelPreset(presetId, announce = true) {
   const preset = MODEL_PRESETS[presetId] || MODEL_PRESETS.sdxl;
   state.genModelPreset = MODEL_PRESETS[presetId] ? presetId : "sdxl";
   document.querySelectorAll("#genModelPresetPills .chip").forEach((c) => {
-    c.classList.toggle("active", c.dataset.preset === state.genModelPreset);
+    const on = c.dataset.preset === state.genModelPreset;
+    c.classList.toggle("active", on);
+    c.setAttribute("aria-pressed", on ? "true" : "false");
   });
   $("genWidth").value = String(preset.width);
   $("genHeight").value = String(preset.height);
@@ -3009,7 +3395,8 @@ function applyLightboxHiresFix() {
     ...item.params,
     n_iter: 1,
     enable_hr: true,
-    hr_upscaler: $("genHrUpscaler").value || "Latent",
+    hr_upscaler: $("genHrUpscaler").value || "None",
+    hr_additional_modules: ["Use same choices"],
     hr_scale: Number($("genHrScale").value) || 1.5,
     hr_second_pass_steps: Number($("genHrSteps").value) || 12,
     denoising_strength: Number($("genHrDenoising").value) || 0.35,

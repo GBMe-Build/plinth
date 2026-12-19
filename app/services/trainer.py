@@ -182,6 +182,32 @@ class TrainingRunner:
         state["kohya_env"] = detect_kohya_environment()
         return state
 
+    def list_active(self) -> list[dict[str, Any]]:
+        """Return summaries of training runs that are still running or stopping."""
+        active: list[dict[str, Any]] = []
+        with self._lock:
+            for slug, st in self._states.items():
+                status = st.get("status")
+                if status not in ("running", "stopping"):
+                    continue
+                proc = self._procs.get(slug)
+                if proc is not None and proc.poll() is not None:
+                    # Process already exited; monitor thread will finalize status shortly.
+                    continue
+                active.append(
+                    {
+                        "slug": slug,
+                        "status": status,
+                        "current_step": st.get("current_step", 0),
+                        "total_steps": st.get("total_steps", 0),
+                        "current_epoch": st.get("current_epoch", 0),
+                        "total_epochs": st.get("total_epochs", 0),
+                        "percent": st.get("percent", 0.0),
+                        "started_at": st.get("started_at"),
+                    }
+                )
+        return active
+
     def start_training(
         self,
         slug: str,

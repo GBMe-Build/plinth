@@ -167,9 +167,10 @@ body {
 
 /* Layout */
 .container {
-  max-width: 1340px;
-  margin: 0 auto;
-  padding: 24px 24px 64px;
+  max-width: none;
+  width: 100%;
+  margin: 0;
+  padding: 20px 20px 64px;
 }
 
 .step-panel { display: none; }
@@ -731,7 +732,8 @@ input:focus, select:focus, textarea:focus {
 }
 
 .trainer-subbar-inner {
-  max-width: 1340px;
+  max-width: none;
+  width: 100%;
   margin: 0 auto;
   display: flex;
   align-items: center;
@@ -799,7 +801,7 @@ input:focus, select:focus, textarea:focus {
    ======================================================================== */
 .gen-layout {
   display: grid;
-  grid-template-columns: minmax(380px, 460px) 1fr;
+  grid-template-columns: minmax(400px, 520px) minmax(0, 1fr);
   gap: 18px;
   align-items: start;
 }
@@ -1255,3 +1257,89 @@ body.lightbox-open { overflow: hidden; }
 @media (max-width: 720px) {
   .sample-prompt-options { grid-template-columns: 1fr 1fr; }
 }
+
+/* ========================================================================
+   Wider workspace + UI fixes (model type highlight, seed box, training pill,
+   editable LoRA weight)
+   ======================================================================== */
+@media (min-width: 1800px) {
+  .gen-layout { grid-template-columns: minmax(440px, 560px) minmax(0, 1fr); }
+}
+@media (max-width: 720px) {
+  .container { padding: 16px 16px 48px; }
+  .topbar, .trainer-subbar { padding-left: 16px; padding-right: 16px; }
+}
+
+/* Model Type preset pills: clearly show which preset is selected */
+#genModelPresetPills .chip.active,
+#genModelPresetPills .chip.active:hover {
+  background: var(--text);
+  border-color: var(--text);
+  color: #fff;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.22);
+}
+#genModelPresetPills .chip:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+/* Seed: put Seed on its own full-width row so -1 or 10-12 digit seeds are never clipped */
+.form-row-4 .seed-field { grid-column: 1 / -1; }
+.seed-input-wrap { gap: 6px; }
+.seed-input-wrap input#genSeed {
+  flex: 1 1 auto;
+  min-width: 16ch;
+  width: auto;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+.seed-input-wrap input#genSeed::-webkit-outer-spin-button,
+.seed-input-wrap input#genSeed::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.seed-btn { flex: 0 0 auto; min-width: 34px; font-size: 15px; }
+.seed-btn.flash { background: var(--primary-soft); color: var(--primary); }
+
+/* Top-bar "Training…" indicator */
+.training-indicator-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(37, 99, 235, 0.35);
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.training-indicator-pill.hidden { display: none; }
+.training-indicator-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--primary);
+  animation: trainingPulse 1.4s ease-in-out infinite;
+}
+@keyframes trainingPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.8); }
+}
+
+/* Editable LoRA weight input beside the slider */
+.lora-chip-weight-input {
+  width: 62px;
+  flex: 0 0 62px;
+  padding: 4px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 700;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+.lora-chip-weight-input::-webkit-outer-spin-button,
+.lora-chip-weight-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }

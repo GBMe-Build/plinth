@@ -31,6 +31,10 @@
       <button type="button" class="nav-mode-btn active" data-mode="generate">Generate</button>
       <button type="button" class="nav-mode-btn" data-mode="trainer">LoRA Trainer</button>
       <button type="button" class="nav-mode-btn" data-mode="png-info">PNG Info</button>
+      <button type="button" id="trainingIndicatorPill" class="training-indicator-pill hidden" title="Training is running — open LoRA Trainer">
+        <span class="training-indicator-dot" aria-hidden="true"></span>
+        <span id="trainingIndicatorLabel">Training…</span>
+      </button>
     </nav>
 
     <!-- Right Utilities: Open Forge Neo + GPU Status Pill -->
@@ -89,9 +93,9 @@
         <div class="gen-preset-group" role="group" aria-label="Model Type preset">
           <span class="gen-top-label">Model Type</span>
           <div class="preset-chips" id="genModelPresetPills">
-            <button type="button" class="chip active" data-preset="sdxl">SDXL / Pony</button>
-            <button type="button" class="chip" data-preset="sd15">SD 1.5</button>
-            <button type="button" class="chip" data-preset="flux">Flux</button>
+            <button type="button" class="chip active" data-preset="sdxl" aria-pressed="true">SDXL / Pony</button>
+            <button type="button" class="chip" data-preset="sd15" aria-pressed="false">SD 1.5</button>
+            <button type="button" class="chip" data-preset="flux" aria-pressed="false">Flux</button>
           </div>
         </div>
         <div class="gen-top-actions">
@@ -235,12 +239,12 @@
                 <span>Batch</span>
                 <input type="number" id="genBatchCount" value="1" min="1" max="8" />
               </label>
-              <label class="field compact">
+              <label class="field compact seed-field">
                 <span>Seed</span>
                 <div class="seed-input-wrap">
-                  <input type="number" id="genSeed" value="-1" />
-                  <button type="button" class="btn ghost sm icon-only" id="genRandomSeedBtn" title="Random seed (-1)">🎲</button>
-                  <button type="button" class="btn ghost sm icon-only" id="genReuseSeedBtn" title="Reuse last generated seed">♻</button>
+                  <input type="number" id="genSeed" value="-1" step="1" inputmode="numeric" title="Seed (-1 = random each time)" />
+                  <button type="button" class="btn ghost sm icon-only seed-btn" id="genRandomSeedBtn" title="Random seed: sets Seed to -1 (new random seed every Generate)" aria-label="Random seed (-1)">🎲</button>
+                  <button type="button" class="btn ghost sm icon-only seed-btn" id="genReuseSeedBtn" title="Reuse the seed of the last generated image" aria-label="Reuse last generated seed">♻</button>
                 </div>
               </label>
             </div>
@@ -268,6 +272,7 @@
                 <label class="field compact">
                   <span>Upscaler</span>
                   <select id="genHrUpscaler">
+                    <option value="None" selected>None</option>
                     <option value="Latent">Latent</option>
                     <option value="4x-UltraSharp">4x-UltraSharp</option>
                     <option value="R-ESRGAN 4x+">R-ESRGAN 4x+</option>
