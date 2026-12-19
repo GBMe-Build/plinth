@@ -1201,3 +1201,57 @@ body.lightbox-open { overflow: hidden; }
 .lightbox-counter { opacity: 0.7; white-space: nowrap; }
 .lightbox-actions { display: flex; gap: 8px; }
 .lightbox-actions .btn.ghost { color: #f2f2f2; }
+
+/* Step 4 — Structured Per-Epoch Preview Prompt cards (Alabaster Gallery) */
+.sample-prompt-cards { display: flex; flex-direction: column; gap: 12px; }
+.sample-prompt-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.sample-prompt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.sample-prompt-index { font-size: 12px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+.sample-prompt-remove {
+  width: 28px; height: 28px; border-radius: 50%;
+  border: 1px solid var(--border-strong); background: var(--surface);
+  color: var(--muted); font-size: 17px; line-height: 1; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.sample-prompt-remove:hover { color: var(--danger); border-color: var(--danger); background: #FEF2F2; }
+.sample-prompt-card textarea { resize: vertical; min-height: 56px; }
+.sample-neg { border-top: 1px dashed var(--border-strong); padding-top: 8px; }
+.sample-neg > summary {
+  cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--muted);
+  list-style: none; display: flex; align-items: center; gap: 6px;
+}
+.sample-neg > summary::-webkit-details-marker { display: none; }
+.sample-neg > summary::before { content: "▸"; font-size: 11px; transition: transform 0.15s; }
+.sample-neg[open] > summary::before { transform: rotate(90deg); }
+.sample-neg > summary .sample-neg-preview {
+  font-weight: 400; color: var(--muted); opacity: 0.85;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 60%;
+}
+.sample-neg[open] > summary .sample-neg-preview { display: none; }
+.sample-neg textarea { margin-top: 6px; min-height: 44px; }
+.sample-prompt-options {
+  display: grid;
+  grid-template-columns: minmax(190px, 1.6fr) repeat(3, minmax(80px, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+.sample-prompt-options .field > span { font-size: 12px; color: var(--muted); }
+.sample-custom-res { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.sample-custom-res.hidden { display: none; }
+.sample-custom-res span { color: var(--muted); font-size: 12px; }
+.sample-prompt-footer { display: flex; align-items: center; gap: 12px; margin-top: 12px; flex-wrap: wrap; }
+.sample-prompt-empty {
+  border: 1px dashed var(--border-strong); border-radius: var(--radius-sm);
+  padding: 16px; text-align: center; color: var(--muted); font-size: 13px;
+}
+@media (max-width: 720px) {
+  .sample-prompt-options { grid-template-columns: 1fr 1fr; }
+}

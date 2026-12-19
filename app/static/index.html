@@ -827,11 +827,18 @@
         <div class="card-head-row">
           <div>
             <h2 class="card-title">Per-Epoch Preview Prompts</h2>
-            <p class="muted small">Kohya renders these after every epoch (Euler a, 24 steps, CFG 4.5) so you can watch likeness &amp; detail evolve live.</p>
+            <p class="muted small">Kohya renders one preview image per prompt after every epoch (Euler a) so you can watch likeness &amp; detail evolve live.</p>
           </div>
-          <button type="button" class="btn ghost sm" id="savePromptsBtn">Save Prompts</button>
+          <div class="row-actions">
+            <button type="button" class="btn ghost sm" id="resetSuggestedPromptsBtn" title="Reload Plinth's suggested preview prompts for this project's goal and model">Reset Suggested</button>
+            <button type="button" class="btn ghost sm" id="savePromptsBtn">Save Prompts</button>
+          </div>
         </div>
-        <textarea id="samplePromptsTextarea" rows="3" placeholder="One Kohya sample prompt per line…"></textarea>
+        <div id="samplePromptCards" class="sample-prompt-cards" aria-live="polite"></div>
+        <div class="sample-prompt-footer">
+          <button type="button" class="btn secondary sm" id="addSamplePromptBtn">+ Add Sample Prompt</button>
+          <span class="muted small" id="samplePromptCount"></span>
+        </div>
       </div>
 
       <!-- Launch & Live Progress -->

@@ -829,6 +829,22 @@ def api_update_sample_prompts(slug: str, body: SamplePromptsRequest) -> dict[str
     return {"ok": True, "prompts": cleaned}
 
 
+@app.get("/api/projects/{slug}/sample-prompts/suggested")
+def api_suggested_sample_prompts(slug: str) -> dict[str, Any]:
+    """Plinth's auto-suggested per-epoch preview prompts for this project's goal / model family."""
+    project = _require_project(slug)
+    prompts = build_default_sample_prompts(
+        trigger_word=project.get("trigger_word", "ohwx"),
+        model_family=project.get("model_family", "pony"),
+        training_goal=project.get("training_goal", "person"),
+        focus_note=project.get("focus_note", ""),
+        width=project.get("target_width", 832),
+        height=project.get("target_height", 1152),
+        checkpoint_name=Path(project.get("base_model_path") or "").name,
+    )
+    return {"ok": True, "prompts": prompts}
+
+
 @app.post("/api/projects/{slug}/training/start")
 def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
     project = _require_project(slug)

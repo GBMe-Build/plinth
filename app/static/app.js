@@ -1100,6 +1100,258 @@ function pollCaptionProgress() {
    STEP 4: TRAINING PLAN, KOHYA RUNNER & FORGE NEO HANDOFF
    ======================================================================== */
 
+/* ------------------------------------------------------------------------
+   Structured Per-Epoch Preview Prompt cards.
+   Kohya sample_prompts.txt lines look like:
+     <prompt> --n <negative> --w <w> --h <h> --s <steps> --l <cfg> --d <seed>
+   These helpers parse them into structured cards and serialize cards back to
+   the exact same line format (matching app/services/sample_prompt_codec.py).
+   ------------------------------------------------------------------------ */
+
+const SAMPLE_RES_PRESETS = [
+  [832, 1152, "832×1152 Portrait"],
+  [1152, 832, "1152×832 Landscape"],
+  [1024, 1024, "1024×1024 Square"],
+  [896, 1152, "896×1152"],
+  [1152, 896, "1152×896"],
+];
+const SAMPLE_DEFAULT_NEGATIVE = "cartoon, anime, 3d render, plastic skin, blurry, deformed, bad anatomy, watermark";
+
+function parseSamplePromptLine(line) {
+  const entry = { prompt: "", negative_prompt: "", width: null, height: null, steps: null, cfg: null, seed: null, extra_flags: [] };
+  const parts = String(line || "").trim().split(" --");
+  entry.prompt = parts[0].trim();
+  const known = { w: "width", h: "height", d: "seed", s: "steps", l: "cfg" };
+  for (let i = 1; i < parts.length; i++) {
+    const parg = parts[i];
+    let m = /^(w|h|d|s) (\d+)/i.exec(parg);
+    if (m) {
+      const key = known[m[1].toLowerCase()];
+      entry[key] = parseInt(m[2], 10);
+      if (key === "steps") entry.steps = Math.max(0, Math.min(1000, entry.steps));
+      continue;
+    }
+    m = /^l ([\d\.]+)/i.exec(parg);
+    if (m) {
+      const v = parseFloat(m[1]);
+      if (Number.isNaN(v)) entry.extra_flags.push("--" + parg.replace(/\s+$/, ""));
+      else entry.cfg = v;
+      continue;
+    }
+    m = /^n (.+)/i.exec(parg);
+    if (m) {
+      entry.negative_prompt = m[1].trim();
+      continue;
+    }
+    if (parg.trim()) entry.extra_flags.push("--" + parg.replace(/\s+$/, ""));
+  }
+  return entry;
+}
+
+function parseSamplePrompts(lines) {
+  return (lines || [])
+    .filter((l) => String(l || "").trim() && !String(l).trim().startsWith("#"))
+    .map(parseSamplePromptLine);
+}
+
+function oneLine(text) {
+  return String(text || "").replace(/\s*\r?\n\s*/g, " ").trim();
+}
+
+function serializeSamplePrompt(entry) {
+  const prompt = oneLine(entry.prompt);
+  if (!prompt) return "";
+  let out = prompt;
+  const neg = oneLine(entry.negative_prompt);
+  if (neg) out += " --n " + neg;
+  for (const [key, flag] of [["width", "w"], ["height", "h"], ["steps", "s"], ["cfg", "l"], ["seed", "d"]]) {
+    const v = entry[key];
+    if (v === null || v === undefined || v === "" || Number.isNaN(v)) continue;
+    out += " --" + flag + " " + String(v);
+  }
+  for (const extra of entry.extra_flags || []) {
+    const e = String(extra || "").trim();
+    if (e) out += " " + (e.startsWith("--") ? e : "--" + e);
+  }
+  return out;
+}
+
+function escAttr(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function numOrNull(v, asInt) {
+  if (v === "" || v === null || v === undefined) return null;
+  const n = asInt ? parseInt(v, 10) : parseFloat(v);
+  return Number.isNaN(n) ? null : n;
+}
+
+function sampleCardHtml(entry, idx) {
+  const w = entry.width, h = entry.height;
+  const presetIdx = SAMPLE_RES_PRESETS.findIndex((p) => p[0] === w && p[1] === h);
+  const isCustom = presetIdx < 0 && w != null && h != null;
+  const opts = SAMPLE_RES_PRESETS.map((p, i) =>
+    '<option value="' + i + '"' + (i === presetIdx ? " selected" : "") + ">" + p[2] + "</option>").join("")
+    + '<option value="custom"' + (isCustom || (w == null && h == null) ? " selected" : "") + ">Custom…</option>";
+  const neg = entry.negative_prompt || "";
+  return '<div class="sample-prompt-card" data-idx="' + idx + '" data-extra="' + escAttr(JSON.stringify(entry.extra_flags || [])) + '">'
+    + '<div class="sample-prompt-head"><span class="sample-prompt-index">Preview ' + (idx + 1) + '</span>'
+    + '<button type="button" class="sample-prompt-remove" data-action="remove" title="Remove this preview prompt" aria-label="Remove preview prompt ' + (idx + 1) + '">×</button></div>'
+    + '<label class="field compact"><span>Prompt</span><textarea class="sp-prompt" rows="2" placeholder="Describe the preview image…">' + escAttr(entry.prompt) + '</textarea></label>'
+    + '<details class="sample-neg"><summary>Negative Prompt <span class="sample-neg-preview">' + escAttr(neg || "(none — Kohya default)") + '</span></summary>'
+    + '<textarea class="sp-neg" rows="2" placeholder="' + escAttr(SAMPLE_DEFAULT_NEGATIVE) + '">' + escAttr(neg) + '</textarea></details>'
+    + '<div class="sample-prompt-options">'
+    + '<label class="field compact"><span>Resolution</span><select class="sp-res">' + opts + '</select>'
+    + '<div class="sample-custom-res' + (isCustom || (w == null && h == null) ? "" : " hidden") + '">'
+    + '<input type="number" class="sp-w" min="256" max="2048" step="64" placeholder="W" value="' + escAttr(w == null ? "" : w) + '" aria-label="Custom width" />'
+    + '<span>×</span>'
+    + '<input type="number" class="sp-h" min="256" max="2048" step="64" placeholder="H" value="' + escAttr(h == null ? "" : h) + '" aria-label="Custom height" />'
+    + '</div></label>'
+    + '<label class="field compact"><span>Steps</span><input type="number" class="sp-steps" min="1" max="150" step="1" placeholder="24" value="' + escAttr(entry.steps == null ? "" : entry.steps) + '" /></label>'
+    + '<label class="field compact"><span>CFG</span><input type="number" class="sp-cfg" min="1" max="30" step="0.5" placeholder="4.5" value="' + escAttr(entry.cfg == null ? "" : entry.cfg) + '" /></label>'
+    + '<label class="field compact"><span>Seed</span><input type="number" class="sp-seed" min="0" step="1" placeholder="random" value="' + escAttr(entry.seed == null ? "" : entry.seed) + '" /></label>'
+    + '</div></div>';
+}
+
+function renderSamplePromptCards(entries) {
+  const box = $("samplePromptCards");
+  if (!box) return;
+  state.samplePromptEntries = entries.map((e) => Object.assign({}, e));
+  if (!entries.length) {
+    box.innerHTML = '<div class="sample-prompt-empty">No preview prompts — training will run without per-epoch preview images. Use “+ Add Sample Prompt” or “Reset Suggested” to add some.</div>';
+  } else {
+    box.innerHTML = entries.map((e, i) => sampleCardHtml(e, i)).join("");
+  }
+  updateSamplePromptCount();
+}
+
+function readSamplePromptCards() {
+  const box = $("samplePromptCards");
+  if (!box) return [];
+  return Array.from(box.querySelectorAll(".sample-prompt-card")).map((card) => {
+    const sel = card.querySelector(".sp-res").value;
+    let width, height;
+    if (sel === "custom") {
+      width = numOrNull(card.querySelector(".sp-w").value, true);
+      height = numOrNull(card.querySelector(".sp-h").value, true);
+    } else {
+      const p = SAMPLE_RES_PRESETS[Number(sel)];
+      width = p ? p[0] : null;
+      height = p ? p[1] : null;
+    }
+    let extra = [];
+    try { extra = JSON.parse(card.dataset.extra || "[]"); } catch (e) { extra = []; }
+    return {
+      prompt: card.querySelector(".sp-prompt").value,
+      negative_prompt: card.querySelector(".sp-neg").value,
+      width, height,
+      steps: numOrNull(card.querySelector(".sp-steps").value, true),
+      cfg: numOrNull(card.querySelector(".sp-cfg").value, false),
+      seed: numOrNull(card.querySelector(".sp-seed").value, true),
+      extra_flags: extra,
+    };
+  });
+}
+
+function collectSamplePromptLines() {
+  return readSamplePromptCards().map(serializeSamplePrompt).filter(Boolean);
+}
+
+function updateSamplePromptCount() {
+  const el = $("samplePromptCount");
+  if (!el) return;
+  const n = readSamplePromptCards().filter((e) => oneLine(e.prompt)).length;
+  el.textContent = n === 0 ? "No previews will be rendered." : n + " preview image" + (n === 1 ? "" : "s") + " per epoch";
+}
+
+function loadSamplePromptsIntoCards(lines) {
+  renderSamplePromptCards(parseSamplePrompts(lines));
+}
+
+function isProjectPony() {
+  const p = state.project || {};
+  const ckpt = String(p.base_model_path || "").toLowerCase();
+  return String(p.model_family || "").toLowerCase() === "pony" || ckpt.includes("pony") || ckpt.includes("realtastic");
+}
+
+function buildNewSamplePromptEntry(existing) {
+  const p = state.project || {};
+  const trigger = String(p.trigger_word || "").trim();
+  const lead = trigger ? trigger + ", " : "";
+  const prompt = isProjectPony()
+    ? lead + "score_9, score_8_up, score_7_up, photo, realistic, portrait, soft natural lighting"
+    : lead + "photorealistic photograph, portrait, soft natural lighting";
+  const seeds = existing.map((e) => e.seed).filter((s) => s != null);
+  const last = existing[existing.length - 1];
+  const w = (last && last.width) || p.target_width || 832;
+  const h = (last && last.height) || p.target_height || 1152;
+  return {
+    prompt,
+    negative_prompt: (last && last.negative_prompt) || SAMPLE_DEFAULT_NEGATIVE,
+    width: w,
+    height: h,
+    steps: (last && last.steps) || 24,
+    cfg: (last && last.cfg != null) ? last.cfg : 4.5,
+    seed: seeds.length ? Math.max.apply(null, seeds) + 1 : 1001,
+    extra_flags: [],
+  };
+}
+
+function wireSamplePromptCards() {
+  const box = $("samplePromptCards");
+  if (!box) return;
+  box.addEventListener("click", (ev) => {
+    const btn = ev.target.closest('[data-action="remove"]');
+    if (!btn) return;
+    const card = btn.closest(".sample-prompt-card");
+    const entries = readSamplePromptCards();
+    entries.splice(Number(card.dataset.idx), 1);
+    renderSamplePromptCards(entries);
+  });
+  box.addEventListener("change", (ev) => {
+    if (ev.target.classList.contains("sp-res")) {
+      const card = ev.target.closest(".sample-prompt-card");
+      const custom = card.querySelector(".sample-custom-res");
+      const isCustom = ev.target.value === "custom";
+      if (isCustom && !card.querySelector(".sp-w").value) {
+        // Seed custom inputs from the previously selected preset.
+        const prev = SAMPLE_RES_PRESETS[Number(ev.target.dataset.prev || 0)] || SAMPLE_RES_PRESETS[0];
+        card.querySelector(".sp-w").value = prev[0];
+        card.querySelector(".sp-h").value = prev[1];
+      }
+      custom.classList.toggle("hidden", !isCustom);
+    }
+    updateSamplePromptCount();
+  });
+  box.addEventListener("focusin", (ev) => {
+    if (ev.target.classList.contains("sp-res")) ev.target.dataset.prev = ev.target.value;
+  });
+  box.addEventListener("input", () => updateSamplePromptCount());
+
+  if ($("addSamplePromptBtn")) {
+    $("addSamplePromptBtn").onclick = () => {
+      if (!state.project) return showToast("Save project setup first.");
+      const entries = readSamplePromptCards();
+      entries.push(buildNewSamplePromptEntry(entries));
+      renderSamplePromptCards(entries);
+    };
+  }
+  if ($("resetSuggestedPromptsBtn")) {
+    $("resetSuggestedPromptsBtn").onclick = async () => {
+      if (!state.project) return showToast("Save project setup first.");
+      try {
+        const res = await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/sample-prompts/suggested");
+        loadSamplePromptsIntoCards(res.prompts || []);
+        showToast("Suggested preview prompts loaded — click Save Prompts to keep them.");
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+  }
+}
+
 async function refreshTrainingView() {
   if (!state.project) return;
   $("downloadDatasetZipBtn").href = "/api/projects/" + encodeURIComponent(state.project.slug) + "/dataset.zip";
@@ -1112,8 +1364,7 @@ async function refreshTrainingView() {
     state.plan = planRes.plan;
     renderTrainingPlan(state.plan);
 
-    const prompts = state.project.sample_prompts || [];
-    $("samplePromptsTextarea").value = prompts.join("\n");
+    loadSamplePromptsIntoCards(state.project.sample_prompts || []);
     await pollTrainingStatus(false);
   } catch (err) {
     console.warn(err);
@@ -1543,7 +1794,7 @@ function wireEvents() {
 
   $("savePromptsBtn").onclick = async () => {
     if (!state.project) return;
-    const prompts = $("samplePromptsTextarea").value.split("\n").map((s) => s.trim()).filter(Boolean);
+    const prompts = collectSamplePromptLines();
     try {
       const res = await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/sample-prompts", {
         method: "PUT",
@@ -1559,7 +1810,7 @@ function wireEvents() {
 
   $("startTrainingBtn").onclick = async () => {
     if (!state.project) return showToast("Save project setup first.");
-    const prompts = $("samplePromptsTextarea").value.split("\n").map((s) => s.trim()).filter(Boolean);
+    const prompts = collectSamplePromptLines();
     try {
       await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/training/start", {
         method: "POST",
@@ -2594,6 +2845,7 @@ function wirePlinthEvents() {
 }
 
 document.addEventListener("DOMContentLoaded", init);
+document.addEventListener("DOMContentLoaded", wireSamplePromptCards);
 document.addEventListener("DOMContentLoaded", initLightboxAndPresets);
 
 /* ========================================================================
