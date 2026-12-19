@@ -1,4 +1,4 @@
-/* SDXL LoRA Studio — Frontend Controller (Zero-build vanilla ES2022) */
+/* Plinth — Frontend Controller (Zero-build vanilla ES2022) */
 
 const state = {
   step: 1,
@@ -20,9 +20,24 @@ const state = {
   // Polling timers
   captionPollTimer: null,
   trainPollTimer: null,
+  mode: "generate",
   cropNavBusy: false,
   cropSaveChain: Promise.resolve(),
+  pendingCropSpecs: new Map(),
+  cropDrainRunning: false,
   applyingCrops: false,
+  logAutoFollow: true,
+  // Forge Neo / Generate Studio state
+  forgeOnline: false,
+  genLoras: [],
+  genGallery: [],
+  genGenerating: false,
+  genLastSeed: -1,
+  genProgressTimer: null,
+  compareProjects: [],
+  compareRunning: false,
+  // PNG Info state
+  pngInfoData: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -59,14 +74,27 @@ function snapTo64(val) {
 }
 
 function computeForgeUrl() {
-  const { protocol, hostname, port } = window.location;
-  if (hostname.includes("-8080.proxy.runpod.net")) {
-    return protocol + "//" + hostname.replace("-8080.proxy.runpod.net", "-7860.proxy.runpod.net") + "/";
+  const { protocol, hostname } = window.location;
+  if (hostname.includes("-8080.")) {
+    return protocol + "//" + hostname.replace("-8080.", "-7860.") + "/";
   }
-  if (port === "8080") {
-    return protocol + "//" + hostname + ":7860/";
+  return "http://" + (hostname || "localhost") + ":7860/";
+}
+
+function setWorkspaceMode(mode) {
+  state.mode = mode;
+  document.querySelectorAll(".nav-mode-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.mode === mode);
+  });
+  document.querySelectorAll(".mode-view").forEach((view) => {
+    view.classList.toggle("active", view.id === "view-" + mode);
+  });
+  const subbar = $("trainerSubbar");
+  if (subbar) subbar.classList.toggle("hidden", mode !== "trainer");
+  if (mode === "generate") {
+    refreshForgeState();
+    refreshCompareProjects();
   }
-  return "http://localhost:7860/";
 }
 
 function goToStep(stepNum) {
@@ -95,8 +123,11 @@ function goToStep(stepNum) {
    ======================================================================== */
 
 async function init() {
-  $("openForgeBtn").href = computeForgeUrl();
+  const forgeUrl = computeForgeUrl();
+  if ($("openForgeBtn")) $("openForgeBtn").href = forgeUrl;
+  if ($("topbarForgeBtn")) $("topbarForgeBtn").href = forgeUrl;
   wireEvents();
+  setWorkspaceMode("generate");
 
   try {
     const health = await api("/api/health");
@@ -205,6 +236,7 @@ async function loadProject(slug) {
   setVaeMode(state.project.vae_mode || "baked");
   if (state.project.vae_path) $("customVaePath").value = state.project.vae_path;
   $("ponyScoreTagsToggle").checked = Boolean(state.project.use_pony_score_tags);
+  if ($("keepFullResToggle")) $("keepFullResToggle").checked = Boolean(state.project.keep_full_resolution);
 
   if (state.project.images && state.project.images.length > 0) {
     state.selectedImageId = state.project.images[0].id;
@@ -680,37 +712,75 @@ function cropSpecFor(img) {
   };
 }
 
-// Save one photo's crop. Saves run one after another (never in parallel), so
-// rapid thumbnail clicks can't race each other or overwrite a newer crop.
+// Save one photo's crop asynchronously in the background.
+// Ordered & deduplicated per image: rapid switching updates the latest spec
+// for each image_id and drains saves sequentially without dropping or racing edits.
 function queueCropSave(img) {
   if (!img || !state.project) return Promise.resolve();
   const slug = state.project.slug;
   const spec = cropSpecFor(img);
-  const run = state.cropSaveChain.then(() =>
-    api("/api/projects/" + encodeURIComponent(slug) + "/images/" + encodeURIComponent(spec.image_id) + "/crop", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(spec),
-    })
-  );
-  state.cropSaveChain = run.catch(() => {});
-  return run;
+  state.pendingCropSpecs.set(spec.image_id, { slug, spec, filename: img.original_filename || spec.image_id });
+  return drainCropSaveQueue();
 }
 
-// Thumbnail click: save the photo being edited, then show the clicked photo
-// with its own saved crop (position, zoom, and orientation).
-async function selectCropperImage(id) {
+function drainCropSaveQueue() {
+  if (state.cropDrainRunning) return state.cropSaveChain;
+  state.cropDrainRunning = true;
+
+  const runLoop = async () => {
+    try {
+      while (state.pendingCropSpecs.size > 0) {
+        const [imageId, entry] = state.pendingCropSpecs.entries().next().value;
+        state.pendingCropSpecs.delete(imageId);
+        try {
+          const res = await api(
+            "/api/projects/" + encodeURIComponent(entry.slug) + "/images/" + encodeURIComponent(entry.spec.image_id) + "/crop",
+            {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(entry.spec),
+            }
+          );
+          if (res && res.image && state.project && state.project.slug === entry.slug) {
+            const local = cropperImages().find((x) => x.id === entry.spec.image_id);
+            if (local) {
+              local.cropped = res.image.cropped;
+              local.cropped_filename = res.image.cropped_filename;
+              local.upscale_warning = res.image.upscale_warning;
+            }
+          }
+        } catch (err) {
+          showToast("Could not save crop for " + entry.filename + ": " + err.message);
+        }
+      }
+    } finally {
+      state.cropDrainRunning = false;
+      if (state.pendingCropSpecs.size > 0) {
+        drainCropSaveQueue();
+      }
+    }
+  };
+
+  state.cropSaveChain = state.cropSaveChain.then(runLoop, runLoop);
+  return state.cropSaveChain;
+}
+
+async function flushPendingCropSaves() {
+  while (state.pendingCropSpecs.size > 0 || state.cropDrainRunning) {
+    await drainCropSaveQueue();
+    await state.cropSaveChain;
+  }
+}
+
+// Thumbnail click: swap immediately in the UI and save the previous crop asynchronously.
+function selectCropperImage(id) {
   if (!state.project) return;
   if (id === state.selectedImageId) return;
+  if (!cropperImages().some((i) => i.id === id)) return;
   const current = getSelectedImage();
   if (current) {
-    try {
-      await queueCropSave(current);
-    } catch (err) {
-      showToast("Could not save crop for " + current.original_filename + ": " + err.message);
-    }
+    queueCropSave(current);
   }
-  if (!cropperImages().some((i) => i.id === id)) return;
   state.selectedImageId = id;
   renderPhotoGallery();
   renderCropper();
@@ -731,28 +801,17 @@ function updateCropperNav() {
     return;
   }
   counter.textContent = (idx + 1) + " / " + images.length;
-  $("cropPrevBtn").disabled = state.cropNavBusy || idx <= 0;
-  $("cropNextBtn").disabled = state.cropNavBusy || idx >= images.length - 1;
+  $("cropPrevBtn").disabled = idx <= 0;
+  $("cropNextBtn").disabled = idx >= images.length - 1;
 }
 
 async function saveSingleCrop(img) {
-  const res = await queueCropSave(img);
-  // Merge only this image's server-side fields back, keeping the local crop
-  // and orientation exactly as the user left them, and without replacing the
-  // object other photos' unsaved adjustments live on.
-  if (res && res.image) {
-    const local = cropperImages().find((x) => x.id === img.id);
-    if (local) {
-      local.cropped = res.image.cropped;
-      local.cropped_filename = res.image.cropped_filename;
-      local.upscale_warning = res.image.upscale_warning;
-    }
-  }
-  return res;
+  return queueCropSave(img);
 }
 
-async function stepCropper(delta) {
-  if (state.cropNavBusy || state.step !== 2) return;
+// Instant Previous / Next switching: swap UI immediately, persist previous crop in background.
+function stepCropper(delta) {
+  if (state.step !== 2) return;
   const images = cropperImages();
   const idx = images.findIndex((i) => i.id === state.selectedImageId);
   if (idx < 0) return;
@@ -760,24 +819,37 @@ async function stepCropper(delta) {
   if (nextIdx < 0 || nextIdx >= images.length) return;
 
   const current = images[idx];
-  state.cropNavBusy = true;
-  updateCropperNav();
-  try {
-    await saveSingleCrop(current);
-  } catch (err) {
-    state.cropNavBusy = false;
-    updateCropperNav();
-    showToast("Could not save crop: " + err.message);
-    return;
+  const target = images[nextIdx];
+  if (current) {
+    queueCropSave(current);
   }
-  state.cropNavBusy = false;
-  const fresh = cropperImages();
-  const target = fresh[nextIdx];
-  if (target) state.selectedImageId = target.id;
+  if (target) {
+    state.selectedImageId = target.id;
+  }
   renderPhotoGallery();
   renderCropper();
   const tile = document.querySelector("#photoGallery .photo-tile.selected");
   if (tile && tile.scrollIntoView) tile.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+async function autoMatchOrientations() {
+  if (!state.project || !state.project.images || !state.project.images.length) {
+    return showToast("Upload photos first.");
+  }
+  try {
+    await flushPendingCropSaves();
+    const res = await api(
+      "/api/projects/" + encodeURIComponent(state.project.slug) + "/crop/auto-match-orientations",
+      { method: "POST" }
+    );
+    state.project.images = res.images;
+    state.project.mixed_orientations = res.mixed_orientations;
+    renderPhotoGallery();
+    renderCropper();
+    showToast("Auto-matched orientations for " + res.updated_count + " photos (1152×832 landscape / 832×1152 portrait).");
+  } catch (err) {
+    showToast("Auto-match failed: " + err.message, 5000);
+  }
 }
 
 function setCropError(msg) {
@@ -792,6 +864,18 @@ function setCropError(msg) {
   }
 }
 
+function updateApplyCropsProgressUI(done, total, pct, filename) {
+  const wrap = $("applyCropsProgressWrap");
+  if (!wrap) return;
+  wrap.classList.remove("hidden");
+  const label = filename
+    ? "Cropping " + done + " / " + total + " — " + filename + "…"
+    : "Cropping " + done + " / " + total + "…";
+  $("applyCropsProgressText").textContent = label;
+  $("applyCropsProgressPct").textContent = pct + "%";
+  $("applyCropsProgressBar").style.width = pct + "%";
+}
+
 async function applyAllCrops() {
   if (state.applyingCrops) return;
   if (!state.project || !state.project.images || !state.project.images.length) {
@@ -801,28 +885,59 @@ async function applyAllCrops() {
   const originalLabel = btn.textContent;
   state.applyingCrops = true;
   btn.disabled = true;
-  btn.textContent = "Applying crops…";
+  btn.textContent = "Cropping…";
   setCropError("");
-  showToast("Applying crops…", 6000);
+
+  const totalCount = state.project.images.length;
+  updateApplyCropsProgressUI(0, totalCount, 0, "");
 
   try {
-    // Let any crop save still in flight (thumbnail / Prev / Next) finish first.
-    await state.cropSaveChain;
+    // Ensure any in-flight background crop saves complete before Apply Crops runs.
+    const current = getSelectedImage();
+    if (current) queueCropSave(current);
+    await flushPendingCropSaves();
+
     const crops = state.project.images.map((img) => cropSpecFor(img));
-    const res = await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/crop", {
+    const keepFullRes = Boolean($("keepFullResToggle") && $("keepFullResToggle").checked);
+    const slug = state.project.slug;
+
+    await api("/api/projects/" + encodeURIComponent(slug) + "/crop/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ crops, output_format: "png" }),
+      body: JSON.stringify({
+        crops,
+        output_format: "png",
+        keep_full_resolution: keepFullRes,
+      }),
     });
-    state.project.images = res.images;
-    state.project.cropped_dir = res.cropped_dir;
-    state.plan = res.plan;
-    if (res.images.length) state.selectedCaptionId = res.images[0].id;
-    showToast(
-      "Cropped " + res.cropped_count + " photos" +
-      (res.mixed_orientations ? " (mixed orientations detected — Kohya bucketing enabled)" : "")
-    );
-    goToStep(3);
+
+    let res = null;
+    while (true) {
+      const prog = await api("/api/projects/" + encodeURIComponent(slug) + "/crop/progress");
+      updateApplyCropsProgressUI(prog.completed || 0, prog.total || totalCount, prog.percent || 0, prog.current_filename || "");
+      if (prog.status === "completed") {
+        res = prog.result;
+        break;
+      }
+      if (prog.status === "error") {
+        throw new Error(prog.error || "Apply crops job failed.");
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+
+    if (res) {
+      state.project.images = res.images;
+      state.project.cropped_dir = res.cropped_dir;
+      state.project.keep_full_resolution = Boolean(res.keep_full_resolution);
+      state.plan = res.plan;
+      if (res.images.length) state.selectedCaptionId = res.images[0].id;
+      showToast(
+        "Cropped " + res.cropped_count + " photos" +
+        (res.keep_full_resolution ? " at full original resolution" : "") +
+        (res.mixed_orientations ? " (mixed orientations — Kohya bucketing enabled)" : "")
+      );
+      goToStep(3);
+    }
   } catch (err) {
     const msg = "Apply crops failed: " + (err && err.message ? err.message : String(err));
     setCropError(msg);
@@ -831,6 +946,10 @@ async function applyAllCrops() {
     state.applyingCrops = false;
     btn.disabled = false;
     btn.textContent = originalLabel;
+    setTimeout(() => {
+      const wrap = $("applyCropsProgressWrap");
+      if (wrap && !state.applyingCrops) wrap.classList.add("hidden");
+    }, 1200);
   }
 }
 
@@ -1101,21 +1220,8 @@ async function pollTrainingStatus(keepPolling = true) {
       epochsEl.innerHTML = '<div class="empty-state">Finished epoch .safetensors files will appear here as soon as Epoch 1 completes.</div>';
     }
 
-    const samplesEl = $("samplesGrid");
-    if (st.samples && st.samples.length) {
-      samplesEl.innerHTML = st.samples
-        .map(
-          (s) =>
-            '<div class="sample-card"><img src="/api/projects/' +
-            encodeURIComponent(state.project.slug) + "/samples/" + encodeURIComponent(s.filename) +
-            "?t=" + Math.floor(s.mtime) + '" alt="" loading="lazy" /><span>' + s.filename + "</span></div>"
-        )
-        .join("");
-    } else {
-      samplesEl.innerHTML = '<div class="empty-state">Preview renders appear automatically after each epoch.</div>';
-    }
-
-    $("rawLogOutput").textContent = st.logs && st.logs.length ? st.logs.join("\n") : "No training output yet.";
+    renderSampleGalleryIncremental(state.project.slug, st.samples || []);
+    updateTrainingLogOutput(st.logs && st.logs.length ? st.logs.join("\n") : "No training output yet.");
 
     if (keepPolling && running) {
       state.trainPollTimer = setTimeout(() => pollTrainingStatus(true), 2000);
@@ -1130,6 +1236,7 @@ async function pollTrainingStatus(keepPolling = true) {
    ======================================================================== */
 
 function wireEvents() {
+  wirePlinthEvents();
   document.querySelectorAll(".step-btn").forEach((btn) => {
     btn.onclick = () => goToStep(Number(btn.dataset.step));
   });
@@ -1331,7 +1438,7 @@ function wireEvents() {
 
   document.addEventListener("keydown", (e) => {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-    if (state.step !== 2 || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (state.mode !== "trainer" || state.step !== 2 || e.altKey || e.ctrlKey || e.metaKey) return;
     const t = e.target;
     if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName))) return;
     if (!$("step-2") || !$("step-2").classList.contains("active")) return;
@@ -1480,4 +1587,972 @@ function wireEvents() {
   };
 }
 
+
+
+/* ========================================================================
+   INCREMENTAL SAMPLES (NO FLASH) & SMART TRAINING LOG DRAWER
+   ======================================================================== */
+
+function renderSampleGalleryIncremental(slug, samples) {
+  const samplesEl = $("samplesGrid");
+  if (!samplesEl) return;
+
+  if (samplesEl.dataset.projectSlug !== slug) {
+    samplesEl.innerHTML = "";
+    samplesEl.dataset.projectSlug = slug;
+  }
+
+  if (!samples || !samples.length) {
+    if (!samplesEl.querySelector(".empty-state")) {
+      samplesEl.innerHTML = '<div class="empty-state">Preview renders appear automatically after each epoch.</div>';
+    }
+    return;
+  }
+
+  const emptyEl = samplesEl.querySelector(".empty-state");
+  if (emptyEl) emptyEl.remove();
+
+  const incomingKeys = new Set();
+  const existingMap = new Map();
+  samplesEl.querySelectorAll(".sample-card[data-sample-key]").forEach((card) => {
+    existingMap.set(card.dataset.sampleKey, card);
+  });
+
+  samples.forEach((s) => {
+    const key = s.filename + ":" + Math.floor(s.mtime || 0);
+    incomingKeys.add(key);
+    if (existingMap.has(key)) return; // Already rendered — do not rebuild or flash!
+
+    const card = document.createElement("div");
+    card.className = "sample-card";
+    card.dataset.sampleKey = key;
+
+    const img = document.createElement("img");
+    img.src =
+      "/api/projects/" +
+      encodeURIComponent(slug) +
+      "/samples/" +
+      encodeURIComponent(s.filename) +
+      "?t=" +
+      Math.floor(s.mtime || 0);
+    img.alt = s.filename;
+    img.loading = "lazy";
+
+    const label = document.createElement("span");
+    label.textContent = s.filename;
+
+    card.appendChild(img);
+    card.appendChild(label);
+    samplesEl.appendChild(card);
+  });
+
+  existingMap.forEach((card, key) => {
+    if (!incomingKeys.has(key)) card.remove();
+  });
+}
+
+function updateLogFollowBadge() {
+  const badge = $("logAutoFollowStatus");
+  if (!badge) return;
+  if (state.logAutoFollow) {
+    badge.textContent = "Auto-following";
+    badge.className = "badge emerald";
+  } else {
+    badge.textContent = "Paused (scrolled up)";
+    badge.className = "badge amber";
+  }
+}
+
+function updateTrainingLogOutput(text) {
+  const pre = $("rawLogOutput");
+  if (!pre) return;
+  if (pre.textContent !== text) {
+    pre.textContent = text;
+  }
+  if (state.logAutoFollow) {
+    pre.scrollTop = pre.scrollHeight;
+  }
+}
+
+/* ========================================================================
+   PROMPT WEIGHT KEYBOARD SHORTCUTS (Ctrl/Cmd+Up/Down & Ctrl/Cmd+Enter)
+   ======================================================================== */
+
+function adjustPromptWeight(textarea, delta) {
+  if (!textarea) return;
+  const val = textarea.value;
+  let start = textarea.selectionStart;
+  let end = textarea.selectionEnd;
+
+  // If no selection, expand to current word/phrase around cursor
+  if (start === end) {
+    let s = start;
+    let e = end;
+    while (s > 0 && !/[,\n]/.test(val[s - 1])) s--;
+    while (e < val.length && !/[,\n]/.test(val[e])) e++;
+    while (s < e && /\s/.test(val[s])) s++;
+    while (e > s && /\s/.test(val[e - 1])) e--;
+    start = s;
+    end = e;
+  }
+  if (start >= end) return;
+
+  // If selection is directly inside an existing (phrase:weight) wrapper, include the wrapper
+  let sel = val.slice(start, end);
+  if (start > 0 && val[start - 1] === "(") {
+    const after = val.slice(end);
+    const closeMatch = after.match(/^:([+-]?\d*(?:\.\d+)?)\)/);
+    if (closeMatch) {
+      start -= 1;
+      end += closeMatch[0].length;
+      sel = val.slice(start, end);
+    }
+  }
+
+  let inner = sel;
+  let weight = 1.0;
+  const wrapped = sel.match(/^\((.+):([+-]?\d*(?:\.\d+)?)\)$/);
+  if (wrapped) {
+    inner = wrapped[1];
+    const parsed = parseFloat(wrapped[2]);
+    if (!Number.isNaN(parsed)) weight = parsed;
+  }
+
+  const nextWeight = Math.max(0.1, Math.min(3.0, Math.round((weight + delta) * 10) / 10));
+  const replacement = Math.abs(nextWeight - 1.0) < 1e-6 ? inner : "(" + inner + ":" + nextWeight.toFixed(1) + ")";
+
+  textarea.value = val.slice(0, start) + replacement + val.slice(end);
+  textarea.focus();
+  textarea.setSelectionRange(start, start + replacement.length);
+}
+
+function attachPromptShortcuts(textarea) {
+  if (!textarea) return;
+  textarea.addEventListener("keydown", (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (!mod) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      runForgeGenerate();
+      return;
+    }
+    if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      e.preventDefault();
+      adjustPromptWeight(textarea, e.key === "ArrowUp" ? 0.1 : -0.1);
+    }
+  });
+}
+
+/* ========================================================================
+   GENERATE STUDIO (FORGE NEO OVERLAY)
+   ======================================================================== */
+
+function populateSelectOptions(selectEl, items, currentVal) {
+  if (!selectEl || !Array.isArray(items) || !items.length) return;
+  const prev = currentVal || selectEl.value;
+  selectEl.innerHTML = "";
+  items.forEach((item) => {
+    const opt = document.createElement("option");
+    opt.value = item.value;
+    opt.textContent = item.label;
+    selectEl.appendChild(opt);
+  });
+  if (prev && items.some((i) => i.value === prev)) {
+    selectEl.value = prev;
+  }
+}
+
+async function refreshForgeState() {
+  const badge = $("forgeStatusBadge");
+  const banner = $("forgeOfflineBanner");
+  const detail = $("forgeOfflineDetail");
+  try {
+    const st = await api("/api/forge/status");
+    state.forgeOnline = Boolean(st.online);
+    if (st.online) {
+      badge.textContent = "Forge Neo Online";
+      badge.className = "badge emerald";
+      banner.classList.add("hidden");
+      await loadForgeCatalogs(st.current_model || "");
+    } else {
+      badge.textContent = "Forge Neo Offline";
+      badge.className = "badge amber";
+      detail.textContent = st.detail || "Forge Neo is still starting up on port 7860.";
+      banner.classList.remove("hidden");
+      // Still load local trained project LoRAs even while Forge boots
+      await loadForgeLorasOnly();
+    }
+  } catch (err) {
+    state.forgeOnline = false;
+    badge.textContent = "Forge Neo Offline";
+    badge.className = "badge amber";
+    detail.textContent = err.message;
+    banner.classList.remove("hidden");
+  }
+}
+
+async function loadForgeLorasOnly() {
+  try {
+    const lorasRes = await api("/api/forge/loras");
+    const select = $("genLoraSelect");
+    const items = (lorasRes.loras || []).map((l) => ({
+      value: l.name,
+      label: l.source === "project" ? "[Project: " + l.project_name + "] " + l.name : l.name,
+    }));
+    select.innerHTML = '<option value="">Select a LoRA to add…</option>';
+    items.forEach((it) => {
+      const opt = document.createElement("option");
+      opt.value = it.value;
+      opt.textContent = it.label;
+      select.appendChild(opt);
+    });
+  } catch {
+    // ignore
+  }
+}
+
+async function loadForgeCatalogs(currentModel) {
+  const [modelsRes, lorasRes, samplersRes, schedulersRes, upscalersRes] = await Promise.allSettled([
+    api("/api/forge/sd-models"),
+    api("/api/forge/loras"),
+    api("/api/forge/samplers"),
+    api("/api/forge/schedulers"),
+    api("/api/forge/upscalers"),
+  ]);
+
+  if (modelsRes.status === "fulfilled" && Array.isArray(modelsRes.value)) {
+    const models = modelsRes.value.map((m) => ({
+      value: m.title || m.model_name,
+      label: m.model_name || m.title,
+    }));
+    populateSelectOptions($("genModelSelect"), models, currentModel);
+  }
+
+  if (lorasRes.status === "fulfilled" && lorasRes.value && Array.isArray(lorasRes.value.loras)) {
+    const select = $("genLoraSelect");
+    select.innerHTML = '<option value="">Select a LoRA to add…</option>';
+    lorasRes.value.loras.forEach((l) => {
+      const opt = document.createElement("option");
+      opt.value = l.name;
+      opt.textContent = l.source === "project" ? "[Project: " + l.project_name + "] " + l.name : l.name;
+      select.appendChild(opt);
+    });
+  }
+
+  if (samplersRes.status === "fulfilled" && Array.isArray(samplersRes.value)) {
+    const samplers = samplersRes.value.map((s) => ({ value: s.name, label: s.name }));
+    populateSelectOptions($("genSamplerSelect"), samplers, $("genSamplerSelect").value || "Euler a");
+  }
+
+  if (schedulersRes.status === "fulfilled" && Array.isArray(schedulersRes.value)) {
+    const schedulers = schedulersRes.value.map((s) => ({
+      value: s.label || s.name,
+      label: s.label || s.name,
+    }));
+    populateSelectOptions($("genSchedulerSelect"), schedulers, $("genSchedulerSelect").value || "Automatic");
+  }
+
+  if (upscalersRes.status === "fulfilled" && Array.isArray(upscalersRes.value)) {
+    const upscalers = upscalersRes.value
+      .filter((u) => u.name && u.name !== "None")
+      .map((u) => ({ value: u.name, label: u.name }));
+    if (upscalers.length) {
+      populateSelectOptions($("genHrUpscaler"), upscalers, $("genHrUpscaler").value || "Latent");
+    }
+  }
+}
+
+function renderActiveLoraChips() {
+  const wrap = $("genActiveLoras");
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  state.genLoras.forEach((lora, idx) => {
+    const row = document.createElement("div");
+    row.className = "lora-chip-row";
+
+    const name = document.createElement("span");
+    name.className = "lora-chip-name";
+    name.title = lora.name;
+    name.textContent = lora.name;
+
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.className = "lora-chip-slider";
+    slider.min = "0";
+    slider.max = "2";
+    slider.step = "0.05";
+    slider.value = String(lora.weight);
+
+    const readout = document.createElement("span");
+    readout.className = "lora-chip-weight";
+    readout.textContent = Number(lora.weight).toFixed(2);
+
+    slider.oninput = (e) => {
+      lora.weight = Number(e.target.value);
+      readout.textContent = lora.weight.toFixed(2);
+    };
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "lora-chip-remove";
+    removeBtn.title = "Remove LoRA";
+    removeBtn.textContent = "×";
+    removeBtn.onclick = () => {
+      state.genLoras.splice(idx, 1);
+      renderActiveLoraChips();
+    };
+
+    row.appendChild(name);
+    row.appendChild(slider);
+    row.appendChild(readout);
+    row.appendChild(removeBtn);
+    wrap.appendChild(row);
+  });
+}
+
+function buildEffectivePrompt(basePrompt, loras) {
+  let prompt = (basePrompt || "").trim();
+  (loras || []).forEach((l) => {
+    const tag = "<lora:" + l.name + ":" + Number(l.weight).toFixed(2) + ">";
+    if (!prompt.toLowerCase().includes("<lora:" + l.name.toLowerCase() + ":")) {
+      prompt = prompt ? prompt + ", " + tag : tag;
+    }
+  });
+  return prompt;
+}
+
+function readGeneratePayload(overrides = {}) {
+  const enableHr = overrides.enable_hr !== undefined ? overrides.enable_hr : $("genEnableHr").checked;
+  const prompt = overrides.prompt !== undefined
+    ? overrides.prompt
+    : buildEffectivePrompt($("genPrompt").value, state.genLoras);
+
+  const payload = {
+    prompt,
+    negative_prompt: $("genNegPrompt").value.trim(),
+    sampler_name: $("genSamplerSelect").value || "Euler a",
+    scheduler: $("genSchedulerSelect").value || "Automatic",
+    width: snapTo64($("genWidth").value),
+    height: snapTo64($("genHeight").value),
+    steps: Math.max(1, Number($("genSteps").value) || 24),
+    cfg_scale: Math.max(1, Number($("genCfg").value) || 4.5),
+    batch_size: 1,
+    n_iter: overrides.n_iter !== undefined ? overrides.n_iter : Math.max(1, Math.min(8, Number($("genBatchCount").value) || 1)),
+    seed: overrides.seed !== undefined ? overrides.seed : (Number($("genSeed").value) || -1),
+    enable_hr: Boolean(enableHr),
+    hr_upscaler: $("genHrUpscaler").value || "Latent",
+    hr_scale: Number($("genHrScale").value) || 1.5,
+    hr_second_pass_steps: Number($("genHrSteps").value) || 12,
+    denoising_strength: Number($("genHrDenoising").value) || 0.35,
+  };
+  return payload;
+}
+
+function startForgeProgressPolling() {
+  clearTimeout(state.genProgressTimer);
+  const poll = async () => {
+    if (!state.genGenerating) return;
+    try {
+      const p = await api("/api/forge/progress");
+      const pct = Math.round((Number(p.progress) || 0) * 100);
+      $("genProgressWrap").classList.remove("hidden");
+      $("genProgressPct").textContent = pct + "%";
+      $("genProgressBar").style.width = pct + "%";
+      const stepInfo = p.state && p.state.sampling_steps
+        ? "Step " + (p.state.sampling_step || 0) + " / " + p.state.sampling_steps
+        : "Generating…";
+      $("genProgressText").textContent = stepInfo;
+    } catch {
+      // ignore transient progress poll errors
+    }
+    if (state.genGenerating) {
+      state.genProgressTimer = setTimeout(poll, 450);
+    }
+  };
+  state.genProgressTimer = setTimeout(poll, 350);
+}
+
+async function runForgeGenerate(customPayload = null, labelPrefix = "") {
+  if (state.genGenerating) return;
+  const payload = customPayload || readGeneratePayload();
+  state.genGenerating = true;
+  $("genRunBtn").disabled = true;
+  $("genRunBtn").textContent = labelPrefix ? labelPrefix + "…" : "Generating…";
+  $("genInterruptBtn").classList.remove("hidden");
+  $("genProgressWrap").classList.remove("hidden");
+  $("genProgressText").textContent = labelPrefix || "Starting generation…";
+  $("genProgressPct").textContent = "0%";
+  $("genProgressBar").style.width = "0%";
+  startForgeProgressPolling();
+
+  try {
+    const res = await api("/api/forge/txt2img", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    const images = res.images || [];
+    const info = res.parsed_info || {};
+    const allSeeds = Array.isArray(info.all_seeds) ? info.all_seeds : [];
+
+    images.forEach((b64, i) => {
+      const usedSeed = allSeeds[i] !== undefined ? allSeeds[i] : (info.seed !== undefined ? info.seed : payload.seed);
+      state.genLastSeed = usedSeed;
+      state.genGallery.unshift({
+        id: "gen_" + Date.now() + "_" + i,
+        dataUrl: b64.startsWith("data:") ? b64 : "data:image/png;base64," + b64,
+        seed: usedSeed,
+        isHires: Boolean(payload.enable_hr),
+        params: { ...payload, seed: usedSeed, n_iter: 1 },
+        label: labelPrefix || (payload.enable_hr ? "Hires Fix" : "Generated"),
+      });
+    });
+
+    renderGenGallery();
+    showToast("Generated " + images.length + " image" + (images.length === 1 ? "" : "s") + ".");
+  } catch (err) {
+    showToast("Generation failed: " + err.message, 6000);
+  } finally {
+    state.genGenerating = false;
+    clearTimeout(state.genProgressTimer);
+    $("genRunBtn").disabled = false;
+    $("genRunBtn").textContent = "Generate";
+    $("genInterruptBtn").classList.add("hidden");
+    $("genProgressWrap").classList.add("hidden");
+  }
+}
+
+function renderGenGallery() {
+  const wrap = $("genGallery");
+  if (!wrap) return;
+  if (!state.genGallery.length) {
+    wrap.innerHTML = '<div class="empty-state">Your generated images will appear here. Press <strong>Generate</strong> or <strong>Ctrl/Cmd + Enter</strong>.</div>';
+    return;
+  }
+  wrap.innerHTML = "";
+  state.genGallery.forEach((item) => {
+    const card = document.createElement("div");
+    card.className = "gen-card";
+
+    const imgWrap = document.createElement("div");
+    imgWrap.className = "gen-card-img-wrap";
+    const img = document.createElement("img");
+    img.src = item.dataUrl;
+    img.alt = "Generated seed " + item.seed;
+    imgWrap.appendChild(img);
+
+    const badge = document.createElement("span");
+    badge.className = "gen-card-badge";
+    badge.textContent = (item.isHires ? "Hires · " : "") + "Seed " + item.seed;
+    imgWrap.appendChild(badge);
+
+    const body = document.createElement("div");
+    body.className = "gen-card-body";
+
+    const meta = document.createElement("div");
+    meta.className = "gen-card-meta";
+    meta.textContent =
+      item.params.width + "×" + item.params.height +
+      " · " + item.params.sampler_name +
+      " · " + item.params.steps + " steps" +
+      " · CFG " + item.params.cfg_scale;
+
+    const actions = document.createElement("div");
+    actions.className = "gen-card-actions";
+
+    const hrBtn = document.createElement("button");
+    hrBtn.type = "button";
+    hrBtn.className = "btn primary sm";
+    hrBtn.textContent = "Apply Hires Fix";
+    hrBtn.onclick = () => {
+      const hrPayload = {
+        ...item.params,
+        n_iter: 1,
+        enable_hr: true,
+        hr_upscaler: $("genHrUpscaler").value || "Latent",
+        hr_scale: Number($("genHrScale").value) || 1.5,
+        hr_second_pass_steps: Number($("genHrSteps").value) || 12,
+        denoising_strength: Number($("genHrDenoising").value) || 0.35,
+      };
+      runForgeGenerate(hrPayload, "Applying Hires Fix");
+    };
+
+    const seedBtn = document.createElement("button");
+    seedBtn.type = "button";
+    seedBtn.className = "btn secondary sm";
+    seedBtn.textContent = "Reuse Seed";
+    seedBtn.onclick = () => {
+      $("genSeed").value = String(item.seed);
+      showToast("Seed " + item.seed + " loaded.");
+    };
+
+    const dlLink = document.createElement("a");
+    dlLink.className = "btn ghost sm";
+    dlLink.href = item.dataUrl;
+    dlLink.download = "plinth_" + item.seed + (item.isHires ? "_hires" : "") + ".png";
+    dlLink.textContent = "Save PNG";
+
+    actions.appendChild(hrBtn);
+    actions.appendChild(seedBtn);
+    actions.appendChild(dlLink);
+
+    body.appendChild(meta);
+    body.appendChild(actions);
+    card.appendChild(imgWrap);
+    card.appendChild(body);
+    wrap.appendChild(card);
+  });
+}
+
+/* ========================================================================
+   QUICK EPOCH COMPARE
+   ======================================================================== */
+
+async function refreshCompareProjects() {
+  try {
+    const res = await api("/api/forge/project-epochs");
+    state.compareProjects = res.projects || [];
+    const sel = $("compareProjectSelect");
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML = "";
+    if (!state.compareProjects.length) {
+      sel.innerHTML = '<option value="">No trained epochs found yet…</option>';
+      $("compareEpochsList").innerHTML = '<span class="muted small">Train a LoRA first to compare its saved epochs here.</span>';
+      return;
+    }
+    state.compareProjects.forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p.slug;
+      opt.textContent = p.name + " (" + p.epochs.length + " epochs)";
+      sel.appendChild(opt);
+    });
+    if (prev && state.compareProjects.some((p) => p.slug === prev)) {
+      sel.value = prev;
+    }
+    renderCompareEpochsList();
+  } catch {
+    // ignore
+  }
+}
+
+function renderCompareEpochsList() {
+  const wrap = $("compareEpochsList");
+  const slug = $("compareProjectSelect").value;
+  const proj = state.compareProjects.find((p) => p.slug === slug);
+  if (!wrap || !proj) return;
+  wrap.innerHTML = "";
+  proj.epochs.forEach((ep, idx) => {
+    const lbl = document.createElement("label");
+    lbl.className = "compare-epoch-pill";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = ep.stem;
+    // Pre-select up to 4 evenly spaced epochs by default
+    cb.checked = proj.epochs.length <= 4 || idx % 2 === 1 || idx === proj.epochs.length - 1;
+    const span = document.createElement("span");
+    span.textContent = ep.stem;
+    lbl.appendChild(cb);
+    lbl.appendChild(span);
+    wrap.appendChild(lbl);
+  });
+}
+
+async function runEpochCompare() {
+  if (state.compareRunning || state.genGenerating) return;
+  const selected = Array.from(document.querySelectorAll("#compareEpochsList input[type=checkbox]:checked")).map((c) => c.value);
+  if (!selected.length) return showToast("Select at least one epoch to compare.");
+
+  const weight = Number($("compareLoraWeight").value) || 0.8;
+  const rawSeed = Number($("genSeed").value);
+  const sharedSeed = rawSeed >= 0 ? rawSeed : Math.floor(Math.random() * 2147483647);
+  const basePrompt = $("genPrompt").value.trim();
+  const grid = $("epochCompareGrid");
+  grid.innerHTML = "";
+
+  state.compareRunning = true;
+  $("runEpochCompareBtn").disabled = true;
+
+  try {
+    for (let i = 0; i < selected.length; i++) {
+      const epochStem = selected[i];
+      $("compareProgressText").textContent = "Rendering " + (i + 1) + " / " + selected.length + " (" + epochStem + ", seed " + sharedSeed + ")…";
+      const epochPrompt = buildEffectivePrompt(basePrompt, [{ name: epochStem, weight }]);
+      const payload = readGeneratePayload({ prompt: epochPrompt, seed: sharedSeed, n_iter: 1 });
+      const res = await api("/api/forge/txt2img", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const b64 = (res.images || [])[0];
+      if (b64) {
+        const card = document.createElement("div");
+        card.className = "compare-card";
+        const img = document.createElement("img");
+        img.src = b64.startsWith("data:") ? b64 : "data:image/png;base64," + b64;
+        img.alt = epochStem;
+        const lbl = document.createElement("div");
+        lbl.className = "compare-card-label";
+        lbl.textContent = epochStem + " (w=" + weight.toFixed(2) + ", seed " + sharedSeed + ")";
+        card.appendChild(img);
+        card.appendChild(lbl);
+        grid.appendChild(card);
+      }
+    }
+    $("compareProgressText").textContent = "Compared " + selected.length + " epochs with seed " + sharedSeed + ".";
+  } catch (err) {
+    $("compareProgressText").textContent = "Compare stopped: " + err.message;
+    showToast("Epoch compare error: " + err.message, 6000);
+  } finally {
+    state.compareRunning = false;
+    $("runEpochCompareBtn").disabled = false;
+  }
+}
+
+/* ========================================================================
+   PNG INFO INSPECTOR & SEND TO GENERATE
+   ======================================================================== */
+
+async function inspectPngInfoFile(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    $("pngInfoPreview").src = e.target.result;
+  };
+  reader.readAsDataURL(file);
+
+  const form = new FormData();
+  form.append("file", file);
+
+  try {
+    const res = await api("/api/forge/png-info", { method: "POST", body: form });
+    state.pngInfoData = res;
+    renderPngInfoResult(res);
+  } catch (err) {
+    showToast("PNG Info error: " + err.message, 5000);
+  }
+}
+
+function renderPngInfoResult(res) {
+  $("pngInfoResultWrap").classList.remove("hidden");
+  const badge = $("pngInfoSourceBadge");
+  badge.textContent = res.source === "forge" ? "Forge Neo API" : "Local Pillow";
+  $("pngInfoRaw").textContent = res.raw_parameters || "No A1111/Forge generation parameters found in this image.";
+
+  const hasMeta = Boolean(res.has_metadata && res.parsed);
+  $("pngInfoSendToGenBtn").disabled = !hasMeta;
+  if ($("pngInfoSendToGenBtn2")) $("pngInfoSendToGenBtn2").disabled = !hasMeta;
+
+  const container = $("pngInfoParsedFields");
+  container.innerHTML = "";
+  const p = res.parsed || {};
+
+  const addBlock = (label, value) => {
+    if (!value) return;
+    const block = document.createElement("div");
+    block.className = "png-field-block";
+    block.innerHTML = '<div class="png-field-label"></div><div class="png-field-value"></div>';
+    block.querySelector(".png-field-label").textContent = label;
+    block.querySelector(".png-field-value").textContent = value;
+    container.appendChild(block);
+  };
+
+  addBlock("Prompt", p.prompt || p.full_prompt);
+  addBlock("Negative Prompt", p.negative_prompt);
+
+  if (p.loras && p.loras.length) {
+    addBlock("LoRAs", p.loras.map((l) => l.name + " (" + l.weight + ")").join(", "));
+  }
+
+  const pills = [];
+  if (p.model) pills.push("Model: " + p.model);
+  if (p.sampler) pills.push("Sampler: " + p.sampler);
+  if (p.scheduler) pills.push("Scheduler: " + p.scheduler);
+  if (p.width && p.height) pills.push("Size: " + p.width + "×" + p.height);
+  if (p.steps != null) pills.push("Steps: " + p.steps);
+  if (p.cfg_scale != null) pills.push("CFG: " + p.cfg_scale);
+  if (p.seed != null) pills.push("Seed: " + p.seed);
+  if (p.enable_hr) {
+    pills.push(
+      "Hires Fix: " +
+        (p.hr_upscaler || "Latent") +
+        (p.hr_scale ? " ×" + p.hr_scale : "") +
+        (p.hr_second_pass_steps != null ? " (" + p.hr_second_pass_steps + " steps)" : "") +
+        (p.denoising_strength != null ? " · denoise " + p.denoising_strength : "")
+    );
+  }
+
+  if (pills.length) {
+    const kvWrap = document.createElement("div");
+    kvWrap.className = "png-kv-pills";
+    pills.forEach((txt) => {
+      const s = document.createElement("span");
+      s.className = "stat-pill";
+      s.textContent = txt;
+      kvWrap.appendChild(s);
+    });
+    container.appendChild(kvWrap);
+  }
+}
+
+function sendPngInfoToGenerate() {
+  if (!state.pngInfoData || !state.pngInfoData.parsed) return;
+  const p = state.pngInfoData.parsed;
+
+  $("genPrompt").value = p.prompt || p.full_prompt || "";
+  $("genNegPrompt").value = p.negative_prompt || "";
+
+  if (p.model) {
+    const sel = $("genModelSelect");
+    const match = Array.from(sel.options).find(
+      (o) => o.value.toLowerCase().includes(p.model.toLowerCase()) || o.textContent.toLowerCase().includes(p.model.toLowerCase())
+    );
+    if (match) sel.value = match.value;
+  }
+
+  if (Array.isArray(p.loras)) {
+    state.genLoras = p.loras.map((l) => ({ name: l.name, weight: Number(l.weight) || 1.0 }));
+    renderActiveLoraChips();
+  }
+
+  if (p.sampler) {
+    const sel = $("genSamplerSelect");
+    if (!Array.from(sel.options).some((o) => o.value === p.sampler)) {
+      const opt = document.createElement("option");
+      opt.value = p.sampler;
+      opt.textContent = p.sampler;
+      sel.appendChild(opt);
+    }
+    sel.value = p.sampler;
+  }
+
+  if (p.scheduler) {
+    const sel = $("genSchedulerSelect");
+    if (!Array.from(sel.options).some((o) => o.value === p.scheduler)) {
+      const opt = document.createElement("option");
+      opt.value = p.scheduler;
+      opt.textContent = p.scheduler;
+      sel.appendChild(opt);
+    }
+    sel.value = p.scheduler;
+  }
+
+  if (p.width && p.height) {
+    $("genWidth").value = String(p.width);
+    $("genHeight").value = String(p.height);
+    updateGenResPillHighlight(p.width, p.height);
+  }
+
+  if (p.steps != null) $("genSteps").value = String(p.steps);
+  if (p.cfg_scale != null) $("genCfg").value = String(p.cfg_scale);
+  if (p.seed != null) $("genSeed").value = String(p.seed);
+
+  $("genEnableHr").checked = Boolean(p.enable_hr);
+  if (p.hr_upscaler) {
+    const sel = $("genHrUpscaler");
+    if (!Array.from(sel.options).some((o) => o.value === p.hr_upscaler)) {
+      const opt = document.createElement("option");
+      opt.value = p.hr_upscaler;
+      opt.textContent = p.hr_upscaler;
+      sel.appendChild(opt);
+    }
+    sel.value = p.hr_upscaler;
+  }
+  if (p.hr_scale != null) $("genHrScale").value = String(p.hr_scale);
+  if (p.hr_second_pass_steps != null) $("genHrSteps").value = String(p.hr_second_pass_steps);
+  if (p.denoising_strength != null) $("genHrDenoising").value = String(p.denoising_strength);
+
+  setWorkspaceMode("generate");
+  showToast("Copied PNG Info settings to Generate!");
+}
+
+function updateGenResPillHighlight(w, h) {
+  document.querySelectorAll("#genResPills .chip").forEach((c) => {
+    c.classList.toggle("active", Number(c.dataset.w) === Number(w) && Number(c.dataset.h) === Number(h));
+  });
+}
+
+function wirePlinthEvents() {
+  // Primary top-bar mode switcher
+  document.querySelectorAll(".nav-mode-btn").forEach((btn) => {
+    btn.onclick = () => setWorkspaceMode(btn.dataset.mode);
+  });
+
+  // Step 2: Auto-Match Orientations & Keep Full Resolution toggle
+  if ($("autoMatchOrientationsBtn")) {
+    $("autoMatchOrientationsBtn").onclick = autoMatchOrientations;
+  }
+  if ($("keepFullResToggle")) {
+    $("keepFullResToggle").onchange = async (e) => {
+      const enabled = Boolean(e.target.checked);
+      if (state.project) {
+        state.project.keep_full_resolution = enabled;
+        try {
+          await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/crop/options", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ keep_full_resolution: enabled }),
+          });
+          showToast(enabled ? "Full-resolution cropping enabled." : "Standard target resizing enabled.");
+        } catch (err) {
+          showToast("Could not save crop option: " + err.message);
+        }
+      }
+    };
+  }
+
+  // Step 4: Training log drawer (Copy Log, Smart Auto-follow, Jump to Latest)
+  const rawLog = $("rawLogOutput");
+  if (rawLog) {
+    rawLog.addEventListener("scroll", () => {
+      const distFromBottom = rawLog.scrollHeight - rawLog.scrollTop - rawLog.clientHeight;
+      state.logAutoFollow = distFromBottom <= 24;
+      updateLogFollowBadge();
+    });
+  }
+  if ($("jumpToLatestLogBtn")) {
+    $("jumpToLatestLogBtn").onclick = () => {
+      if (!rawLog) return;
+      state.logAutoFollow = true;
+      rawLog.scrollTop = rawLog.scrollHeight;
+      updateLogFollowBadge();
+    };
+  }
+  if ($("copyLogBtn")) {
+    $("copyLogBtn").onclick = async () => {
+      const btn = $("copyLogBtn");
+      const text = rawLog ? rawLog.textContent : "";
+      try {
+        await navigator.clipboard.writeText(text);
+        const orig = btn.textContent;
+        btn.textContent = "Copied!";
+        setTimeout(() => { btn.textContent = orig; }, 1600);
+      } catch {
+        showToast("Could not access clipboard.");
+      }
+    };
+  }
+
+  // Generate Studio controls
+  if ($("forgeRefreshBtn")) $("forgeRefreshBtn").onclick = refreshForgeState;
+  if ($("genModelSelect")) {
+    $("genModelSelect").onchange = async (e) => {
+      const model = e.target.value;
+      if (!model) return;
+      $("genModelLoadingBadge").classList.remove("hidden");
+      try {
+        await api("/api/forge/options", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sd_model_checkpoint: model }),
+        });
+        showToast("Loaded checkpoint: " + model);
+      } catch (err) {
+        showToast("Checkpoint switch failed: " + err.message, 5000);
+      } finally {
+        $("genModelLoadingBadge").classList.add("hidden");
+      }
+    };
+  }
+
+  if ($("genAddLoraBtn")) {
+    $("genAddLoraBtn").onclick = () => {
+      const name = $("genLoraSelect").value;
+      if (!name) return showToast("Pick a LoRA from the dropdown first.");
+      if (state.genLoras.some((l) => l.name === name)) {
+        return showToast("LoRA is already active.");
+      }
+      state.genLoras.push({ name, weight: 0.8 });
+      renderActiveLoraChips();
+    };
+  }
+
+  attachPromptShortcuts($("genPrompt"));
+  attachPromptShortcuts($("genNegPrompt"));
+
+  document.querySelectorAll("#genResPills .chip").forEach((chip) => {
+    chip.onclick = () => {
+      $("genWidth").value = chip.dataset.w;
+      $("genHeight").value = chip.dataset.h;
+      updateGenResPillHighlight(chip.dataset.w, chip.dataset.h);
+    };
+  });
+  ["genWidth", "genHeight"].forEach((id) => {
+    if ($(id)) {
+      $(id).onchange = () => updateGenResPillHighlight($("genWidth").value, $("genHeight").value);
+    }
+  });
+
+  if ($("genRandomSeedBtn")) $("genRandomSeedBtn").onclick = () => { $("genSeed").value = "-1"; };
+  if ($("genReuseSeedBtn")) {
+    $("genReuseSeedBtn").onclick = () => {
+      if (state.genLastSeed >= 0) {
+        $("genSeed").value = String(state.genLastSeed);
+        showToast("Reusing last seed: " + state.genLastSeed);
+      } else {
+        showToast("Generate an image first to reuse its seed.");
+      }
+    };
+  }
+
+  if ($("genRunBtn")) $("genRunBtn").onclick = () => runForgeGenerate();
+  if ($("genInterruptBtn")) {
+    $("genInterruptBtn").onclick = async () => {
+      try {
+        await api("/api/forge/interrupt", { method: "POST" });
+        showToast("Interrupt requested.");
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+  }
+  if ($("genClearGalleryBtn")) {
+    $("genClearGalleryBtn").onclick = () => {
+      state.genGallery = [];
+      renderGenGallery();
+    };
+  }
+
+  // Quick Epoch Compare
+  if ($("refreshCompareProjectsBtn")) $("refreshCompareProjectsBtn").onclick = refreshCompareProjects;
+  if ($("compareProjectSelect")) $("compareProjectSelect").onchange = renderCompareEpochsList;
+  if ($("runEpochCompareBtn")) $("runEpochCompareBtn").onclick = runEpochCompare;
+
+  // PNG Info Inspector
+  const pngDz = $("pngInfoDropZone");
+  const pngInput = $("pngInfoFileInput");
+  if ($("pngInfoBrowseBtn") && pngInput) {
+    $("pngInfoBrowseBtn").onclick = () => pngInput.click();
+    pngInput.onchange = (e) => {
+      if (e.target.files && e.target.files[0]) inspectPngInfoFile(e.target.files[0]);
+      e.target.value = "";
+    };
+  }
+  if (pngDz) {
+    pngDz.ondragover = (e) => { e.preventDefault(); pngDz.classList.add("dragover"); };
+    pngDz.ondragleave = () => pngDz.classList.remove("dragover");
+    pngDz.ondrop = (e) => {
+      e.preventDefault();
+      pngDz.classList.remove("dragover");
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+        inspectPngInfoFile(e.dataTransfer.files[0]);
+      }
+    };
+  }
+  if ($("pngInfoSendToGenBtn")) $("pngInfoSendToGenBtn").onclick = sendPngInfoToGenerate;
+  if ($("pngInfoSendToGenBtn2")) $("pngInfoSendToGenBtn2").onclick = sendPngInfoToGenerate;
+  if ($("pngInfoCopyRawBtn")) {
+    $("pngInfoCopyRawBtn").onclick = async () => {
+      try {
+        await navigator.clipboard.writeText($("pngInfoRaw").textContent || "");
+        showToast("Copied raw PNG parameters.");
+      } catch {
+        showToast("Could not access clipboard.");
+      }
+    };
+  }
+}
+
 document.addEventListener("DOMContentLoaded", init);
+

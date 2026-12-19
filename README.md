@@ -1,16 +1,15 @@
-# SDXL LoRA Studio
+# Plinth
 
-A modern, gallery-first **SDXL & Pony LoRA dataset builder and Kohya_ss trainer** built for fresh 100 GB RunPod GPU pods—paired side-by-side with **Forge Neo** so every finished LoRA epoch is ready to test in seconds.
+A modern, gallery-first **Generate · LoRA Trainer · PNG Info** studio built for RunPod GPU pods—combining an Alabaster Gallery Light overlay for **Forge Neo** with an end-to-end **SDXL & Pony LoRA dataset builder and Kohya_ss trainer**.
 
 ## Features
 
-- **4-Step Alabaster Gallery Workflow:** Setup & Model → Upload & Crop → Local JoyCaption & Captions → Train, Test & Download.
-- **Any SDXL Checkpoint (Pony, Standard SDXL, Illustrious):** Defaults to **RealTastic Pro v2.0** (Civitai version `3522815`, baked-in VAE), with one-click optional **SDXL FP16-Fix VAE** download from Hugging Face or custom `.safetensors` selection.
-- **Session-Only Civitai API Key:** Entered in the UI for each pod session and held **strictly in backend RAM**—never written to disk, TOML configs, logs, or git.
-- **Interactive Cropper Before Tagging:** Custom pixel Width × Height inputs (default `832 × 1152`), one-click **Flip (⇄) Portrait/Landscape** toggle (global and per-photo), SDXL presets, auto-snap to multiple of 64, upscale warnings, and automatic blur / low-res / near-duplicate checks.
-- **Goal-Aware Dataset Guide & Auto-Scaler:** Tailors recommended photo counts, tag stripping, repeats, learning rates, LoCon conv layers, and GPU VRAM safety flags (`nvidia-smi`) across **Person / Character**, **Detail / Feature**, **Style / Lighting**, and **Pose / Concept**.
+- **Unified Top-Bar Workspace (`Generate` | `LoRA Trainer` | `PNG Info`):** Switch cleanly between image generation, LoRA dataset/training workflows, and PNG metadata inspection—plus one-click **Open Forge Neo ↗** for the native Forge UI on port `7860`.
+- **Generate Studio (Forge Neo Overlay):** Checkpoint switcher, LoRA picker + active LoRA chips with weight sliders (including trained project epochs), Sampler & Scheduler selectors, SDXL resolution pills, keyboard shortcuts (`Ctrl/Cmd+Enter` to generate, `Ctrl/Cmd+↑/↓` to adjust prompt weights in `0.1` steps), full **Hires Fix** controls + on-demand **Apply Hires Fix** on every gallery image, and **Quick Epoch Compare** for side-by-side LoRA epoch grids.
+- **PNG Info Inspector:** Drop any A1111/Forge PNG to parse prompts, LoRAs, sampler, scheduler, resolution, steps, CFG, seed, and Hires Fix settings locally via Pillow (works even while Forge Neo is offline), with one-click **Send to Generate**.
+- **Interactive Cropper Before Tagging:** Instant Previous/Next & thumbnail switching with background ordered saves, **Auto-Match Orientations** (`1152×832` landscape / `832×1152` portrait), **Keep full resolution (crop to aspect ratio only)** mode, live **Apply Crops** progress bar, upscale warnings, and automatic blur / low-res / near-duplicate checks.
 - **Local JoyCaption Beta One (Uncensored SFW/NSFW):** Runs `fancyfeast/llama-joycaption-beta-one-hf-llava` (4-bit quantized) in an isolated subprocess so **100% of GPU VRAM is freed** before Kohya starts training.
-- **Live Kohya Training + Forge Neo Handoff:** Streams step/epoch/loss progress and per-epoch sample previews, supports **Stop Training** (keeping all saved epochs), symlinks every epoch directly into Forge Neo's `models/Lora` folder, copies ready-to-paste `<lora:filename:0.8>` prompts, and exports/re-imports **Dataset + Captions ZIP** backups.
+- **Live Kohya Training + Forge Neo Handoff:** Streams step/epoch/loss progress, flicker-free incremental sample previews, high-contrast training log drawer with **Copy Log**, smart auto-follow, and **Jump to Latest ↓**, symlinks every epoch directly into Forge Neo's `models/Lora` folder, and exports/re-imports **Dataset + Captions ZIP** backups.
 
 ---
 
@@ -27,8 +26,8 @@ Create a new RunPod Pod Template with these exact settings:
 | **Docker Command** | `bash -c "git clone --depth 1 https://github.com/GBMe-Build/sdxl-lora-studio.git /workspace/sdxl-lora-studio 2>/dev/null || git -C /workspace/sdxl-lora-studio pull --ff-only; bash /workspace/sdxl-lora-studio/runpod/start.sh"` |
 
 Once the pod boots:
-1. Open **HTTP Service Port `8080`** for **SDXL LoRA Studio** (ready in ~15–30 seconds).
-2. Open **HTTP Service Port `7860`** (or click **Open Forge Neo ↗** inside Step 4) for **Forge Neo** (installs in the background in ~2–3 minutes).
+1. Open **HTTP Service Port `8080`** for **Plinth** (ready in ~15–30 seconds).
+2. Forge Neo installs and launches in the background on **port `7860`** with `--api` enabled (streaming setup & startup logs to both RunPod Container Logs and `/workspace/logs/forge-neo.log`).
 
 Forge Neo automatically comes with two extensions pre-installed: [CivitAI Browser Neo](https://github.com/eduardoabreu81/sd-civitai-browser-neo) for browsing and downloading Civitai models, and [NeoMerger](https://github.com/AkiumAI/NeoMerger) for merging checkpoints and baking LoRAs in.
 

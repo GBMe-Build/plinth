@@ -206,6 +206,28 @@ def analyze_image(
     }
 
 
+def auto_match_image_orientations(images: list[dict[str, Any]]) -> int:
+    """Set centered max-fit landscape (1152x832) or portrait (832x1152) crops from natural dimensions."""
+    updated = 0
+    for img in images:
+        orig_w = int(img.get("width") or 0)
+        orig_h = int(img.get("height") or 0)
+        if orig_w <= 0 or orig_h <= 0:
+            continue
+        if orig_w >= orig_h:
+            tw, th = 1152, 832
+        else:
+            tw, th = 832, 1152
+        crop = compute_auto_center_crop(orig_w, orig_h, tw, th)
+        upscale_info = check_upscale_warning(orig_w, orig_h, crop["w"], crop["h"], tw, th)
+        img["target_width"] = tw
+        img["target_height"] = th
+        img["crop"] = crop
+        img["upscale_warning"] = upscale_info["upscale_warning"]
+        updated += 1
+    return updated
+
+
 def apply_crop_and_save(
     src_path: Path,
     dest_path: Path,
@@ -216,8 +238,9 @@ def apply_crop_and_save(
     target_w: int,
     target_h: int,
     output_format: str = "png",
+    keep_full_resolution: bool = False,
 ) -> dict[str, Any]:
-    """Crop source image by normalized rectangle, resize to exact snapped target, and save."""
+    """Crop source image by normalized rectangle, optionally keeping full cropped resolution."""
     snapped_w = snap_to_64(target_w)
     snapped_h = snap_to_64(target_h)
 
@@ -240,22 +263,30 @@ def apply_crop_and_save(
         )
 
         cropped = img.crop((left, top, right, bottom))
-        resized = cropped.resize((snapped_w, snapped_h), Image.Resampling.LANCZOS)
+        if keep_full_resolution:
+            out_img = cropped
+            out_w, out_h = cropped.size
+            upscale_warning = False
+        else:
+            out_img = cropped.resize((snapped_w, snapped_h), Image.Resampling.LANCZOS)
+            out_w, out_h = snapped_w, snapped_h
+            upscale_warning = upscale_info["upscale_warning"]
 
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         if output_format.lower() in ("jpg", "jpeg"):
-            resized.save(dest_path, format="JPEG", quality=95, subsampling=0)
+            out_img.save(dest_path, format="JPEG", quality=95, subsampling=0)
         else:
-            resized.save(dest_path, format="PNG", optimize=True)
+            out_img.save(dest_path, format="PNG", optimize=True)
 
     return {
         "path": str(dest_path),
         "filename": dest_path.name,
-        "width": snapped_w,
-        "height": snapped_h,
-        "upscale_warning": upscale_info["upscale_warning"],
+        "width": out_w,
+        "height": out_h,
+        "upscale_warning": upscale_warning,
         "crop_pixel_width": upscale_info["crop_pixel_width"],
         "crop_pixel_height": upscale_info["crop_pixel_height"],
+        "keep_full_resolution": keep_full_resolution,
     }
 
 

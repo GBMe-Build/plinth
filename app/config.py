@@ -1,11 +1,11 @@
-"""Configuration and default constants for SDXL LoRA Studio."""
+"""Configuration and default constants for Plinth."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
-APP_TITLE = "SDXL LoRA Studio"
+APP_TITLE = "Plinth"
 APP_VERSION = "1.0.0"
 
 DEFAULT_CHECKPOINT = {

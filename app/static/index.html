@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SDXL LoRA Studio</title>
+  <title>Plinth</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -12,35 +12,30 @@
     <div class="topbar-left">
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="3" y="3" width="18" height="18" rx="4"></rect>
-            <circle cx="8.5" cy="8.5" r="1.5"></circle>
-            <path d="M21 15l-5-5L5 21"></path>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="17" width="16" height="4" rx="1"></rect>
+            <path d="M7 17V9h10v8"></path>
+            <path d="M6 9h12"></path>
+            <circle cx="12" cy="5.5" r="2"></circle>
           </svg>
         </div>
         <div>
-          <div class="brand-title">SDXL LoRA Studio</div>
-          <div class="brand-sub">Pony &amp; SDXL Dataset Builder + Kohya Trainer</div>
+          <div class="brand-title">Plinth</div>
+          <div class="brand-sub">Generate · LoRA Trainer · PNG Info</div>
         </div>
       </div>
-      <select id="projectSwitcher" class="project-select" title="Switch project">
-        <option value="">+ New Project</option>
-      </select>
     </div>
 
-    <!-- Centered 4-Step Horizontal Stepper -->
-    <nav class="stepper" aria-label="Workflow Steps">
-      <button class="step-btn active" data-step="1"><span class="step-num">1</span><span>Setup</span></button>
-      <span class="step-sep">›</span>
-      <button class="step-btn" data-step="2"><span class="step-num">2</span><span>Upload &amp; Crop</span></button>
-      <span class="step-sep">›</span>
-      <button class="step-btn" data-step="3"><span class="step-num">3</span><span>Captions</span></button>
-      <span class="step-sep">›</span>
-      <button class="step-btn" data-step="4"><span class="step-num">4</span><span>Train &amp; Test</span></button>
+    <!-- Primary Top-Bar Navigation Switcher: Generate | LoRA Trainer | PNG Info -->
+    <nav class="primary-nav" aria-label="Workspace Mode">
+      <button type="button" class="nav-mode-btn active" data-mode="generate">Generate</button>
+      <button type="button" class="nav-mode-btn" data-mode="trainer">LoRA Trainer</button>
+      <button type="button" class="nav-mode-btn" data-mode="png-info">PNG Info</button>
     </nav>
 
-    <!-- Live Pod / GPU Status Pill -->
+    <!-- Right Utilities: Open Forge Neo + GPU Status Pill -->
     <div class="topbar-right">
+      <a id="topbarForgeBtn" href="#" target="_blank" rel="noopener" class="btn secondary sm">Open Forge Neo ↗</a>
       <div id="gpuPill" class="gpu-pill">
         <span class="status-dot" id="gpuDot"></span>
         <span id="gpuLabel">Detecting GPU…</span>
@@ -48,10 +43,278 @@
     </div>
   </header>
 
+  <!-- Secondary Sub-Bar for LoRA Trainer Workflow -->
+  <div id="trainerSubbar" class="trainer-subbar hidden">
+    <div class="trainer-subbar-inner">
+      <select id="projectSwitcher" class="project-select" title="Switch project">
+        <option value="">+ New Project</option>
+      </select>
+      <nav class="stepper" aria-label="Workflow Steps">
+        <button class="step-btn active" data-step="1"><span class="step-num">1</span><span>Setup</span></button>
+        <span class="step-sep">›</span>
+        <button class="step-btn" data-step="2"><span class="step-num">2</span><span>Upload &amp; Crop</span></button>
+        <span class="step-sep">›</span>
+        <button class="step-btn" data-step="3"><span class="step-num">3</span><span>Captions</span></button>
+        <span class="step-sep">›</span>
+        <button class="step-btn" data-step="4"><span class="step-num">4</span><span>Train &amp; Test</span></button>
+      </nav>
+    </div>
+  </div>
+
   <main class="container">
     <!-- Toast Notification -->
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
+    <!-- ================================================================ -->
+    <!-- MODE 1: GENERATE (FORGE NEO OVERLAY)                             -->
+    <!-- ================================================================ -->
+    <section id="view-generate" class="mode-view active">
+      <div class="page-head">
+        <div>
+          <h1>Generate Studio</h1>
+          <p class="muted">Clean Alabaster interface powered by Forge Neo on port 7860 — test checkpoints, stack LoRAs, apply Hires Fix, and compare epochs side by side.</p>
+        </div>
+        <div class="row-actions">
+          <span id="forgeStatusBadge" class="badge slate">Checking Forge Neo…</span>
+          <button type="button" class="btn secondary sm" id="forgeRefreshBtn">Refresh Forge</button>
+        </div>
+      </div>
+
+      <div id="forgeOfflineBanner" class="alert amber hidden">
+        <strong>Forge Neo is not reachable yet:</strong> <span id="forgeOfflineDetail">Waiting for port 7860…</span>
+      </div>
+
+      <div class="gen-layout">
+        <!-- Left Column: Generation Controls -->
+        <div class="stack">
+          <div class="card">
+            <div class="card-head-row">
+              <h2 class="card-title">Checkpoint &amp; LoRAs</h2>
+              <span id="genModelLoadingBadge" class="badge cobalt hidden">Loading checkpoint…</span>
+            </div>
+
+            <label class="field" style="margin-top: 8px;">
+              <span>Base Checkpoint</span>
+              <select id="genModelSelect">
+                <option value="">Connect to Forge Neo to load checkpoints…</option>
+              </select>
+            </label>
+
+            <div class="field" style="margin-top: 12px;">
+              <span>Add LoRA <span class="muted">(Forge + trained project epochs)</span></span>
+              <div class="lora-picker-row">
+                <select id="genLoraSelect">
+                  <option value="">Select a LoRA to add…</option>
+                </select>
+                <button type="button" class="btn secondary sm" id="genAddLoraBtn">+ Add</button>
+              </div>
+              <div id="genActiveLoras" class="lora-chips-list"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head-row">
+              <h2 class="card-title">Prompts</h2>
+              <span class="muted small">Ctrl/Cmd+Enter: Generate · Ctrl/Cmd+↑/↓: Weight ±0.1</span>
+            </div>
+
+            <label class="field" style="margin-top: 8px;">
+              <span>Prompt</span>
+              <textarea id="genPrompt" rows="4" placeholder="Describe your image… Highlight text and press Ctrl/Cmd + ↑ or ↓ to adjust weight."></textarea>
+            </label>
+
+            <label class="field" style="margin-top: 12px;">
+              <span>Negative Prompt</span>
+              <textarea id="genNegPrompt" rows="2" placeholder="lowres, blurry, bad anatomy, watermark…"></textarea>
+            </label>
+          </div>
+
+          <div class="card">
+            <h2 class="card-title">Sampling &amp; Resolution</h2>
+
+            <div class="form-row-2" style="margin-top: 10px;">
+              <label class="field">
+                <span>Sampler</span>
+                <select id="genSamplerSelect">
+                  <option value="Euler a">Euler a</option>
+                  <option value="DPM++ 2M">DPM++ 2M</option>
+                  <option value="DPM++ 2M SDE">DPM++ 2M SDE</option>
+                  <option value="DPM++ SDE">DPM++ SDE</option>
+                  <option value="Euler">Euler</option>
+                  <option value="DDIM">DDIM</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Scheduler</span>
+                <select id="genSchedulerSelect">
+                  <option value="Automatic">Automatic</option>
+                  <option value="Karras">Karras</option>
+                  <option value="Exponential">Exponential</option>
+                  <option value="Polyexponential">Polyexponential</option>
+                  <option value="SGM Uniform">SGM Uniform</option>
+                  <option value="Simple">Simple</option>
+                  <option value="Normal">Normal</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="field" style="margin-top: 12px;">
+              <span>Resolution</span>
+              <div class="preset-chips gen-res-pills" id="genResPills">
+                <button type="button" class="chip active" data-w="832" data-h="1152">832×1152</button>
+                <button type="button" class="chip" data-w="1152" data-h="832">1152×832</button>
+                <button type="button" class="chip" data-w="1024" data-h="1024">1024×1024</button>
+                <button type="button" class="chip" data-w="896" data-h="1152">896×1152</button>
+                <button type="button" class="chip" data-w="1152" data-h="896">1152×896</button>
+              </div>
+              <div class="form-row-2" style="margin-top: 8px;">
+                <label class="field compact">
+                  <span>Width</span>
+                  <input type="number" id="genWidth" value="832" step="64" min="256" max="2048" />
+                </label>
+                <label class="field compact">
+                  <span>Height</span>
+                  <input type="number" id="genHeight" value="1152" step="64" min="256" max="2048" />
+                </label>
+              </div>
+            </div>
+
+            <div class="form-row-4" style="margin-top: 12px;">
+              <label class="field compact">
+                <span>Steps</span>
+                <input type="number" id="genSteps" value="24" min="1" max="150" />
+              </label>
+              <label class="field compact">
+                <span>CFG Scale</span>
+                <input type="number" id="genCfg" value="4.5" step="0.5" min="1" max="30" />
+              </label>
+              <label class="field compact">
+                <span>Batch</span>
+                <input type="number" id="genBatchCount" value="1" min="1" max="8" />
+              </label>
+              <label class="field compact">
+                <span>Seed</span>
+                <div class="seed-input-wrap">
+                  <input type="number" id="genSeed" value="-1" />
+                  <button type="button" class="btn ghost sm icon-only" id="genRandomSeedBtn" title="Random seed (-1)">🎲</button>
+                  <button type="button" class="btn ghost sm icon-only" id="genReuseSeedBtn" title="Reuse last generated seed">♻</button>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <!-- Full Hires Fix Settings -->
+          <div class="card">
+            <div class="card-head-row">
+              <label class="checkbox-label">
+                <input type="checkbox" id="genEnableHr" />
+                <span class="card-title" style="margin: 0;">Hires Fix</span>
+              </label>
+              <span class="muted small">Also available on-demand on every gallery image</span>
+            </div>
+
+            <div id="genHrFields" class="hr-fields">
+              <div class="form-row-2" style="margin-top: 10px;">
+                <label class="field compact">
+                  <span>Upscaler</span>
+                  <select id="genHrUpscaler">
+                    <option value="Latent">Latent</option>
+                    <option value="4x-UltraSharp">4x-UltraSharp</option>
+                    <option value="R-ESRGAN 4x+">R-ESRGAN 4x+</option>
+                    <option value="ESRGAN_4x">ESRGAN_4x</option>
+                    <option value="Lanczos">Lanczos</option>
+                  </select>
+                </label>
+                <label class="field compact">
+                  <span>Upscale Factor</span>
+                  <input type="number" id="genHrScale" value="1.5" step="0.1" min="1.0" max="4.0" />
+                </label>
+              </div>
+              <div class="form-row-2" style="margin-top: 8px;">
+                <label class="field compact">
+                  <span>Hires Steps</span>
+                  <input type="number" id="genHrSteps" value="12" min="0" max="100" />
+                </label>
+                <label class="field compact">
+                  <span>Denoising Strength</span>
+                  <input type="number" id="genHrDenoising" value="0.35" step="0.05" min="0.05" max="1.0" />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Generate Action Bar -->
+          <div class="gen-actions-bar">
+            <button type="button" class="btn primary lg" id="genRunBtn" style="flex: 1;">Generate</button>
+            <button type="button" class="btn danger lg hidden" id="genInterruptBtn">Stop</button>
+          </div>
+
+          <div id="genProgressWrap" class="progress-wrap hidden">
+            <div class="progress-meta">
+              <span id="genProgressText">Generating…</span>
+              <span id="genProgressPct">0%</span>
+            </div>
+            <div class="progress-track lg"><div class="progress-fill" id="genProgressBar"></div></div>
+          </div>
+        </div>
+
+        <!-- Right Column: Generated Gallery + Quick Epoch Compare -->
+        <div class="stack">
+          <div class="card">
+            <div class="card-head-row">
+              <div>
+                <h2 class="card-title">Generated Gallery</h2>
+                <p class="muted small">Click <strong>Apply Hires Fix</strong> on any image to upscale that exact seed on demand.</p>
+              </div>
+              <button type="button" class="btn ghost sm" id="genClearGalleryBtn">Clear</button>
+            </div>
+            <div id="genGallery" class="gen-gallery">
+              <div class="empty-state">Your generated images will appear here. Press <strong>Generate</strong> or <strong>Ctrl/Cmd + Enter</strong>.</div>
+            </div>
+          </div>
+
+          <!-- Quick Epoch Compare Panel -->
+          <div class="card" id="epochCompareCard">
+            <div class="card-head-row">
+              <div>
+                <h2 class="card-title">Quick Epoch Compare</h2>
+                <p class="muted small">Run your current prompt, seed, and settings across selected LoRA epochs side by side.</p>
+              </div>
+              <button type="button" class="btn ghost sm" id="refreshCompareProjectsBtn">Refresh Epochs</button>
+            </div>
+
+            <div class="form-row-2" style="margin-top: 10px;">
+              <label class="field compact">
+                <span>Trained Project</span>
+                <select id="compareProjectSelect">
+                  <option value="">No trained epochs found yet…</option>
+                </select>
+              </label>
+              <label class="field compact">
+                <span>LoRA Weight</span>
+                <input type="number" id="compareLoraWeight" value="0.8" step="0.05" min="0.1" max="2.0" />
+              </label>
+            </div>
+
+            <div id="compareEpochsList" class="compare-epochs-list">
+              <span class="muted small">Select a trained project to pick epochs to compare.</span>
+            </div>
+
+            <div class="row-actions" style="margin-top: 12px;">
+              <button type="button" class="btn primary sm" id="runEpochCompareBtn">Run Epoch Compare</button>
+              <span id="compareProgressText" class="muted small"></span>
+            </div>
+
+            <div id="epochCompareGrid" class="epoch-compare-grid"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- MODE 2: LORA TRAINER (4-STEP WORKFLOW)                           -->
+    <!-- ================================================================ -->
+    <section id="view-trainer" class="mode-view">
     <!-- ================================================================ -->
     <!-- STEP 1: SETUP & MODEL                                            -->
     <!-- ================================================================ -->
@@ -290,7 +553,24 @@
             <button type="button" class="chip" data-w="1024" data-h="1024">1024 × 1024 Square</button>
             <button type="button" class="chip" data-w="1152" data-h="832">1152 × 832 Landscape</button>
           </div>
+          <button type="button" class="btn secondary sm" id="autoMatchOrientationsBtn" title="Match each photo's crop to its natural landscape (1152×832) or portrait (832×1152) orientation">Auto-Match Orientations</button>
           <span id="snapNotice" class="badge amber hidden">Snapped to multiple of 64</span>
+        </div>
+
+        <div class="crop-options-row">
+          <label class="checkbox-label">
+            <input type="checkbox" id="keepFullResToggle" />
+            <span>Keep full resolution (crop to aspect ratio only)</span>
+          </label>
+          <span class="muted small">Saves full-resolution cropped images &amp; Dataset ZIP; Kohya handles bucket resizing during training.</span>
+        </div>
+
+        <div id="applyCropsProgressWrap" class="progress-wrap hidden">
+          <div class="progress-meta">
+            <span id="applyCropsProgressText">Cropping 0 / 0…</span>
+            <span id="applyCropsProgressPct">0%</span>
+          </div>
+          <div class="progress-track lg"><div class="progress-fill" id="applyCropsProgressBar"></div></div>
         </div>
 
         <div id="dropZone" class="dropzone">
@@ -557,10 +837,76 @@
       </div>
 
       <!-- Collapsed Raw Training Log Drawer -->
-      <details class="card log-drawer" style="margin-top: 16px;">
-        <summary>Raw Kohya Training Log <span class="muted small">(collapsed by default)</span></summary>
+      <details class="card log-drawer" id="logDrawer" style="margin-top: 16px;">
+        <summary class="log-drawer-summary">
+          <span>Raw Kohya Training Log <span class="muted small">(collapsed by default)</span></span>
+        </summary>
+        <div class="log-toolbar">
+          <span id="logAutoFollowStatus" class="badge emerald">Auto-following</span>
+          <div class="row-actions">
+            <button type="button" class="btn secondary sm" id="jumpToLatestLogBtn">Jump to Latest ↓</button>
+            <button type="button" class="btn secondary sm" id="copyLogBtn">Copy Log</button>
+          </div>
+        </div>
         <pre id="rawLogOutput" class="log-pre">No training output yet.</pre>
       </details>
+    </section>
+
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- MODE 3: PNG INFO                                                 -->
+    <!-- ================================================================ -->
+    <section id="view-png-info" class="mode-view">
+      <div class="page-head">
+        <div>
+          <h1>PNG Info Inspector</h1>
+          <p class="muted">Drop any Forge Neo / A1111 PNG to inspect its prompt, LoRAs, sampler, scheduler, seed, and Hires Fix settings — works even if Forge Neo is offline.</p>
+        </div>
+        <div class="row-actions">
+          <button type="button" class="btn primary" id="pngInfoSendToGenBtn" disabled>Send to Generate →</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div id="pngInfoDropZone" class="dropzone">
+          <input type="file" id="pngInfoFileInput" accept="image/png,image/jpeg,image/webp" hidden />
+          <div class="dropzone-inner">
+            <strong>Drop a PNG image here</strong> or <button type="button" class="link-btn" id="pngInfoBrowseBtn">choose a file</button>
+            <span class="muted small">Extracts A1111 / Forge Neo generation parameters locally via Pillow (with Forge API fallback).</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="pngInfoResultWrap" class="grid-2-wide hidden" style="margin-top: 16px;">
+        <div class="card">
+          <div class="card-head-row">
+            <h2 class="card-title">Preview</h2>
+            <span id="pngInfoSourceBadge" class="badge cobalt">Local Pillow</span>
+          </div>
+          <div class="png-preview-frame">
+            <img id="pngInfoPreview" src="" alt="PNG Info preview" />
+          </div>
+        </div>
+
+        <div class="stack">
+          <div class="card">
+            <div class="card-head-row">
+              <h2 class="card-title">Parsed Generation Settings</h2>
+              <button type="button" class="btn primary sm" id="pngInfoSendToGenBtn2">Send to Generate →</button>
+            </div>
+            <div id="pngInfoParsedFields" class="png-parsed-fields"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head-row">
+              <h2 class="card-title">Raw Parameters</h2>
+              <button type="button" class="btn secondary sm" id="pngInfoCopyRawBtn">Copy Raw</button>
+            </div>
+            <pre id="pngInfoRaw" class="png-raw-pre">No metadata found.</pre>
+          </div>
+        </div>
+      </div>
     </section>
   </main>
 

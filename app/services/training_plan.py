@@ -287,7 +287,7 @@ def calculate_training_plan(
         "keep_tokens": keep_tokens,
         "resolution_width": snap_to_64(project.get("target_width", 832)),
         "resolution_height": snap_to_64(project.get("target_height", 1152)),
-        "enable_bucket": bool(mixed_orientations),
+        "enable_bucket": bool(mixed_orientations or project.get("keep_full_resolution", False)),
         "mixed_precision": mem.get("mixed_precision", "bf16"),
         "save_precision": mem.get("save_precision", "bf16"),
         "sdpa": bool(mem.get("sdpa", True)),

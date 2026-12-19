@@ -8,24 +8,24 @@ LOG_DIR="/workspace/logs"
 
 mkdir -p /workspace/models/checkpoints /workspace/models/vae /workspace/models/loras /workspace/lora "$LOG_DIR"
 
-echo "[Studio] Ensuring uv is available..."
+echo "[Plinth] Ensuring uv is available..."
 if ! command -v uv >/dev/null 2>&1; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
   export PATH="$HOME/.local/bin:$PATH"
 fi
 
 if [ ! -d "$STUDIO_DIR/.git" ]; then
-  echo "[Studio] Cloning SDXL LoRA Studio from $REPO_URL..."
+  echo "[Plinth] Cloning Plinth from $REPO_URL..."
   git clone --depth 1 "$REPO_URL" "$STUDIO_DIR"
 else
-  echo "[Studio] Pulling latest SDXL LoRA Studio..."
+  echo "[Plinth] Pulling latest Plinth..."
   git -C "$STUDIO_DIR" pull --ff-only || true
 fi
 
 cd "$STUDIO_DIR"
 
 if [ ! -d "$STUDIO_DIR/.venv" ]; then
-  echo "[Studio] Creating lightweight venv for SDXL LoRA Studio..."
+  echo "[Plinth] Creating lightweight venv for Plinth..."
   uv venv "$STUDIO_DIR/.venv"
 fi
 
@@ -46,19 +46,19 @@ for kohya_py in /venv/bin/python /venvs/kohya_ss/bin/python; do
   fi
 done
 
-echo "[Studio] Starting SDXL LoRA Studio on port 8080..."
+echo "[Plinth] Starting Plinth on port 8080..."
 export STUDIO_WORKSPACE_ROOT="/workspace"
 "$STUDIO_DIR/.venv/bin/uvicorn" app.main:app --host 0.0.0.0 --port 8080 > "$LOG_DIR/studio.log" 2>&1 &
 STUDIO_PID=$!
 
-echo "[Studio] Starting Forge Neo setup & server on port 7860 in background..."
+echo "[Plinth] Starting Forge Neo setup & server on port 7860 (streaming to Container Logs + $LOG_DIR/forge-neo.log)..."
 chmod +x "$STUDIO_DIR/runpod/install_forge_neo.sh"
-"$STUDIO_DIR/runpod/install_forge_neo.sh" > "$LOG_DIR/forge-neo.log" 2>&1 &
+"$STUDIO_DIR/runpod/install_forge_neo.sh" 2>&1 | tee -a "$LOG_DIR/forge-neo.log" &
 FORGE_PID=$!
 
-echo "[Studio] Services launched:"
-echo "  - SDXL LoRA Studio (port 8080) PID=$STUDIO_PID (log: $LOG_DIR/studio.log)"
-echo "  - Forge Neo        (port 7860) PID=$FORGE_PID (log: $LOG_DIR/forge-neo.log)"
+echo "[Plinth] Services launched:"
+echo "  - Plinth    (port 8080) PID=$STUDIO_PID (log: $LOG_DIR/studio.log)"
+echo "  - Forge Neo (port 7860) PID=$FORGE_PID (log: $LOG_DIR/forge-neo.log + Container Logs)"
 
-# Keep container alive while Studio runs
+# Keep container alive while Plinth runs
 wait "$STUDIO_PID"

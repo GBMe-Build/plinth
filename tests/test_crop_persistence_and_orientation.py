@@ -134,13 +134,15 @@ def test_apply_crops_rgba_png_jpeg_cmyk_and_flipped(client: TestClient, temp_wor
     assert (out[crops[0]["image_id"]]["target_width"], out[crops[0]["image_id"]]["target_height"]) == (1152, 832)
 
 
-def test_frontend_thumbnail_click_saves_before_switching(client: TestClient) -> None:
+def test_frontend_thumbnail_click_saves_asynchronously_while_switching_instantly(client: TestClient) -> None:
     js = client.get("/static/app.js").text
     assert "tile.onclick = () => selectCropperImage(img.id);" in js
-    body = js.split("async function selectCropperImage(", 1)[1].split("\n}\n", 1)[0]
-    assert "await queueCropSave(current);" in body
-    assert body.index("await queueCropSave(current);") < body.index("state.selectedImageId = id;")
+    body = js.split("function selectCropperImage(", 1)[1].split("\n}\n", 1)[0]
+    assert "queueCropSave(current);" in body
+    assert "await " not in body
+    assert "state.selectedImageId = id;" in body
     assert "ensureImageCrop(img);" in js.split("function renderCropper(", 1)[1]
+    assert "await flushPendingCropSaves();" in js.split("async function applyAllCrops(", 1)[1]
     html = client.get("/").text
     assert 'id="cropErrorBanner"' in html
-    assert 'btn.textContent = "Applying crops…";' in js
+    assert 'id="applyCropsProgressWrap"' in html

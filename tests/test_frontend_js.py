@@ -73,19 +73,81 @@ def test_cropper_prev_next_controls_present(client: TestClient) -> None:
         assert f'id="{element_id}"' in html
 
 
-def test_cropper_prev_next_wiring_saves_before_stepping(client: TestClient) -> None:
+def test_cropper_prev_next_wiring_switches_instantly_and_saves_in_background(client: TestClient) -> None:
     js = client.get("/static/app.js").text
     assert '$("cropPrevBtn").onclick = () => stepCropper(-1);' in js
     assert '$("cropNextBtn").onclick = () => stepCropper(1);' in js
-    step_body = js.split("async function stepCropper(", 1)[1].split("\n}\n", 1)[0]
-    assert "await saveSingleCrop(current);" in step_body
-    assert step_body.index("await saveSingleCrop(current);") < step_body.index("state.selectedImageId = target.id;")
+    step_body = js.split("function stepCropper(", 1)[1].split("\n}\n", 1)[0]
+    assert "queueCropSave(current);" in step_body
+    assert "await " not in step_body
+    assert "state.selectedImageId = target.id;" in step_body
     assert "queueCropSave(img)" in js.split("async function saveSingleCrop(", 1)[1].split("\n}\n", 1)[0]
-    assert 'method: "PUT"' in js.split("function queueCropSave(", 1)[1].split("\n}\n", 1)[0]
+    assert 'method: "PUT"' in js.split("function drainCropSaveQueue(", 1)[1].split("\n}\n", 1)[0]
+    assert "await flushPendingCropSaves();" in js.split("async function applyAllCrops(", 1)[1]
     # Keyboard arrows, ignoring typing in form fields
     assert 'e.key !== "ArrowLeft" && e.key !== "ArrowRight"' in js
     assert '["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName)' in js
     # Boundary disabling
     nav_body = js.split("function updateCropperNav(", 1)[1].split("\n}\n", 1)[0]
-    assert '$("cropPrevBtn").disabled = state.cropNavBusy || idx <= 0;' in nav_body
-    assert '$("cropNextBtn").disabled = state.cropNavBusy || idx >= images.length - 1;' in nav_body
+    assert '$("cropPrevBtn").disabled = idx <= 0;' in nav_body
+    assert '$("cropNextBtn").disabled = idx >= images.length - 1;' in nav_body
+
+
+def test_plinth_branding_nav_and_ui_controls(client: TestClient) -> None:
+    html = client.get("/").text
+    css = client.get("/static/styles.css").text
+    js = client.get("/static/app.js").text
+
+    assert "<title>Plinth</title>" in html
+    assert '<div class="brand-title">Plinth</div>' in html
+
+    # Exact top-bar navigation order: Generate | LoRA Trainer | PNG Info + Open Forge Neo
+    gen_pos = html.index('data-mode="generate">Generate</button>')
+    trainer_pos = html.index('data-mode="trainer">LoRA Trainer</button>')
+    png_pos = html.index('data-mode="png-info">PNG Info</button>')
+    forge_pos = html.index('id="topbarForgeBtn"')
+    assert gen_pos < trainer_pos < png_pos < forge_pos
+
+    # Cropper upgrades
+    for el_id in (
+        "autoMatchOrientationsBtn",
+        "keepFullResToggle",
+        "applyCropsProgressWrap",
+        "applyCropsProgressBar",
+    ):
+        assert f'id="{el_id}"' in html
+
+    # Generate, Hires Fix, Quick Epoch Compare, PNG Info
+    for el_id in (
+        "genModelSelect",
+        "genLoraSelect",
+        "genActiveLoras",
+        "genSamplerSelect",
+        "genSchedulerSelect",
+        "genEnableHr",
+        "genHrUpscaler",
+        "genHrSteps",
+        "genHrDenoising",
+        "genHrScale",
+        "epochCompareCard",
+        "runEpochCompareBtn",
+        "pngInfoDropZone",
+        "pngInfoSendToGenBtn",
+    ):
+        assert f'id="{el_id}"' in html
+
+    # Log drawer upgrades: crisp white bg + black text, Copy Log, Jump to Latest, smart auto-follow
+    assert "background: #FFFFFF !important;" in css
+    assert "color: #111827 !important;" in css
+    assert 'id="copyLogBtn"' in html
+    assert 'id="jumpToLatestLogBtn"' in html
+    assert "state.logAutoFollow" in js
+
+    # Incremental sample gallery (no flashing innerHTML rebuild on every poll)
+    assert "function renderSampleGalleryIncremental(" in js
+    assert "data-sample-key" in js
+
+    # Prompt keyboard shortcuts
+    assert "function adjustPromptWeight(" in js
+    assert 'e.key === "ArrowUp" || e.key === "ArrowDown"' in js
+    assert 'e.key === "Enter"' in js

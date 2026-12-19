@@ -1,13 +1,16 @@
-"""FastAPI application for SDXL LoRA Studio."""
+"""FastAPI application for Plinth (Generate · LoRA Trainer · PNG Info)."""
 
 from __future__ import annotations
 
+import base64
+import json
 import shutil
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -22,7 +25,10 @@ from app.config import (
 )
 from app.models import (
     ApplyCropsRequest,
+    CropOptionsRequest,
     CropSpec,
+    ForgeOptionsRequest,
+    ForgePngInfoRequest,
     BulkCaptionRequest,
     CaptionUpdateRequest,
     CivitaiKeyRequest,
@@ -41,12 +47,23 @@ from app.services.captions import (
 )
 from app.services.downloader import download_manager, list_local_models
 from app.services.gpu import detect_gpu
+from app.services.forge_proxy import (
+    ForgeOfflineError,
+    check_forge_status,
+    forge_request,
+    list_local_project_loras,
+)
 from app.services.imaging import (
     analyze_image,
     apply_crop_and_save,
+    auto_match_image_orientations,
     export_dataset_zip,
     import_dataset_zip,
     snap_to_64,
+)
+from app.services.png_info import (
+    extract_png_parameters,
+    parse_a1111_parameters,
 )
 from app.services.trainer import detect_kohya_environment, training_runner
 from app.services.checkpoint_sanitizer import prepare_checkpoint_for_kohya
@@ -355,13 +372,101 @@ def api_get_cropped_image(slug: str, image_id: str) -> FileResponse:
     raise HTTPException(status_code=404, detail="Cropped image not found.")
 
 
-@app.post("/api/projects/{slug}/crop")
-def api_apply_crops(slug: str, body: ApplyCropsRequest) -> dict[str, Any]:
+class CropJobManager:
+    """Tracks live progress for Apply Crops background jobs per project."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._jobs: dict[str, dict[str, Any]] = {}
+
+    def get_status(self, slug: str) -> dict[str, Any]:
+        with self._lock:
+            job = self._jobs.get(slug)
+            if not job:
+                return {
+                    "status": "idle",
+                    "completed": 0,
+                    "total": 0,
+                    "percent": 0,
+                    "current_filename": "",
+                    "error": "",
+                    "result": None,
+                }
+            return dict(job)
+
+    def start(self, slug: str, body: ApplyCropsRequest) -> dict[str, Any]:
+        project = _require_project(slug)
+        images = project.get("images", [])
+        if not images:
+            raise HTTPException(status_code=400, detail="Upload images before cropping.")
+
+        with self._lock:
+            existing = self._jobs.get(slug)
+            if existing and existing.get("status") == "running":
+                return dict(existing)
+            state: dict[str, Any] = {
+                "status": "running",
+                "completed": 0,
+                "total": len(images),
+                "percent": 0,
+                "current_filename": images[0].get("original_filename", ""),
+                "error": "",
+                "result": None,
+            }
+            self._jobs[slug] = state
+
+        def _worker() -> None:
+            def _on_progress(done: int, total: int, filename: str) -> None:
+                with self._lock:
+                    job = self._jobs.get(slug)
+                    if job:
+                        job["completed"] = done
+                        job["total"] = total
+                        job["percent"] = int(round((done / max(1, total)) * 100))
+                        job["current_filename"] = filename
+
+            try:
+                result = _run_apply_crops(slug, body, progress_cb=_on_progress)
+                with self._lock:
+                    job = self._jobs.get(slug)
+                    if job:
+                        job["status"] = "completed"
+                        job["completed"] = job["total"]
+                        job["percent"] = 100
+                        job["current_filename"] = ""
+                        job["result"] = result
+            except Exception as exc:
+                with self._lock:
+                    job = self._jobs.get(slug)
+                    if job:
+                        job["status"] = "error"
+                        job["error"] = str(exc)
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        return self.get_status(slug)
+
+
+crop_job_manager = CropJobManager()
+
+
+def _run_apply_crops(
+    slug: str,
+    body: ApplyCropsRequest,
+    progress_cb: Optional[Any] = None,
+) -> dict[str, Any]:
     project = _require_project(slug)
     dirs = project_store.ensure_project_dirs(slug)
     images = project.get("images", [])
     if not images:
         raise HTTPException(status_code=400, detail="Upload images before cropping.")
+
+    keep_full_res = (
+        bool(body.keep_full_resolution)
+        if body.keep_full_resolution is not None
+        else bool(project.get("keep_full_resolution", False))
+    )
+    project["keep_full_resolution"] = keep_full_res
 
     gpu = detect_gpu()
     prelim_plan = calculate_training_plan(project=project, image_count=len(images), gpu_info=gpu)
@@ -376,6 +481,7 @@ def api_apply_crops(slug: str, body: ApplyCropsRequest) -> dict[str, Any]:
     crops_by_id = {c.image_id: c for c in body.crops}
     ext = "jpg" if body.output_format == "jpeg" else "png"
     upscale_warnings = 0
+    total = len(images)
 
     for idx, img in enumerate(images, start=1):
         img_id = img["id"]
@@ -403,11 +509,14 @@ def api_apply_crops(slug: str, body: ApplyCropsRequest) -> dict[str, Any]:
             target_w=tw,
             target_h=th,
             output_format=body.output_format,
+            keep_full_resolution=keep_full_res,
         )
 
         img["crop"] = {"x": x, "y": y, "w": w, "h": h}
-        img["target_width"] = result["width"]
-        img["target_height"] = result["height"]
+        img["target_width"] = tw if keep_full_res else result["width"]
+        img["target_height"] = th if keep_full_res else result["height"]
+        img["cropped_width"] = result["width"]
+        img["cropped_height"] = result["height"]
         img["upscale_warning"] = result["upscale_warning"]
         img["cropped"] = True
         img["cropped_filename"] = dest_name
@@ -418,9 +527,13 @@ def api_apply_crops(slug: str, body: ApplyCropsRequest) -> dict[str, Any]:
         if img.get("caption_raw"):
             write_caption_file(subset_dir, dest_name, img["caption_raw"])
 
+        if progress_cb:
+            progress_cb(idx, total, img.get("original_filename", dest_name))
+
     mixed = _has_mixed_orientations(images)
     project["cropped_dir"] = str(subset_dir)
     project["mixed_orientations"] = mixed
+    project["keep_full_resolution"] = keep_full_res
     project["images"] = images
     project = project_store.save_project(slug, project)
 
@@ -437,10 +550,52 @@ def api_apply_crops(slug: str, body: ApplyCropsRequest) -> dict[str, Any]:
         "cropped_count": len(images),
         "cropped_dir": str(subset_dir),
         "mixed_orientations": mixed,
+        "keep_full_resolution": keep_full_res,
         "enable_bucket": plan["enable_bucket"],
         "upscale_warnings": upscale_warnings,
         "images": images,
         "plan": plan,
+    }
+
+
+@app.post("/api/projects/{slug}/crop")
+def api_apply_crops(slug: str, body: ApplyCropsRequest) -> dict[str, Any]:
+    return _run_apply_crops(slug, body)
+
+
+@app.post("/api/projects/{slug}/crop/start")
+def api_start_apply_crops(slug: str, body: ApplyCropsRequest) -> dict[str, Any]:
+    return crop_job_manager.start(slug, body)
+
+
+@app.get("/api/projects/{slug}/crop/progress")
+def api_crop_progress(slug: str) -> dict[str, Any]:
+    _require_project(slug)
+    return crop_job_manager.get_status(slug)
+
+
+@app.put("/api/projects/{slug}/crop/options")
+def api_update_crop_options(slug: str, body: CropOptionsRequest) -> dict[str, Any]:
+    project = _require_project(slug)
+    project["keep_full_resolution"] = bool(body.keep_full_resolution)
+    project = project_store.save_project(slug, project)
+    return {"ok": True, "keep_full_resolution": project["keep_full_resolution"]}
+
+
+@app.post("/api/projects/{slug}/crop/auto-match-orientations")
+def api_auto_match_orientations(slug: str) -> dict[str, Any]:
+    project = _require_project(slug)
+    images = project.get("images", [])
+    updated = auto_match_image_orientations(images)
+    mixed = _has_mixed_orientations(images)
+    project["images"] = images
+    project["mixed_orientations"] = mixed
+    project = project_store.save_project(slug, project)
+    return {
+        "ok": True,
+        "updated_count": updated,
+        "mixed_orientations": mixed,
+        "images": images,
     }
 
 
@@ -463,6 +618,7 @@ def api_save_single_crop(slug: str, image_id: str, spec: CropSpec) -> dict[str, 
     img["crop"] = {"x": x, "y": y, "w": w, "h": h}
     img["target_width"] = tw
     img["target_height"] = th
+    keep_full_res = bool(project.get("keep_full_resolution", False))
 
     cropped_dir = project.get("cropped_dir")
     if img.get("cropped") and img.get("cropped_filename") and cropped_dir and Path(cropped_dir).is_dir():
@@ -479,9 +635,12 @@ def api_save_single_crop(slug: str, image_id: str, spec: CropSpec) -> dict[str, 
             target_w=tw,
             target_h=th,
             output_format="jpeg" if ext in ("jpg", "jpeg") else "png",
+            keep_full_resolution=keep_full_res,
         )
-        img["target_width"] = result["width"]
-        img["target_height"] = result["height"]
+        img["target_width"] = tw if keep_full_res else result["width"]
+        img["target_height"] = th if keep_full_res else result["height"]
+        img["cropped_width"] = result["width"]
+        img["cropped_height"] = result["height"]
         img["upscale_warning"] = result["upscale_warning"]
         if img.get("caption_raw"):
             write_caption_file(Path(cropped_dir), img["cropped_filename"], img["caption_raw"])
@@ -795,3 +954,250 @@ def api_download_epoch(slug: str, filename: str) -> FileResponse:
         media_type="application/octet-stream",
         filename=safe_name,
     )
+
+
+# ---------------------------------------------------------------------------
+# Forge Neo Overlay Proxy (/api/forge/...) & PNG Info
+# ---------------------------------------------------------------------------
+
+def _handle_forge_error(exc: ForgeOfflineError) -> HTTPException:
+    return HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+@app.get("/api/forge/status")
+async def api_forge_status() -> dict[str, Any]:
+    return await check_forge_status()
+
+
+@app.get("/api/forge/sd-models")
+async def api_forge_sd_models() -> Any:
+    try:
+        return await forge_request("GET", "/sdapi/v1/sd-models", timeout=15.0)
+    except ForgeOfflineError as exc:
+        raise _handle_forge_error(exc) from exc
+
+
+@app.get("/api/forge/loras")
+async def api_forge_loras() -> dict[str, Any]:
+    """Return LoRAs from Forge Neo merged with locally trained Plinth project epochs."""
+    forge_loras: list[dict[str, Any]] = []
+    forge_online = True
+    try:
+        raw = await forge_request("GET", "/sdapi/v1/loras", timeout=15.0)
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, dict):
+                    forge_loras.append(
+                        {
+                            "name": item.get("name") or item.get("alias") or "",
+                            "alias": item.get("alias") or item.get("name") or "",
+                            "path": item.get("path") or "",
+                            "source": "forge",
+                        }
+                    )
+    except ForgeOfflineError:
+        forge_online = False
+
+    local_loras = list_local_project_loras()
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    # Put project LoRAs first so trained epochs are easy to pick
+    for item in local_loras:
+        key = str(item.get("name", "")).lower()
+        if key and key not in seen:
+            seen.add(key)
+            merged.append(item)
+
+    for item in forge_loras:
+        key = str(item.get("name", "")).lower()
+        if key and key not in seen:
+            seen.add(key)
+            merged.append(item)
+
+    return {
+        "online": forge_online,
+        "loras": merged,
+    }
+
+
+@app.get("/api/forge/project-epochs")
+def api_forge_project_epochs() -> dict[str, Any]:
+    """Return all Plinth projects that have saved LoRA epochs (for Quick Epoch Compare)."""
+    projects_out: list[dict[str, Any]] = []
+    for proj in project_store.list_projects():
+        slug = proj.get("slug", "")
+        out_dir = project_store.project_dir(slug) / "output"
+        if not out_dir.exists():
+            continue
+        epochs = []
+        for f in sorted(out_dir.glob("*.safetensors")):
+            if f.is_file():
+                epochs.append(
+                    {
+                        "filename": f.name,
+                        "stem": f.stem,
+                        "size_mb": round(f.stat().st_size / (1024 * 1024), 1),
+                    }
+                )
+        if epochs:
+            projects_out.append(
+                {
+                    "slug": slug,
+                    "name": proj.get("name", slug),
+                    "trigger_word": proj.get("trigger_word", ""),
+                    "epochs": epochs,
+                }
+            )
+    return {"projects": projects_out}
+
+
+@app.get("/api/forge/samplers")
+async def api_forge_samplers() -> Any:
+    try:
+        return await forge_request("GET", "/sdapi/v1/samplers", timeout=15.0)
+    except ForgeOfflineError as exc:
+        raise _handle_forge_error(exc) from exc
+
+
+@app.get("/api/forge/schedulers")
+async def api_forge_schedulers() -> Any:
+    try:
+        return await forge_request("GET", "/sdapi/v1/schedulers", timeout=15.0)
+    except ForgeOfflineError as exc:
+        raise _handle_forge_error(exc) from exc
+
+
+@app.get("/api/forge/upscalers")
+async def api_forge_upscalers() -> Any:
+    try:
+        return await forge_request("GET", "/sdapi/v1/upscalers", timeout=15.0)
+    except ForgeOfflineError as exc:
+        raise _handle_forge_error(exc) from exc
+
+
+@app.get("/api/forge/options")
+async def api_forge_get_options() -> Any:
+    try:
+        return await forge_request("GET", "/sdapi/v1/options", timeout=15.0)
+    except ForgeOfflineError as exc:
+        raise _handle_forge_error(exc) from exc
+
+
+@app.post("/api/forge/options")
+async def api_forge_set_options(body: ForgeOptionsRequest) -> Any:
+    payload: dict[str, Any] = dict(body.extra)
+    if body.sd_model_checkpoint is not None:
+        payload["sd_model_checkpoint"] = body.sd_model_checkpoint
+    try:
+        res = await forge_request("POST", "/sdapi/v1/options", json_body=payload, timeout=120.0)
+        return {"ok": True, "result": res}
+    except ForgeOfflineError as exc:
+        raise _handle_forge_error(exc) from exc
+
+
+@app.post("/api/forge/txt2img")
+async def api_forge_txt2img(payload: dict[str, Any] = Body(...)) -> Any:
+    try:
+        res = await forge_request("POST", "/sdapi/v1/txt2img", json_body=payload, timeout=300.0)
+    except ForgeOfflineError as exc:
+        raise _handle_forge_error(exc) from exc
+
+    # Enrich response with parsed info/seeds for easy gallery & Hires Fix reuse
+    info_obj: dict[str, Any] = {}
+    raw_info = res.get("info") if isinstance(res, dict) else None
+    if isinstance(raw_info, str):
+        try:
+            info_obj = json.loads(raw_info)
+        except ValueError:
+            info_obj = {}
+    elif isinstance(raw_info, dict):
+        info_obj = raw_info
+
+    if isinstance(res, dict):
+        res["parsed_info"] = info_obj
+    return res
+
+
+@app.get("/api/forge/progress")
+async def api_forge_progress() -> Any:
+    try:
+        return await forge_request("GET", "/sdapi/v1/progress?skip_current_image=false", timeout=10.0)
+    except ForgeOfflineError as exc:
+        raise _handle_forge_error(exc) from exc
+
+
+@app.post("/api/forge/interrupt")
+async def api_forge_interrupt() -> Any:
+    try:
+        res = await forge_request("POST", "/sdapi/v1/interrupt", timeout=10.0)
+        return {"ok": True, "result": res}
+    except ForgeOfflineError as exc:
+        raise _handle_forge_error(exc) from exc
+
+
+@app.post("/api/forge/png-info")
+async def api_forge_png_info_upload(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Parse A1111/Forge PNG metadata locally via Pillow, falling back to Forge API if needed."""
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    raw_params = extract_png_parameters(data)
+    source = "local"
+
+    if not raw_params:
+        # Fallback to Forge Neo /sdapi/v1/png-info if online
+        b64 = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+        try:
+            forge_res = await forge_request(
+                "POST", "/sdapi/v1/png-info", json_body={"image": b64}, timeout=15.0
+            )
+            if isinstance(forge_res, dict) and forge_res.get("info"):
+                raw_params = str(forge_res["info"]).strip()
+                source = "forge"
+        except ForgeOfflineError:
+            pass
+
+    parsed = parse_a1111_parameters(raw_params)
+    return {
+        "ok": True,
+        "source": source,
+        "has_metadata": bool(raw_params),
+        "raw_parameters": raw_params,
+        "parsed": parsed,
+    }
+
+
+@app.post("/api/forge/png-info/base64")
+async def api_forge_png_info_base64(body: ForgePngInfoRequest) -> dict[str, Any]:
+    """Parse A1111/Forge PNG metadata from a base64 image string (works offline too)."""
+    b64_str = body.image.strip()
+    raw_b64 = b64_str.split(",", 1)[1] if "," in b64_str else b64_str
+    try:
+        data = base64.b64decode(raw_b64)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid base64 image data.") from exc
+
+    raw_params = extract_png_parameters(data)
+    source = "local"
+
+    if not raw_params:
+        try:
+            forge_res = await forge_request(
+                "POST", "/sdapi/v1/png-info", json_body={"image": b64_str}, timeout=15.0
+            )
+            if isinstance(forge_res, dict) and forge_res.get("info"):
+                raw_params = str(forge_res["info"]).strip()
+                source = "forge"
+        except ForgeOfflineError:
+            pass
+
+    parsed = parse_a1111_parameters(raw_params)
+    return {
+        "ok": True,
+        "source": source,
+        "has_metadata": bool(raw_params),
+        "raw_parameters": raw_params,
+        "parsed": parsed,
+    }

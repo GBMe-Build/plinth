@@ -1,4 +1,4 @@
-"""Pydantic data models for SDXL LoRA Studio."""
+"""Pydantic data models for Plinth."""
 
 from __future__ import annotations
 
@@ -48,6 +48,7 @@ class ProjectSetupRequest(BaseModel):
     target_width: int = Field(default=832, ge=256, le=2048)
     target_height: int = Field(default=1152, ge=256, le=2048)
     use_pony_score_tags: bool = Field(default=False)
+    keep_full_resolution: bool = Field(default=False)
 
 
 class CropSpec(BaseModel):
@@ -95,6 +96,11 @@ class CropSpec(BaseModel):
 class ApplyCropsRequest(BaseModel):
     crops: list[CropSpec]
     output_format: Literal["png", "jpeg"] = "png"
+    keep_full_resolution: Optional[bool] = None
+
+
+class CropOptionsRequest(BaseModel):
+    keep_full_resolution: bool = False
 
 
 class GenerateCaptionsRequest(BaseModel):
@@ -147,3 +153,12 @@ class ApiMessage(BaseModel):
     ok: bool = True
     message: str = ""
     data: Optional[dict[str, Any]] = None
+
+
+class ForgeOptionsRequest(BaseModel):
+    sd_model_checkpoint: Optional[str] = None
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class ForgePngInfoRequest(BaseModel):
+    image: str = Field(..., min_length=1)
