@@ -42,7 +42,7 @@ def compute_auto_center_crop(
         crop_w = 1.0
         crop_h = src_ratio / tgt_ratio
         x = 0.0
-        y = max(0.0, min(1.0 - crop_h, (1.0 - crop_h) * 0.35))
+        y = (1.0 - crop_h) / 2.0
 
     return {
         "x": round(max(0.0, min(1.0, x)), 6),
@@ -50,6 +50,23 @@ def compute_auto_center_crop(
         "w": round(max(0.01, min(1.0, crop_w)), 6),
         "h": round(max(0.01, min(1.0, crop_h)), 6),
     }
+
+
+def orientation_target(
+    orig_w: int, orig_h: int, project_w: int, project_h: int
+) -> tuple[int, int]:
+    """Pick the target size matching the photo's own orientation.
+
+    Landscape photos (wider than tall) get the landscape target
+    (long side x short side), portrait photos get the portrait target.
+    Square photos, or a square project resolution, keep the project default.
+    """
+    if project_w == project_h or orig_w == orig_h:
+        return project_w, project_h
+    long_side, short_side = max(project_w, project_h), min(project_w, project_h)
+    if orig_w > orig_h:
+        return long_side, short_side
+    return short_side, long_side
 
 
 def check_upscale_warning(
@@ -146,6 +163,7 @@ def analyze_image(
             best_dist = dist
             duplicate_of = other_id
 
+    target_w, target_h = orientation_target(width, height, target_w, target_h)
     default_crop = compute_auto_center_crop(width, height, target_w, target_h)
     upscale_info = check_upscale_warning(
         width, height, default_crop["w"], default_crop["h"], target_w, target_h

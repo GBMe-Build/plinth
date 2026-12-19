@@ -687,3 +687,5 @@ input:focus, select:focus, textarea:focus {
   font-weight: 700;
 }
 .cropper-nav-hint { text-align: center; margin: 8px 0 0; }
+
+.alert.red { background: #FEF2F2; color: #991B1B; border: 1px solid #FECACA; font-weight: 600; }

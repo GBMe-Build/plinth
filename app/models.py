@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from enum import Enum
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ModelFamily(str, Enum):
@@ -52,13 +52,44 @@ class ProjectSetupRequest(BaseModel):
 
 class CropSpec(BaseModel):
     image_id: str
-    # Normalized 0..1 coordinates in source image space
+    # Normalized 0..1 coordinates in source image space.
+    # Tiny floating-point overshoot from the browser (e.g. x = -1e-7 or
+    # x + w = 1.0000001) is clamped instead of rejected with HTTP 422.
     x: float = Field(ge=0.0, le=1.0)
     y: float = Field(ge=0.0, le=1.0)
     w: float = Field(gt=0.0, le=1.0)
     h: float = Field(gt=0.0, le=1.0)
     target_width: int = Field(ge=256, le=2048)
     target_height: int = Field(ge=256, le=2048)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _clamp_box(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        for key in ("x", "y", "w", "h"):
+            try:
+                v = float(data.get(key))
+            except (TypeError, ValueError):
+                continue
+            if v != v:  # NaN
+                continue
+            if key in ("w", "h"):
+                v = min(1.0, max(v, 1e-3))
+            else:
+                v = min(1.0, max(v, 0.0))
+            data[key] = v
+        try:
+            x, w = float(data["x"]), float(data["w"])
+            if x + w > 1.0:
+                data["x"] = max(0.0, 1.0 - w)
+            y, h = float(data["y"]), float(data["h"])
+            if y + h > 1.0:
+                data["y"] = max(0.0, 1.0 - h)
+        except (KeyError, TypeError, ValueError):
+            pass
+        return data
 
 
 class ApplyCropsRequest(BaseModel):

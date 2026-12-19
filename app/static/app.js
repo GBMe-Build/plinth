@@ -21,6 +21,8 @@ const state = {
   captionPollTimer: null,
   trainPollTimer: null,
   cropNavBusy: false,
+  cropSaveChain: Promise.resolve(),
+  applyingCrops: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -38,8 +40,15 @@ async function api(path, options = {}) {
   const contentType = res.headers.get("content-type") || "";
   const data = contentType.includes("application/json") ? await res.json() : await res.text();
   if (!res.ok) {
-    const detail = (data && data.detail) || (typeof data === "string" ? data : "Request failed");
-    throw new Error(detail);
+    let detail = (data && data.detail) || (typeof data === "string" ? data : "Request failed");
+    if (Array.isArray(detail)) {
+      detail = detail
+        .map((d) => (d && d.msg ? ((d.loc || []).slice(1).join(".") + ": " + d.msg).replace(/^: /, "") : String(d)))
+        .join("; ");
+    } else if (detail && typeof detail === "object") {
+      detail = JSON.stringify(detail);
+    }
+    throw new Error(detail || "Request failed (HTTP " + res.status + ")");
   }
   return data;
 }
@@ -364,11 +373,7 @@ function renderPhotoGallery() {
   images.forEach((img) => {
     const tile = document.createElement("div");
     tile.className = "photo-tile" + (img.id === state.selectedImageId ? " selected" : "");
-    tile.onclick = () => {
-      state.selectedImageId = img.id;
-      renderPhotoGallery();
-      renderCropper();
-    };
+    tile.onclick = () => selectCropperImage(img.id);
 
     const warnCount = (img.warnings || []).length + (img.upscale_warning ? 1 : 0);
     const orient = img.target_width > img.target_height ? "Land" : img.target_height > img.target_width ? "Port" : "Sq";
@@ -422,7 +427,7 @@ function computeAutoCenterCropJS(origW, origH, targetW, targetH) {
     x = (1 - w) / 2;
   } else {
     h = srcRatio / tgtRatio;
-    y = Math.max(0, Math.min(1 - h, (1 - h) * 0.35));
+    y = (1 - h) / 2;
   }
   return { x, y, w, h };
 }
@@ -464,6 +469,7 @@ function renderCropper() {
     return;
   }
 
+  ensureImageCrop(img);
   $("cropperEmpty").classList.add("hidden");
   $("perImageFlipBtn").disabled = false;
   $("resetCropBtn").disabled = false;
@@ -491,8 +497,11 @@ function renderCropper() {
     const imageEl = new Image();
     imageEl.dataset.src = srcUrl;
     imageEl.onload = () => {
+      // Ignore stale loads if the user already switched to another photo.
+      if (state.selectedImageId !== img.id) return;
       state.cropImgEl = imageEl;
-      drawCropCanvas(img);
+      const current = getSelectedImage() || img;
+      drawCropCanvas(current);
     };
     imageEl.src = srcUrl;
   } else {
@@ -552,6 +561,15 @@ function drawCropCanvas(img) {
   ctx.strokeRect(cx, cy, bw, bh);
 }
 
+// Landscape photos get the landscape target, portrait photos the portrait
+// target; square photos or a square project resolution keep the default.
+function orientationTargetJS(origW, origH, projW, projH) {
+  if (projW === projH || origW === origH) return [projW, projH];
+  const longSide = Math.max(projW, projH);
+  const shortSide = Math.min(projW, projH);
+  return origW > origH ? [longSide, shortSide] : [shortSide, longSide];
+}
+
 function updateGlobalResolution(w, h, applyToAll = true) {
   const sw = snapTo64(w);
   const sh = snapTo64(h);
@@ -565,9 +583,10 @@ function updateGlobalResolution(w, h, applyToAll = true) {
     state.project.target_height = sh;
     if (applyToAll && state.project.images) {
       state.project.images.forEach((img) => {
-        img.target_width = sw;
-        img.target_height = sh;
-        img.crop = computeAutoCenterCropJS(img.width, img.height, sw, sh);
+        const [tw, th] = orientationTargetJS(img.width, img.height, sw, sh);
+        img.target_width = tw;
+        img.target_height = th;
+        img.crop = computeAutoCenterCropJS(img.width, img.height, tw, th);
       });
       renderPhotoGallery();
       renderCropper();
@@ -585,11 +604,24 @@ async function uploadPhotoFiles(fileList) {
   showToast("Uploading " + fileList.length + " photo(s)…");
 
   try {
+    // Keep crop edits on photos already in the dataset (the server copy may
+    // lag behind what is on screen for the photo currently being edited).
+    const localById = new Map((state.project.images || []).map((i) => [i.id, i]));
+    const current = getSelectedImage();
+    if (current) {
+      try { await queueCropSave(current); } catch (e) { console.warn(e); }
+    }
     const res = await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/images", {
       method: "POST",
       body: fd,
     });
-    state.project.images = res.images;
+    state.project.images = res.images.map((srv) => {
+      const loc = localById.get(srv.id);
+      if (loc && loc.crop) {
+        return { ...srv, crop: { ...loc.crop }, target_width: loc.target_width, target_height: loc.target_height };
+      }
+      return srv;
+    });
     state.readiness = res.readiness;
     if (!state.selectedImageId && res.images.length) {
       state.selectedImageId = res.images[0].id;
@@ -601,6 +633,87 @@ async function uploadPhotoFiles(fileList) {
   } catch (err) {
     showToast("Upload failed: " + err.message);
   }
+}
+
+function clampNum(v, lo, hi, fallback) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(lo, Math.min(hi, n));
+}
+
+// Make sure an image always has a valid crop box and target size, without
+// touching a crop the user already set.
+function ensureImageCrop(img) {
+  if (!img) return img;
+  img.target_width = snapTo64(img.target_width || (state.project && state.project.target_width) || 832);
+  img.target_height = snapTo64(img.target_height || (state.project && state.project.target_height) || 1152);
+  const c = img.crop;
+  if (!c || ![c.x, c.y, c.w, c.h].every((v) => Number.isFinite(Number(v))) || Number(c.w) <= 0 || Number(c.h) <= 0) {
+    img.crop = computeAutoCenterCropJS(img.width, img.height, img.target_width, img.target_height);
+    return img;
+  }
+  const w = clampNum(c.w, 0.001, 1, 1);
+  const h = clampNum(c.h, 0.001, 1, 1);
+  img.crop = {
+    x: clampNum(c.x, 0, 1 - w, 0),
+    y: clampNum(c.y, 0, 1 - h, 0),
+    w,
+    h,
+  };
+  return img;
+}
+
+// Crop payload with values clamped to the 0..1 range the server accepts.
+function cropSpecFor(img) {
+  ensureImageCrop(img);
+  const r6 = (v) => Math.round(v * 1e6) / 1e6;
+  const w = r6(img.crop.w);
+  const h = r6(img.crop.h);
+  return {
+    image_id: img.id,
+    x: r6(Math.max(0, Math.min(1 - w, img.crop.x))),
+    y: r6(Math.max(0, Math.min(1 - h, img.crop.y))),
+    w,
+    h,
+    target_width: img.target_width,
+    target_height: img.target_height,
+  };
+}
+
+// Save one photo's crop. Saves run one after another (never in parallel), so
+// rapid thumbnail clicks can't race each other or overwrite a newer crop.
+function queueCropSave(img) {
+  if (!img || !state.project) return Promise.resolve();
+  const slug = state.project.slug;
+  const spec = cropSpecFor(img);
+  const run = state.cropSaveChain.then(() =>
+    api("/api/projects/" + encodeURIComponent(slug) + "/images/" + encodeURIComponent(spec.image_id) + "/crop", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(spec),
+    })
+  );
+  state.cropSaveChain = run.catch(() => {});
+  return run;
+}
+
+// Thumbnail click: save the photo being edited, then show the clicked photo
+// with its own saved crop (position, zoom, and orientation).
+async function selectCropperImage(id) {
+  if (!state.project) return;
+  if (id === state.selectedImageId) return;
+  const current = getSelectedImage();
+  if (current) {
+    try {
+      await queueCropSave(current);
+    } catch (err) {
+      showToast("Could not save crop for " + current.original_filename + ": " + err.message);
+    }
+  }
+  if (!cropperImages().some((i) => i.id === id)) return;
+  state.selectedImageId = id;
+  renderPhotoGallery();
+  renderCropper();
 }
 
 function cropperImages() {
@@ -623,27 +736,17 @@ function updateCropperNav() {
 }
 
 async function saveSingleCrop(img) {
-  const res = await api(
-    "/api/projects/" + encodeURIComponent(state.project.slug) + "/images/" + encodeURIComponent(img.id) + "/crop",
-    {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        image_id: img.id,
-        x: img.crop.x,
-        y: img.crop.y,
-        w: img.crop.w,
-        h: img.crop.h,
-        target_width: img.target_width,
-        target_height: img.target_height,
-      }),
+  const res = await queueCropSave(img);
+  // Merge only this image's server-side fields back, keeping the local crop
+  // and orientation exactly as the user left them, and without replacing the
+  // object other photos' unsaved adjustments live on.
+  if (res && res.image) {
+    const local = cropperImages().find((x) => x.id === img.id);
+    if (local) {
+      local.cropped = res.image.cropped;
+      local.cropped_filename = res.image.cropped_filename;
+      local.upscale_warning = res.image.upscale_warning;
     }
-  );
-  // Merge only this image back, so unsaved adjustments on other photos stay intact.
-  if (res.image) {
-    const images = cropperImages();
-    const i = images.findIndex((x) => x.id === img.id);
-    if (i >= 0) images[i] = res.image;
   }
   return res;
 }
@@ -677,21 +780,35 @@ async function stepCropper(delta) {
   if (tile && tile.scrollIntoView) tile.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 
+function setCropError(msg) {
+  const banner = $("cropErrorBanner");
+  if (!banner) return;
+  if (msg) {
+    banner.textContent = msg;
+    banner.classList.remove("hidden");
+  } else {
+    banner.textContent = "";
+    banner.classList.add("hidden");
+  }
+}
+
 async function applyAllCrops() {
+  if (state.applyingCrops) return;
   if (!state.project || !state.project.images || !state.project.images.length) {
     return showToast("Upload at least one photo first.");
   }
-  const crops = state.project.images.map((img) => ({
-    image_id: img.id,
-    x: img.crop.x,
-    y: img.crop.y,
-    w: img.crop.w,
-    h: img.crop.h,
-    target_width: img.target_width,
-    target_height: img.target_height,
-  }));
+  const btn = $("applyCropsBtn");
+  const originalLabel = btn.textContent;
+  state.applyingCrops = true;
+  btn.disabled = true;
+  btn.textContent = "Applying crops…";
+  setCropError("");
+  showToast("Applying crops…", 6000);
 
   try {
+    // Let any crop save still in flight (thumbnail / Prev / Next) finish first.
+    await state.cropSaveChain;
+    const crops = state.project.images.map((img) => cropSpecFor(img));
     const res = await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/crop", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -707,7 +824,13 @@ async function applyAllCrops() {
     );
     goToStep(3);
   } catch (err) {
-    showToast("Crop failed: " + err.message);
+    const msg = "Apply crops failed: " + (err && err.message ? err.message : String(err));
+    setCropError(msg);
+    showToast(msg, 8000);
+  } finally {
+    state.applyingCrops = false;
+    btn.disabled = false;
+    btn.textContent = originalLabel;
   }
 }
 

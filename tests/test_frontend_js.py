@@ -80,7 +80,8 @@ def test_cropper_prev_next_wiring_saves_before_stepping(client: TestClient) -> N
     step_body = js.split("async function stepCropper(", 1)[1].split("\n}\n", 1)[0]
     assert "await saveSingleCrop(current);" in step_body
     assert step_body.index("await saveSingleCrop(current);") < step_body.index("state.selectedImageId = target.id;")
-    assert 'method: "PUT"' in js.split("async function saveSingleCrop(", 1)[1].split("\n}\n", 1)[0]
+    assert "queueCropSave(img)" in js.split("async function saveSingleCrop(", 1)[1].split("\n}\n", 1)[0]
+    assert 'method: "PUT"' in js.split("function queueCropSave(", 1)[1].split("\n}\n", 1)[0]
     # Keyboard arrows, ignoring typing in form fields
     assert 'e.key !== "ArrowLeft" && e.key !== "ArrowRight"' in js
     assert '["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName)' in js
