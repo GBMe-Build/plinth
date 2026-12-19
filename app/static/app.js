@@ -792,8 +792,7 @@ async function refreshTrainingView() {
     renderTrainingPlan(state.plan);
 
     const prompts = state.project.sample_prompts || [];
-    $("samplePromptsTextarea").value = prompts.join("
-");
+    $("samplePromptsTextarea").value = prompts.join("\n");
     await pollTrainingStatus(false);
   } catch (err) {
     console.warn(err);
@@ -916,8 +915,7 @@ async function pollTrainingStatus(keepPolling = true) {
       samplesEl.innerHTML = '<div class="empty-state">Preview renders appear automatically after each epoch.</div>';
     }
 
-    $("rawLogOutput").textContent = st.logs && st.logs.length ? st.logs.join("
-") : "No training output yet.";
+    $("rawLogOutput").textContent = st.logs && st.logs.length ? st.logs.join("\n") : "No training output yet.";
 
     if (keepPolling && running) {
       state.trainPollTimer = setTimeout(() => pollTrainingStatus(true), 2000);
@@ -1222,8 +1220,7 @@ function wireEvents() {
 
   $("savePromptsBtn").onclick = async () => {
     if (!state.project) return;
-    const prompts = $("samplePromptsTextarea").value.split("
-").map((s) => s.trim()).filter(Boolean);
+    const prompts = $("samplePromptsTextarea").value.split("\n").map((s) => s.trim()).filter(Boolean);
     try {
       const res = await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/sample-prompts", {
         method: "PUT",
@@ -1239,8 +1236,7 @@ function wireEvents() {
 
   $("startTrainingBtn").onclick = async () => {
     if (!state.project) return showToast("Save project setup first.");
-    const prompts = $("samplePromptsTextarea").value.split("
-").map((s) => s.trim()).filter(Boolean);
+    const prompts = $("samplePromptsTextarea").value.split("\n").map((s) => s.trim()).filter(Boolean);
     try {
       await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/training/start", {
         method: "POST",
