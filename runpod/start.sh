@@ -24,6 +24,12 @@ fi
 
 cd "$STUDIO_DIR"
 
+# Ensure aria2c is available for high-speed multi-connection model downloads (non-fatal)
+if ! command -v aria2c >/dev/null 2>&1; then
+  echo "[Plinth] Installing aria2 for multi-connection model downloads..."
+  (apt-get update -qq && apt-get install -y -qq aria2) >/dev/null 2>&1 || echo "[Plinth] aria2 install skipped; using built-in 8-thread downloader."
+fi
+
 if [ ! -d "$STUDIO_DIR/.venv" ]; then
   echo "[Plinth] Creating lightweight venv for Plinth..."
   uv venv "$STUDIO_DIR/.venv"

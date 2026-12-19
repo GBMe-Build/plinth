@@ -1090,12 +1090,67 @@ async def api_forge_status() -> dict[str, Any]:
     return await check_forge_status()
 
 
-@app.get("/api/forge/sd-models")
-async def api_forge_sd_models() -> Any:
+def _model_identity_keys(*values: Any) -> set[str]:
+    """Lowercased basename + stem keys for matching Forge entries against local files."""
+    keys: set[str] = set()
+    for v in values:
+        text = str(v or "").strip()
+        if not text:
+            continue
+        base = Path(text.split(" [", 1)[0].replace("\\", "/")).name.lower()
+        if base:
+            keys.add(base)
+            keys.add(Path(base).stem.lower())
+    return keys
+
+
+def _list_local_model_files(category: str, extensions: tuple[str, ...]) -> list[Path]:
     try:
-        return await forge_request("GET", "/sdapi/v1/sd-models", timeout=15.0)
+        d = get_paths()[category]
+    except Exception:
+        return []
+    if not d.exists():
+        return []
+    out: list[Path] = []
+    for p in sorted(d.iterdir()):
+        if p.name.startswith(".") or ".preview." in p.name.lower():
+            continue
+        if not (p.is_file() or p.is_symlink()):
+            continue
+        if p.suffix.lower() in extensions:
+            out.append(p)
+    return out
+
+
+@app.get("/api/forge/sd-models")
+async def api_forge_sd_models(refresh: bool = True) -> Any:
+    """Return Forge checkpoints, rescanning first and always appending local checkpoint files.
+
+    Newly downloaded/merged checkpoints in /workspace/models/checkpoints therefore appear
+    in Generate immediately, even if Forge Neo's cached list has not picked them up yet.
+    """
+    if refresh:
+        try:
+            await forge_request("POST", "/sdapi/v1/refresh-checkpoints", timeout=15.0)
+        except Exception:
+            pass
+    try:
+        raw = await forge_request("GET", "/sdapi/v1/sd-models", timeout=15.0)
     except ForgeOfflineError as exc:
         raise _handle_forge_error(exc) from exc
+
+    models: list[Any] = list(raw) if isinstance(raw, list) else []
+    seen: set[str] = set()
+    for item in models:
+        if isinstance(item, dict):
+            seen |= _model_identity_keys(item.get("title"), item.get("model_name"), item.get("filename"))
+
+    for p in _list_local_model_files("checkpoints", (".safetensors", ".ckpt")):
+        if p.name.lower() in seen or p.stem.lower() in seen:
+            continue
+        seen |= _model_identity_keys(p.name)
+        models.append({"title": p.name, "model_name": p.stem, "filename": str(p), "source": "local"})
+    return models
 
 
 @app.get("/api/forge/loras")
@@ -1177,6 +1232,13 @@ async def api_forge_loras(refresh: bool = True) -> dict[str, Any]:
                 item["recommended_weight"] = sc["recommended_weight"]
             if sc.get("base_model"):
                 item["base_model"] = sc["base_model"]
+
+    # Also include local .safetensors/.pt LoRAs that Forge (and the sidecar index) hasn't surfaced yet
+    for p in _list_local_model_files("loras", (".safetensors", ".pt")):
+        if p.stem.lower() in seen or p.name.lower() in seen:
+            continue
+        seen.add(p.stem.lower())
+        merged.append({"name": p.stem, "alias": p.stem, "path": str(p), "source": "local"})
 
     return {
         "online": forge_online,
