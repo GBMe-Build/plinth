@@ -228,6 +228,6 @@ def test_generate_ui_top_button_lightbox_and_presets(client: TestClient):
     assert html.count('id="genRunBtn"') == 1
     assert html.index('id="genRunBtn"') < html.index('id="genPrompt"')
     js = client.get("/static/app.js").text
-    assert 'openLightbox("gallery"' in js and 'openLightbox("compare"' in js
+    assert 'openLightbox("gallery"' in js
     assert "override_settings_restore_afterwards" in js
     assert "p.clip_skip" in js

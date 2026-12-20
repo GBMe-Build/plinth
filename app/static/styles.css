@@ -2382,3 +2382,71 @@ body.lightbox-open { overflow: hidden; }
     grid-template-columns: 1fr;
   }
 }
+
+
+/* ========================================================================
+   PLINTH NATIVE POLISH: Swap Dims, Prompt Seed, Independent Scroll & Sticky Output,
+   Single-Image Output, Paginated Gallery History
+   ======================================================================== */
+.dim-swap-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 8px;
+  align-items: end;
+}
+
+.dim-swap-btn {
+  white-space: nowrap;
+  height: 36px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.prompt-seed-row .seed-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gen-gallery-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.gen-gallery-single .gen-card-img-wrap img {
+  max-height: 68vh;
+  width: 100%;
+  object-fit: contain;
+  background: var(--surface-subtle, #f8fafc);
+}
+
+@media (min-width: 960px) {
+  .gen-layout {
+    align-items: start;
+  }
+  .gen-controls-col {
+    max-height: calc(100vh - 170px);
+    overflow-y: auto;
+    padding-right: 6px;
+    scrollbar-gutter: stable;
+  }
+  .gen-output-col {
+    position: sticky;
+    top: 84px;
+    align-self: start;
+  }
+}
+
+.pers-gallery-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+@media (max-width: 640px) {
+  .dim-swap-row {
+    grid-template-columns: 1fr;
+  }
+}

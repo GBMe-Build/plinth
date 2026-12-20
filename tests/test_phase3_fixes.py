@@ -269,8 +269,8 @@ def test_resolve_seed_random_never_stuck():
 
 def test_seed_buttons_not_inside_label():
     html = (Path(__file__).resolve().parents[1] / "app" / "static" / "index.html").read_text(encoding="utf-8")
-    assert '<div class="field compact seed-field">' in html
-    assert '<label for="genSeed">Seed</label>' in html
+    assert 'class="field compact seed-field prompt-seed-row"' in html
+    assert '<label for="genSeed">Seed' in html
 
 
 # ---------------------------------------------------------------------------

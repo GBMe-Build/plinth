@@ -285,27 +285,28 @@ async def api_forge_modules() -> dict[str, Any]:
 
 @router.get("/api/merge/active-model")
 async def api_merge_active_model() -> dict[str, Any]:
-    """Resolve currently active checkpoint + active VAE/TE overrides from Forge options & Generate selections."""
-    forge_online = True
-    forge_ckpt: Optional[str] = None
-    forge_mods: list[str] = []
-
-    try:
-        opts = await forge_request("GET", "/sdapi/v1/options", timeout=10.0)
-        if isinstance(opts, dict):
-            forge_ckpt = str(opts.get("sd_model_checkpoint") or "").strip() or None
-            raw_mods = opts.get("forge_additional_modules") or []
-            if isinstance(raw_mods, list):
-                forge_mods = [str(m).strip() for m in raw_mods if str(m).strip()]
-            sd_vae = str(opts.get("sd_vae") or "").strip()
-            if sd_vae and sd_vae.lower() not in {"automatic", "none"} and sd_vae not in forge_mods:
-                forge_mods.insert(0, sd_vae)
-    except ForgeOfflineError:
-        forge_online = False
-
+    """Resolve currently active checkpoint + active VAE/TE overrides from Plinth Native & Generate selections."""
     from app.services.native_engine import native_engine
 
     selected_engine = native_engine.get_selected_engine()
+    forge_online = False
+    forge_ckpt: Optional[str] = None
+    forge_mods: list[str] = []
+
+    if selected_engine == "forge":
+        try:
+            opts = await forge_request("GET", "/sdapi/v1/options", timeout=3.0)
+            forge_online = True
+            if isinstance(opts, dict):
+                forge_ckpt = str(opts.get("sd_model_checkpoint") or "").strip() or None
+                raw_mods = opts.get("forge_additional_modules") or []
+                if isinstance(raw_mods, list):
+                    forge_mods = [str(m).strip() for m in raw_mods if str(m).strip()]
+                sd_vae = str(opts.get("sd_vae") or "").strip()
+                if sd_vae and sd_vae.lower() not in {"automatic", "none"} and sd_vae not in forge_mods:
+                    forge_mods.insert(0, sd_vae)
+        except ForgeOfflineError:
+            forge_online = False
     native_st = native_engine.get_status()
     gen_state = get_recorded_generate_state()
 

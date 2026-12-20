@@ -1,15 +1,15 @@
 # Plinth
 
-A modern, gallery-first **Generate · LoRA Trainer · PNG Info** studio built for RunPod GPU pods—combining an Alabaster Gallery Light overlay for **Forge Neo** with an end-to-end **SDXL & Pony LoRA dataset builder and Kohya_ss trainer**.
+A modern, gallery-first **Generate · LoRA Trainer · Merge · Models · PNG Info** studio built for RunPod GPU pods — powered **100% natively by Plinth Native** (no Forge Neo required) alongside an end-to-end **SDXL & Pony LoRA dataset builder and Kohya_ss trainer**.
 
 ## Features
 
-- **Unified Top-Bar Workspace (`Generate` | `LoRA Trainer` | `PNG Info`):** Switch cleanly between image generation, LoRA dataset/training workflows, and PNG metadata inspection—plus one-click **Open Forge Neo ↗** for the native Forge UI on port `7860`.
-- **Generate Studio (Forge Neo Overlay):** Checkpoint switcher, LoRA picker + active LoRA chips with weight sliders (including trained project epochs), Sampler & Scheduler selectors, SDXL resolution pills, keyboard shortcuts (`Ctrl/Cmd+Enter` to generate, `Ctrl/Cmd+↑/↓` to adjust prompt weights in `0.1` steps), full **Hires Fix** controls + on-demand **Apply Hires Fix** on every gallery image, and **Quick Epoch Compare** for side-by-side LoRA epoch grids.
-- **PNG Info Inspector:** Drop any A1111/Forge PNG to parse prompts, LoRAs, sampler, scheduler, resolution, steps, CFG, seed, and Hires Fix settings locally via Pillow (works even while Forge Neo is offline), with one-click **Send to Generate**.
-- **Interactive Cropper Before Tagging:** Instant Previous/Next & thumbnail switching with background ordered saves, **Auto-Match Orientations** (`1152×832` landscape / `832×1152` portrait), **Keep full resolution (crop to aspect ratio only)** mode, live **Apply Crops** progress bar, upscale warnings, and automatic blur / low-res / near-duplicate checks.
-- **Local JoyCaption Beta One (Uncensored SFW/NSFW):** Runs `fancyfeast/llama-joycaption-beta-one-hf-llava` (4-bit quantized) in an isolated subprocess so **100% of GPU VRAM is freed** before Kohya starts training.
-- **Live Kohya Training + Forge Neo Handoff:** Streams step/epoch/loss progress, flicker-free incremental sample previews, high-contrast training log drawer with **Copy Log**, smart auto-follow, and **Jump to Latest ↓**, symlinks every epoch directly into Forge Neo's `models/Lora` folder, and exports/re-imports **Dataset + Captions ZIP** backups.
+- **Unified Top-Bar Workspace (`Generate` | `LoRA Trainer` | `Merge` | `Models` | `PNG Info`):** Switch cleanly between native image generation, LoRA dataset/training workflows, checkpoint/LoRA merging, CivitAI/local model management, and PNG metadata inspection — all on a single port (`8080`).
+- **Plinth Native Generation Engine:** Runs in Kohya's Python subprocess with isolated `compel` & `spandrel` extras (`/workspace/plinth/native_extras`), supporting SDXL / Pony / SD 1.5 single-file checkpoints, external **VAE** & **CLIP-L / CLIP-G** overrides, prompt weighting (`Ctrl/Cmd+↑/↓`), CLIP Skip, instant LoRA hot-swapping, live denoising previews, instant mid-step **Stop**, native 2-pass **Hires Fix** + on-demand **Apply Hires Fix**, and built-in **Face Detailer**.
+- **LoRA Evaluation Lab & Persistent Searchable Gallery:** Run **Epoch × Weight** matrices and **Prompt Stress-Tests** with zero checkpoint reloads, and browse all past generations on disk in **Gallery History** with paginated lazy loading and one-click **Reuse Settings**.
+- **Native Merge & Models Tabs:** Merge checkpoints, bake VAEs/Text Encoders or LoRAs, **Save Current Active Model**, browse/download from CivitAI with multi-connection `aria2c` / 8-thread downloads, and manage local models with saved trigger words & recommended weights.
+- **PNG Info Inspector:** Drop any A1111/Plinth PNG to parse prompts, LoRAs, sampler, scheduler, resolution, steps, CFG, seed, and Hires Fix settings locally via Pillow, with one-click **Send to Generate**.
+- **Interactive Cropper & Local JoyCaption Beta One:** Auto-Match Orientations (`1152×832` / `832×1152`), Keep Full Resolution mode, 4-bit local JoyCaption Beta One with automatic GPU handoff (unloading Plinth Native to 0 MB VRAM before JoyCaption or Kohya training starts), and live Kohya training progress.
 
 ---
 
@@ -22,14 +22,10 @@ Create a new RunPod Pod Template with these exact settings:
 | **Container Image** | `ghcr.io/ashleykleynhans/kohya:cu128-py311-28.1.0` |
 | **Container Disk** | `50 GB` (or `100 GB` if not using a pod volume) |
 | **Volume Disk** | `100 GB` mounted at `/workspace` |
-| **Expose HTTP Ports** | `8080, 7860` |
+| **Expose HTTP Ports** | `8080` |
 | **Docker Command** | `bash -c "git clone --depth 1 https://github.com/GBMe-Build/plinth.git /workspace/sdxl-lora-studio 2>/dev/null || git -C /workspace/sdxl-lora-studio pull --ff-only; bash /workspace/sdxl-lora-studio/runpod/start.sh"` |
 
-Once the pod boots:
-1. Open **HTTP Service Port `8080`** for **Plinth** (ready in ~15–30 seconds).
-2. Forge Neo installs and launches in the background on **port `7860`** with `--api` enabled (streaming setup & startup logs to both RunPod Container Logs and `/workspace/logs/forge-neo.log`).
-
-Forge Neo automatically comes with two extensions pre-installed: [CivitAI Browser Neo](https://github.com/eduardoabreu81/sd-civitai-browser-neo) for browsing and downloading Civitai models, and [NeoMerger](https://github.com/AkiumAI/NeoMerger) for merging checkpoints and baking LoRAs in.
+Once the pod boots, open **HTTP Service Port `8080`** for **Plinth** (ready in ~15–30 seconds — no Forge Neo install or port 7860 wait).
 
 ---
 

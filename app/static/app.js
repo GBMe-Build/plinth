@@ -27,7 +27,8 @@ const state = {
   cropDrainRunning: false,
   applyingCrops: false,
   logAutoFollow: true,
-  // Forge Neo / Generate Studio state
+  // Plinth Native / Generate Studio state
+  activeEngine: "native",
   forgeOnline: false,
   genLoras: [],
   genExtraModules: [],
@@ -176,7 +177,9 @@ function setWorkspaceMode(mode) {
   if (subbar) subbar.classList.toggle("hidden", mode !== "trainer");
   if (mode === "generate") {
     refreshForgeState();
-    refreshCompareProjects();
+  }
+  if (window.PlinthNative && typeof window.PlinthNative.onWorkspaceModeChange === "function") {
+    window.PlinthNative.onWorkspaceModeChange(mode);
   }
   if (mode === "trainer") {
     reattachTrainingOnTrainerOpen();
@@ -2395,55 +2398,143 @@ function populateSelectOptions(selectEl, items, currentVal) {
   if (!selectEl || !Array.isArray(items) || !items.length) return;
   const prev = currentVal || selectEl.value;
   selectEl.innerHTML = "";
-  items.forEach((item) => {
+  const normalized = items.map((item) =>
+    typeof item === "string" ? { value: item, label: item } : item
+  );
+  normalized.forEach((item) => {
     const opt = document.createElement("option");
     opt.value = item.value;
     opt.textContent = item.label;
     selectEl.appendChild(opt);
   });
-  if (prev && items.some((i) => i.value === prev)) {
+  if (prev && normalized.some((i) => i.value === prev)) {
     selectEl.value = prev;
   }
 }
 
+function syncActiveModelState() {
+  const ckpt = $("genModelSelect") ? $("genModelSelect").value : "";
+  const vae = $("genVaeSelect") ? $("genVaeSelect").value : "";
+  const mods = Array.isArray(state.genExtraModules)
+    ? state.genExtraModules.map((m) => m.filename || m.name).filter(Boolean)
+    : [];
+  fetch("/api/engine/active-state", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ checkpoint: ckpt, vae, modules: mods }),
+  }).catch(() => {});
+}
+
 async function refreshForgeState() {
-  const badge = $("forgeStatusBadge");
-  const banner = $("forgeOfflineBanner");
-  const detail = $("forgeOfflineDetail");
+  state.activeEngine = "native";
+  const nativeBadge = $("nativeStatusBadge");
+  const topBadge = $("forgeStatusBadgeTop");
   try {
-    const st = await api("/api/forge/status");
-    state.forgeOnline = Boolean(st.online);
-    if (st.online) {
-      badge.textContent = "Forge Neo Online";
-      badge.className = "badge emerald";
-      if ($("forgeStatusBadgeTop")) {
-        $("forgeStatusBadgeTop").textContent = "Forge Neo Online";
-        $("forgeStatusBadgeTop").className = "badge emerald";
+    const [data, st] = await Promise.all([
+      api("/api/engine/models"),
+      api("/api/engine/status").catch(() => null),
+    ]);
+
+    // Checkpoints
+    const modelSel = $("genModelSelect");
+    if (modelSel) {
+      const prev = modelSel.value;
+      const ckpts = Array.isArray(data.checkpoints) ? data.checkpoints : [];
+      modelSel.innerHTML = "";
+      if (!ckpts.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "No checkpoints found in /workspace/models/checkpoints";
+        modelSel.appendChild(opt);
+      } else {
+        ckpts.forEach((m) => {
+          const opt = document.createElement("option");
+          opt.value = m.filename || m.title;
+          opt.textContent = m.filename || m.title;
+          modelSel.appendChild(opt);
+        });
+        if (prev && Array.from(modelSel.options).some((o) => o.value === prev)) {
+          modelSel.value = prev;
+        }
       }
-      banner.classList.add("hidden");
-      await loadForgeCatalogs(st.current_model || "");
-    } else {
-      badge.textContent = "Forge Neo Offline";
-      badge.className = "badge amber";
-      if ($("forgeStatusBadgeTop")) {
-        $("forgeStatusBadgeTop").textContent = "Forge Neo Offline";
-        $("forgeStatusBadgeTop").className = "badge amber";
-      }
-      detail.textContent = st.detail || "Forge Neo is still starting up on port 7860.";
-      banner.classList.remove("hidden");
-      // Still load local trained project LoRAs and local VAE/TE modules even while Forge boots
-      await Promise.all([loadForgeLorasOnly(), loadForgeExtraModules()]);
     }
+
+    // LoRAs (with saved trigger words & recommended weights)
+    const loras = Array.isArray(data.loras) ? data.loras : [];
+    cacheForgeLoraMeta(loras);
+    const loraSel = $("genLoraSelect");
+    if (loraSel) {
+      const prevL = loraSel.value;
+      loraSel.innerHTML = '<option value="">Select a LoRA to add…</option>';
+      loras.forEach((l) => {
+        const opt = document.createElement("option");
+        opt.value = l.name;
+        opt.textContent = l.source === "project"
+          ? "[Project: " + (l.project_name || "Epoch") + "] " + l.name
+          : l.name;
+        loraSel.appendChild(opt);
+      });
+      if (prevL && Array.from(loraSel.options).some((o) => o.value === prevL)) {
+        loraSel.value = prevL;
+      }
+    }
+
+    // VAEs
+    const vaeSel = $("genVaeSelect");
+    if (vaeSel && Array.isArray(data.vaes) && data.vaes.length) {
+      const prevV = vaeSel.value || "Automatic";
+      vaeSel.innerHTML = "";
+      data.vaes.forEach((v) => {
+        const opt = document.createElement("option");
+        opt.value = v.model_name;
+        opt.textContent = v.label || v.model_name;
+        vaeSel.appendChild(opt);
+      });
+      if (Array.from(vaeSel.options).some((o) => o.value === prevV)) {
+        vaeSel.value = prevV;
+      }
+    }
+
+    // Extra VAE / Text Encoder modules
+    populateExtraModulesSelect(Array.isArray(data.modules) ? data.modules : []);
+
+    // Samplers, Schedulers (Automatic default), Upscalers (None default)
+    if (Array.isArray(data.samplers) && data.samplers.length) {
+      populateSelectOptions($("genSamplerSelect"), data.samplers, $("genSamplerSelect").value || "Euler a");
+    }
+    if (Array.isArray(data.schedulers) && data.schedulers.length) {
+      populateSelectOptions($("genSchedulerSelect"), data.schedulers, $("genSchedulerSelect").value || "Automatic");
+    }
+    if (Array.isArray(data.upscalers) && data.upscalers.length) {
+      populateSelectOptions($("genHrUpscaler"), data.upscalers, $("genHrUpscaler").value || "None");
+    }
+
+    const ns = (st && st.native) || {};
+    if (nativeBadge) {
+      if (ns.loaded_checkpoint_name) {
+        nativeBadge.textContent = "Loaded: " + ns.loaded_checkpoint_name;
+        nativeBadge.className = "badge emerald";
+      } else {
+        nativeBadge.textContent = ns.running ? "Plinth Native · Idle" : "Plinth Native · Ready";
+        nativeBadge.className = "badge cobalt";
+      }
+    }
+    if (topBadge) {
+      topBadge.textContent = ns.loaded_checkpoint_name
+        ? "Native · " + ns.loaded_checkpoint_name
+        : "Plinth Native · Ready";
+      topBadge.className = "badge cobalt";
+    }
+    syncActiveModelState();
   } catch (err) {
-    state.forgeOnline = false;
-    if ($("forgeStatusBadgeTop")) {
-      $("forgeStatusBadgeTop").textContent = "Forge Neo Offline";
-      $("forgeStatusBadgeTop").className = "badge amber";
+    if (nativeBadge) {
+      nativeBadge.textContent = "Plinth Native · Offline";
+      nativeBadge.className = "badge amber";
     }
-    badge.textContent = "Forge Neo Offline";
-    badge.className = "badge amber";
-    detail.textContent = err.message;
-    banner.classList.remove("hidden");
+    if (topBadge) {
+      topBadge.textContent = "Plinth Native · Offline";
+      topBadge.className = "badge amber";
+    }
   }
 }
 
@@ -2476,75 +2567,7 @@ function appendTriggerWordsToPrompt(words) {
 }
 
 async function loadForgeLorasOnly() {
-  try {
-    const lorasRes = await api("/api/forge/loras");
-    cacheForgeLoraMeta(lorasRes.loras || []);
-    const select = $("genLoraSelect");
-    const items = (lorasRes.loras || []).map((l) => ({
-      value: l.name,
-      label: l.source === "project" ? "[Project: " + l.project_name + "] " + l.name : l.name,
-    }));
-    select.innerHTML = '<option value="">Select a LoRA to add…</option>';
-    items.forEach((it) => {
-      const opt = document.createElement("option");
-      opt.value = it.value;
-      opt.textContent = it.label;
-      select.appendChild(opt);
-    });
-  } catch {
-    // ignore
-  }
-}
-
-async function loadForgeCatalogs(currentModel) {
-  const [modelsRes, lorasRes, samplersRes, schedulersRes, upscalersRes] = await Promise.allSettled([
-    api("/api/forge/sd-models"),
-    api("/api/forge/loras"),
-    api("/api/forge/samplers"),
-    api("/api/forge/schedulers"),
-    api("/api/forge/upscalers"),
-    loadForgeVaes(),
-  ]);
-
-  if (modelsRes.status === "fulfilled" && Array.isArray(modelsRes.value)) {
-    const models = modelsRes.value.map((m) => ({
-      value: m.title || m.model_name,
-      label: m.model_name || m.title,
-    }));
-    populateSelectOptions($("genModelSelect"), models, currentModel);
-  }
-
-  if (lorasRes.status === "fulfilled" && lorasRes.value && Array.isArray(lorasRes.value.loras)) {
-    cacheForgeLoraMeta(lorasRes.value.loras);
-    const select = $("genLoraSelect");
-    select.innerHTML = '<option value="">Select a LoRA to add…</option>';
-    lorasRes.value.loras.forEach((l) => {
-      const opt = document.createElement("option");
-      opt.value = l.name;
-      opt.textContent = l.source === "project" ? "[Project: " + l.project_name + "] " + l.name : l.name;
-      select.appendChild(opt);
-    });
-  }
-
-  if (samplersRes.status === "fulfilled" && Array.isArray(samplersRes.value)) {
-    const samplers = samplersRes.value.map((s) => ({ value: s.name, label: s.name }));
-    populateSelectOptions($("genSamplerSelect"), samplers, $("genSamplerSelect").value || "Euler a");
-  }
-
-  if (schedulersRes.status === "fulfilled" && Array.isArray(schedulersRes.value)) {
-    const schedulers = schedulersRes.value.map((s) => ({
-      value: s.label || s.name,
-      label: s.label || s.name,
-    }));
-    populateSelectOptions($("genSchedulerSelect"), schedulers, $("genSchedulerSelect").value || "Automatic");
-  }
-
-  if (upscalersRes.status === "fulfilled" && Array.isArray(upscalersRes.value)) {
-    const names = upscalersRes.value.map((u) => u && u.name).filter((n) => n && n !== "None");
-    const upscalers = ["None", ...names].map((n) => ({ value: n, label: n }));
-    populateSelectOptions($("genHrUpscaler"), upscalers, $("genHrUpscaler").value || "None");
-    if (!$("genHrUpscaler").value) $("genHrUpscaler").value = "None";
-  }
+  return refreshForgeState();
 }
 
 function renderActiveLoraChips() {
@@ -2863,14 +2886,22 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
     const allSeeds = Array.isArray(info.all_seeds) ? info.all_seeds : [];
 
     const galleryMeta = Array.isArray(res.gallery) ? res.gallery : [];
-    images.forEach((b64, i) => {
-      const usedSeed = resolveUsedSeed(info, i, payload.seed);
+    // Release any previous blob URLs and keep ONLY the latest single image in Single Generate
+    (state.genGallery || []).forEach((oldItem) => {
+      if (oldItem && typeof oldItem.dataUrl === "string" && oldItem.dataUrl.startsWith("blob:")) {
+        try { URL.revokeObjectURL(oldItem.dataUrl); } catch {}
+      }
+    });
+    if (images.length > 0) {
+      const lastIdx = images.length - 1;
+      const b64 = images[lastIdx];
+      const usedSeed = resolveUsedSeed(info, lastIdx, payload.seed);
       if (usedSeed >= 0) state.genLastSeed = usedSeed;
-      const meta = galleryMeta[i] || {};
+      const meta = galleryMeta[lastIdx] || {};
       const dataUrl = b64.startsWith("data:") ? b64 : "data:image/png;base64," + b64;
       const isHires = Boolean(payload.enable_hr);
-      state.genGallery.unshift({
-        id: "gen_" + Date.now() + "_" + i,
+      state.genGallery = [{
+        id: "gen_" + Date.now() + "_" + lastIdx,
         dataUrl: meta.url || dataUrl,
         filename: meta.filename || clientFallbackFilename(usedSeed, isHires),
         width: meta.width || null,
@@ -2882,8 +2913,8 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
         hiresBusy: false,
         hiresStatus: "",
         hiresProgress: 0,
-      });
-    });
+      }];
+    }
 
     renderGenGallery();
     showToast("Generated " + images.length + " image" + (images.length === 1 ? "" : "s") + ".");
@@ -2953,7 +2984,7 @@ function renderGenGallery() {
   const wrap = $("genGallery");
   if (!wrap) return;
   if (!state.genGallery.length) {
-    wrap.innerHTML = '<div class="empty-state">Your generated images will appear here. Press <strong>Generate</strong> or <strong>Ctrl/Cmd + Enter</strong>.</div>';
+    wrap.innerHTML = '<div class="empty-state">Your latest generated image will appear here. Press <strong>Generate</strong> or <strong>Ctrl/Cmd + Enter</strong>.</div>';
     return;
   }
   wrap.innerHTML = "";
@@ -3071,7 +3102,7 @@ function startCardHiresProgress(item) {
 async function applyHiresFixToGalleryItem(item) {
   if (!item) return;
   if (state.genGenerating || item.hiresBusy) {
-    showToast("Forge Neo is busy — wait for the current job to finish.");
+    showToast("Plinth Native is busy — wait for the current job to finish.");
     return;
   }
   const scale = Number($("genHrScale").value) || 1.5;
@@ -3131,7 +3162,7 @@ async function applyHiresFixToGalleryItem(item) {
           negative_prompt: (item.params && item.params.negative_prompt) || ($("genNegPrompt") ? $("genNegPrompt").value : ""),
           loras: Array.isArray(state.genLoras) ? state.genLoras.map((l) => ({ name: l.name, weight: Number(l.weight) })) : [],
           sampler_name: (item.params && item.params.sampler_name) || ($("genSamplerSelect") ? $("genSamplerSelect").value : "Euler a"),
-          scheduler: (item.params && item.params.scheduler) || ($("genSchedulerSelect") ? $("genSchedulerSelect").value : "Karras"),
+          scheduler: (item.params && item.params.scheduler) || ($("genSchedulerSelect") ? $("genSchedulerSelect").value : "Automatic"),
           steps: (item.params && item.params.steps) || Number($("genSteps") ? $("genSteps").value : 28),
           cfg_scale: (item.params && item.params.cfg_scale) || Number($("genCfg") ? $("genCfg").value : 6.5),
           clip_skip: $("genClipSkip") ? Number($("genClipSkip").value || 2) : 2,
@@ -3167,7 +3198,7 @@ async function applyHiresFixToGalleryItem(item) {
       return;
     }
     const b64 = (res.images || [])[0];
-    if (!b64) throw new Error("Forge Neo returned no image.");
+    if (!b64) throw new Error("Plinth Native returned no image.");
     const meta = (Array.isArray(res.gallery) && res.gallery[0]) || {};
     const newSrc = meta.url || (b64.startsWith("data:") ? b64 : "data:image/png;base64," + b64);
     let newW = meta.width;
@@ -3180,7 +3211,7 @@ async function applyHiresFixToGalleryItem(item) {
       }
     }
     if (!newW || !newH || (newW <= srcW && newH <= srcH)) {
-      throw new Error("Forge Neo returned an image that was not upscaled (" + (newW || "?") + "×" + (newH || "?") + ").");
+      throw new Error("Plinth Native returned an image that was not upscaled (" + (newW || "?") + "×" + (newH || "?") + ").");
     }
 
     item.dataUrl = newSrc;
@@ -3245,118 +3276,6 @@ function galleryLightboxItem(g) {
 
 /* ========================================================================
    QUICK EPOCH COMPARE
-   ======================================================================== */
-
-async function refreshCompareProjects() {
-  try {
-    const res = await api("/api/forge/project-epochs");
-    state.compareProjects = res.projects || [];
-    const sel = $("compareProjectSelect");
-    if (!sel) return;
-    const prev = sel.value;
-    sel.innerHTML = "";
-    if (!state.compareProjects.length) {
-      sel.innerHTML = '<option value="">No trained epochs found yet…</option>';
-      $("compareEpochsList").innerHTML = '<span class="muted small">Train a LoRA first to compare its saved epochs here.</span>';
-      return;
-    }
-    state.compareProjects.forEach((p) => {
-      const opt = document.createElement("option");
-      opt.value = p.slug;
-      opt.textContent = p.name + " (" + p.epochs.length + " epochs)";
-      sel.appendChild(opt);
-    });
-    if (prev && state.compareProjects.some((p) => p.slug === prev)) {
-      sel.value = prev;
-    }
-    renderCompareEpochsList();
-  } catch {
-    // ignore
-  }
-}
-
-function renderCompareEpochsList() {
-  const wrap = $("compareEpochsList");
-  const slug = $("compareProjectSelect").value;
-  const proj = state.compareProjects.find((p) => p.slug === slug);
-  if (!wrap || !proj) return;
-  wrap.innerHTML = "";
-  proj.epochs.forEach((ep, idx) => {
-    const lbl = document.createElement("label");
-    lbl.className = "compare-epoch-pill";
-    const cb = document.createElement("input");
-    cb.type = "checkbox";
-    cb.value = ep.stem;
-    // Pre-select up to 4 evenly spaced epochs by default
-    cb.checked = proj.epochs.length <= 4 || idx % 2 === 1 || idx === proj.epochs.length - 1;
-    const span = document.createElement("span");
-    span.textContent = ep.stem;
-    lbl.appendChild(cb);
-    lbl.appendChild(span);
-    wrap.appendChild(lbl);
-  });
-}
-
-async function runEpochCompare() {
-  if (state.compareRunning || state.genGenerating) return;
-  const selected = Array.from(document.querySelectorAll("#compareEpochsList input[type=checkbox]:checked")).map((c) => c.value);
-  if (!selected.length) return showToast("Select at least one epoch to compare.");
-
-  const weight = Number($("compareLoraWeight").value) || 0.8;
-  const rawSeed = Number($("genSeed").value);
-  const sharedSeed = rawSeed >= 0 ? rawSeed : Math.floor(Math.random() * 2147483647);
-  const basePrompt = $("genPrompt").value.trim();
-  const grid = $("epochCompareGrid");
-  grid.innerHTML = "";
-
-  state.compareRunning = true;
-  $("runEpochCompareBtn").disabled = true;
-
-  try {
-    for (let i = 0; i < selected.length; i++) {
-      const epochStem = selected[i];
-      $("compareProgressText").textContent = "Rendering " + (i + 1) + " / " + selected.length + " (" + epochStem + ", seed " + sharedSeed + ")…";
-      const epochPrompt = buildEffectivePrompt(basePrompt, [{ name: epochStem, weight }]);
-      const payload = readGeneratePayload({ prompt: epochPrompt, seed: sharedSeed, n_iter: 1 });
-      const res = await api("/api/forge/txt2img", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const b64 = (res.images || [])[0];
-      if (b64) {
-        const card = document.createElement("div");
-        card.className = "compare-card lightbox-clickable";
-        const img = document.createElement("img");
-        const cmpMeta = (Array.isArray(res.gallery) && res.gallery[0]) || {};
-        img.src = cmpMeta.url || (b64.startsWith("data:") ? b64 : "data:image/png;base64," + b64);
-        card.dataset.filename = cmpMeta.filename || clientFallbackFilename(sharedSeed, Boolean(payload.enable_hr));
-        img.alt = epochStem;
-        img.title = "Click to view full screen";
-        card.dataset.label = epochStem + " (w=" + weight.toFixed(2) + ", seed " + sharedSeed + ")";
-        card.dataset.seed = String(sharedSeed);
-        card._plinthParams = { ...payload, seed: sharedSeed, n_iter: 1 };
-        card.onclick = () => openLightbox("compare", Array.from(grid.querySelectorAll(".compare-card")).indexOf(card));
-        const lbl = document.createElement("div");
-        lbl.className = "compare-card-label";
-        lbl.textContent = epochStem + " (w=" + weight.toFixed(2) + ", seed " + sharedSeed + ")";
-        card.appendChild(img);
-        card.appendChild(lbl);
-        grid.appendChild(card);
-      }
-    }
-    $("compareProgressText").textContent = "Compared " + selected.length + " epochs with seed " + sharedSeed + ".";
-  } catch (err) {
-    $("compareProgressText").textContent = "Compare stopped: " + err.message;
-    showToast("Epoch compare error: " + err.message, 6000);
-  } finally {
-    state.compareRunning = false;
-    $("runEpochCompareBtn").disabled = false;
-  }
-}
-
-/* ========================================================================
-   PNG INFO INSPECTOR & SEND TO GENERATE
    ======================================================================== */
 
 async function inspectPngInfoFile(file) {
@@ -3559,7 +3478,7 @@ async function sendPngInfoToGenerate() {
       }
       applied.push("model " + p.model);
     } else {
-      missing.push("model " + p.model + " (not found in Forge)");
+      missing.push("model " + p.model + " (not found in local checkpoints)");
     }
   }
 
@@ -3611,7 +3530,6 @@ async function sendPngInfoToGenerate() {
   if (p.width && p.height) {
     $("genWidth").value = String(p.width);
     $("genHeight").value = String(p.height);
-    updateGenResPillHighlight(p.width, p.height);
     applied.push(p.width + "×" + p.height);
   }
 
@@ -3659,12 +3577,6 @@ async function sendPngInfoToGenerate() {
   let msg = "Imported to Generate: " + applied.join(", ") + ".";
   if (missing.length) msg += " Not applied: " + missing.join(", ") + ".";
   showToast(msg, 6000);
-}
-
-function updateGenResPillHighlight(w, h) {
-  document.querySelectorAll("#genResPills .chip").forEach((c) => {
-    c.classList.toggle("active", Number(c.dataset.w) === Number(w) && Number(c.dataset.h) === Number(h));
-  });
 }
 
 function wirePlinthEvents() {
@@ -3745,23 +3657,15 @@ function wirePlinthEvents() {
   // Generate Studio controls
   if ($("forgeRefreshBtn")) $("forgeRefreshBtn").onclick = refreshForgeState;
   if ($("genModelSelect")) {
-    $("genModelSelect").onchange = async (e) => {
+    $("genModelSelect").onchange = (e) => {
       const model = e.target.value;
       if (!model) return;
-      $("genModelLoadingBadge").classList.remove("hidden");
-      try {
-        await api("/api/forge/options", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sd_model_checkpoint: model }),
-        });
-        showToast("Loaded checkpoint: " + model);
-      } catch (err) {
-        showToast("Checkpoint switch failed: " + err.message, 5000);
-      } finally {
-        $("genModelLoadingBadge").classList.add("hidden");
-      }
+      syncActiveModelState();
+      showToast("Selected checkpoint: " + model);
     };
+  }
+  if ($("genVaeSelect")) {
+    $("genVaeSelect").onchange = () => syncActiveModelState();
   }
 
   if ($("genAddLoraBtn")) {
@@ -3785,18 +3689,20 @@ function wirePlinthEvents() {
   attachPromptShortcuts($("genPrompt"));
   attachPromptShortcuts($("genNegPrompt"));
 
-  document.querySelectorAll("#genResPills .chip").forEach((chip) => {
-    chip.onclick = () => {
-      $("genWidth").value = chip.dataset.w;
-      $("genHeight").value = chip.dataset.h;
-      updateGenResPillHighlight(chip.dataset.w, chip.dataset.h);
+  if ($("genSwapDimsBtn")) {
+    $("genSwapDimsBtn").onclick = () => {
+      const wEl = $("genWidth");
+      const hEl = $("genHeight");
+      if (!wEl || !hEl) return;
+      const oldW = wEl.value;
+      wEl.value = hEl.value;
+      hEl.value = oldW;
+      wEl.dispatchEvent(new Event("input", { bubbles: true }));
+      wEl.dispatchEvent(new Event("change", { bubbles: true }));
+      hEl.dispatchEvent(new Event("input", { bubbles: true }));
+      hEl.dispatchEvent(new Event("change", { bubbles: true }));
     };
-  });
-  ["genWidth", "genHeight"].forEach((id) => {
-    if ($(id)) {
-      $(id).onchange = () => updateGenResPillHighlight($("genWidth").value, $("genHeight").value);
-    }
-  });
+  }
 
   if ($("genRandomSeedBtn")) {
     $("genRandomSeedBtn").onclick = (e) => {
@@ -3885,15 +3791,15 @@ function wirePlinthEvents() {
   }
   if ($("genClearGalleryBtn")) {
     $("genClearGalleryBtn").onclick = () => {
+      (state.genGallery || []).forEach((oldItem) => {
+        if (oldItem && typeof oldItem.dataUrl === "string" && oldItem.dataUrl.startsWith("blob:")) {
+          try { URL.revokeObjectURL(oldItem.dataUrl); } catch {}
+        }
+      });
       state.genGallery = [];
       renderGenGallery();
     };
   }
-
-  // Quick Epoch Compare
-  if ($("refreshCompareProjectsBtn")) $("refreshCompareProjectsBtn").onclick = refreshCompareProjects;
-  if ($("compareProjectSelect")) $("compareProjectSelect").onchange = renderCompareEpochsList;
-  if ($("runEpochCompareBtn")) $("runEpochCompareBtn").onclick = runEpochCompare;
 
   // PNG Info Inspector
   const pngDz = $("pngInfoDropZone");
@@ -3939,7 +3845,7 @@ document.addEventListener("DOMContentLoaded", initLightboxAndPresets);
    ======================================================================== */
 
 const MODEL_PRESETS = {
-  sdxl: { label: "SDXL / Pony", width: 832, height: 1152, cfg: 6.5, steps: 28, clipSkip: "2", sampler: "Euler a", scheduler: "Karras" },
+  sdxl: { label: "SDXL / Pony", width: 832, height: 1152, cfg: 6.5, steps: 28, clipSkip: "2", sampler: "Euler a", scheduler: "Automatic" },
   sd15: { label: "SD 1.5", width: 512, height: 768, cfg: 7.0, steps: 25, clipSkip: "2", sampler: "Euler a", scheduler: "Automatic" },
   flux: { label: "Flux", width: 896, height: 1152, cfg: 1.0, distilledCfg: 3.5, steps: 20, clipSkip: "auto", sampler: "Euler", scheduler: "Simple" },
 };
@@ -3965,7 +3871,6 @@ function applyModelPreset(presetId, announce = true) {
   });
   $("genWidth").value = String(preset.width);
   $("genHeight").value = String(preset.height);
-  updateGenResPillHighlight(preset.width, preset.height);
   $("genCfg").value = String(preset.cfg);
   $("genSteps").value = String(preset.steps);
   $("genClipSkipSelect").value = preset.clipSkip;
@@ -3982,28 +3887,6 @@ function applyModelPreset(presetId, announce = true) {
     // ignore storage errors
   }
   if (announce) showToast(preset.label + " preset applied — you can still tweak any field.");
-}
-
-async function loadForgeVaes() {
-  const sel = $("genVaeSelect");
-  if (!sel) return;
-  try {
-    const res = await api("/api/forge/vaes");
-    const prev = sel.value || "Automatic";
-    const vaes = (res && res.vaes) || [];
-    if (!vaes.length) return;
-    sel.innerHTML = "";
-    vaes.forEach((v) => {
-      const opt = document.createElement("option");
-      opt.value = v.model_name;
-      opt.textContent = v.label || v.model_name;
-      sel.appendChild(opt);
-    });
-    if (Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
-  } catch {
-    // keep Automatic / None fallback options
-  }
-  await loadForgeExtraModules();
 }
 
 function renderGenActiveModules() {
@@ -4026,6 +3909,7 @@ function renderGenActiveModules() {
     rm.onclick = () => {
       state.genExtraModules.splice(idx, 1);
       renderGenActiveModules();
+      syncActiveModelState();
     };
     chip.appendChild(badge);
     chip.appendChild(name);
@@ -4034,31 +3918,25 @@ function renderGenActiveModules() {
   });
 }
 
-async function loadForgeExtraModules() {
+function populateExtraModulesSelect(mods) {
   const sel = $("genExtraModuleSelect");
   if (!sel) return;
-  try {
-    const res = await api("/api/forge/modules");
-    const mods = (res && res.modules) || [];
-    sel.innerHTML = "";
-    const def = document.createElement("option");
-    def.value = "";
-    def.textContent = mods.length
-      ? "Attach an external VAE or Text Encoder…"
-      : "No external VAEs or Text Encoders found in /workspace/models/";
-    sel.appendChild(def);
-    mods.forEach((m) => {
-      const opt = document.createElement("option");
-      opt.value = m.filename || m.name;
-      opt.dataset.role = m.role || "unknown";
-      opt.dataset.roleLabel = m.role_label || m.role || "Module";
-      opt.dataset.path = m.path || "";
-      opt.textContent = "[" + (m.role_label || m.role || "MOD") + "] " + (m.filename || m.name);
-      sel.appendChild(opt);
-    });
-  } catch {
-    // ignore offline errors
-  }
+  sel.innerHTML = "";
+  const def = document.createElement("option");
+  def.value = "";
+  def.textContent = mods.length
+    ? "Attach an external VAE or Text Encoder…"
+    : "No external VAEs or Text Encoders found in /workspace/models/";
+  sel.appendChild(def);
+  mods.forEach((m) => {
+    const opt = document.createElement("option");
+    opt.value = m.filename || m.name;
+    opt.dataset.role = m.role || "unknown";
+    opt.dataset.roleLabel = m.role_label || m.role || "Module";
+    opt.dataset.path = m.path || "";
+    opt.textContent = "[" + (m.role_label || m.role || "MOD") + "] " + (m.filename || m.name);
+    sel.appendChild(opt);
+  });
   const addBtn = $("genAddModuleBtn");
   if (addBtn && !addBtn.dataset.wired) {
     addBtn.dataset.wired = "1";
@@ -4081,14 +3959,10 @@ async function loadForgeExtraModules() {
       });
       sel.value = "";
       renderGenActiveModules();
+      syncActiveModelState();
     };
   }
-  renderGenActiveModules();
 }
-
-/* ========================================================================
-   FULLSCREEN IMAGE LIGHTBOX (Generate gallery + Quick Epoch Compare)
-   ======================================================================== */
 
 function trainingSampleCards() {
   return Array.from(document.querySelectorAll("#samplesGrid .sample-card"));
@@ -4206,7 +4080,7 @@ function applyLightboxHiresFix() {
       label: item.label || "Generated",
       hiresBusy: false,
     };
-    state.genGallery.unshift(target);
+    state.genGallery = [target];
   }
   if (!target) return;
   closeLightbox();
@@ -4259,6 +4133,7 @@ function initLightboxAndPresets() {
    PHASE 2 INTEGRATION: USE MODEL IN GENERATE
    ======================================================================== */
 window.setWorkspaceMode = setWorkspaceMode;
+window.refreshForgeState = refreshForgeState;
 window.refreshLocalModels = refreshLocalModels;
 window.useModelInGenerate = async function (category, item) {
   setWorkspaceMode("generate");
@@ -4281,9 +4156,15 @@ window.useModelInGenerate = async function (category, item) {
   if (category === "checkpoints") {
     const sel = $("genModelSelect");
     if (sel) {
-      const target = Array.from(sel.options).find(
+      let target = Array.from(sel.options).find(
         (o) => o.value.toLowerCase().includes(stem.toLowerCase()) || o.textContent.toLowerCase().includes(stem.toLowerCase())
       );
+      if (!target) {
+        await refreshForgeState();
+        target = Array.from(sel.options).find(
+          (o) => o.value.toLowerCase().includes(stem.toLowerCase()) || o.textContent.toLowerCase().includes(stem.toLowerCase())
+        );
+      }
       if (target) {
         sel.value = target.value;
         sel.dispatchEvent(new Event("change", { bubbles: true }));
@@ -4291,7 +4172,7 @@ window.useModelInGenerate = async function (category, item) {
         return;
       }
     }
-    showToast("Switched to Generate — refresh Forge models if " + stem + " is not listed yet.");
+    showToast("Switched to Generate — click Refresh Models if " + stem + " is not listed yet.");
     return;
   }
   if (category === "vae" || category === "text_encoder") {
@@ -4320,9 +4201,7 @@ function applyRecipeToGenerate(recipe) {
   if ($("genClipSkip") && recipe.clip_skip) $("genClipSkip").value = String(recipe.clip_skip);
   if ($("genWidth") && recipe.width) $("genWidth").value = String(recipe.width);
   if ($("genHeight") && recipe.height) $("genHeight").value = String(recipe.height);
-  if ($("genWidth") && $("genHeight")) {
-    updateGenResPillHighlight(Number($("genWidth").value), Number($("genHeight").value));
-  }
+
   if ($("genSeed") && recipe.seed !== undefined && recipe.seed !== null) $("genSeed").value = String(recipe.seed);
   if ($("genModelSelect") && recipe.checkpoint) {
     const ck = String(recipe.checkpoint).toLowerCase();

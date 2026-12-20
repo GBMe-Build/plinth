@@ -35,15 +35,15 @@ class EngineSelectRequest(BaseModel):
 
 @router.get("/api/engine/status")
 async def api_engine_status() -> dict[str, Any]:
-    forge_online = True
-    try:
-        await forge_request("GET", "/sdapi/v1/sd-models", timeout=3.0)
-    except ForgeOfflineError:
-        forge_online = False
-    except Exception:
-        forge_online = False
-
     selected = native_engine.get_selected_engine()
+    forge_online = False
+    if selected == "forge":
+        try:
+            await forge_request("GET", "/sdapi/v1/sd-models", timeout=2.0)
+            forge_online = True
+        except (ForgeOfflineError, Exception):
+            forge_online = False
+
     native_status = native_engine.get_status()
     return {
         "engine": selected,
@@ -92,14 +92,34 @@ def api_engine_models() -> dict[str, Any]:
                         "role_label": role_info.get("label", ""),
                     }
                 )
+    vaes: list[dict[str, str]] = [
+        {"model_name": "Automatic", "label": "Automatic"},
+        {"model_name": "None", "label": "None"},
+    ]
+    for m in modules:
+        if m.get("folder") == "vae" or m.get("role") == "vae":
+            vaes.append({"model_name": m["filename"], "label": m["filename"]})
     return {
         "checkpoints": native_engine.list_local_checkpoints(),
         "loras": native_engine.list_local_loras(),
+        "vaes": vaes,
         "modules": modules,
         "upscalers": native_engine.list_local_upscalers(),
         "samplers": NATIVE_SAMPLERS,
         "schedulers": NATIVE_SCHEDULERS,
     }
+
+
+@router.post("/api/engine/active-state")
+def api_engine_active_state(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Record Generate's currently selected checkpoint & VAE/TE overrides for Merge -> Save Active Model."""
+    ckpt = str(body.get("checkpoint") or "").strip() or None
+    mods = [str(m).strip() for m in (body.get("modules") or []) if str(m).strip()]
+    vae = str(body.get("vae") or "").strip()
+    if vae and vae.lower() not in ("automatic", "none") and vae not in mods:
+        mods.insert(0, vae)
+    record_generate_active_state(checkpoint=ckpt, modules=mods)
+    return {"ok": True, "checkpoint": ckpt, "modules": mods}
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +177,7 @@ async def api_native_txt2img(payload: dict[str, Any] = Body(...)) -> dict[str, A
             "negative_prompt": payload.get("negative_prompt", ""),
             "loras": merged_loras,
             "sampler_name": payload.get("sampler_name") or "Euler a",
-            "scheduler": payload.get("scheduler") or "Karras",
+            "scheduler": payload.get("scheduler") or "Automatic",
             "steps": int(payload.get("steps", 28)),
             "cfg_scale": float(payload.get("cfg_scale", 6.5)),
             "clip_skip": int(payload.get("clip_skip") or ov.get("CLIP_stop_at_last_layers") or 2),
@@ -253,7 +273,7 @@ async def api_native_hires_fix(body: dict[str, Any] = Body(...)) -> dict[str, An
             "negative_prompt": body.get("negative_prompt", ""),
             "loras": merged_loras,
             "sampler_name": body.get("sampler_name") or "Euler a",
-            "scheduler": body.get("scheduler") or "Karras",
+            "scheduler": body.get("scheduler") or "Automatic",
             "steps": int(body.get("steps", 28)),
             "cfg_scale": float(body.get("cfg_scale", 6.5)),
             "clip_skip": int(body.get("clip_skip", 2)),
