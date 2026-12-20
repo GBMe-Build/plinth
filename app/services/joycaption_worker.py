@@ -2,7 +2,7 @@
 """Isolated subprocess worker for local JoyCaption Beta One (4-bit quantized).
 
 Running JoyCaption in a dedicated child process guarantees 100% of GPU VRAM
-is returned to the OS as soon as tagging finishes—before Kohya starts training.
+is returned to the OS as soon as tagging finishes—before Plinth starts training.
 """
 
 from __future__ import annotations
@@ -125,7 +125,10 @@ def run_joycaption(
     from PIL import Image
     from transformers import AutoProcessor, BitsAndBytesConfig, LlavaForConditionalGeneration
 
-    emit({"type": "status", "message": f"Loading {MODEL_ID} (4-bit quantized) onto GPU..."})
+    emit({
+        "type": "status",
+        "message": "Downloading/loading JoyCaption model onto GPU (first run takes ~1–2 min)...",
+    })
 
     bnb_config = BitsAndBytesConfig(
         load_in_4bit=True,

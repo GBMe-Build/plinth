@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import os
 import re
@@ -208,16 +209,25 @@ def apply_bulk_caption_edit(
 
 
 def _pick_joycaption_python() -> str:
-    """Pick a Python interpreter that has torch/transformers (Kohya venv or current python)."""
-    candidates = [
-        os.environ.get("JOYCAPTION_PYTHON", ""),
-        os.environ.get("KOHYA_VENV", "") and str(Path(os.environ["KOHYA_VENV"]) / "bin" / "python"),
-        "/venv/bin/python",
-        "/venvs/kohya_ss/bin/python",
-        sys.executable,
-    ]
-    for cand in candidates:
-        if cand and Path(cand).exists():
+    """Pick the container's GPU PyTorch Python for the JoyCaption worker.
+
+    Order: JOYCAPTION_PYTHON env -> PLINTH_NATIVE_PYTHON env -> find_native_python()
+    (which probes for an interpreter with torch) -> common system Pythons -> sys.executable.
+    """
+    for key in ("JOYCAPTION_PYTHON", "PLINTH_NATIVE_PYTHON"):
+        cand = (os.environ.get(key) or "").strip()
+        if cand and Path(cand).is_file():
+            return cand
+    try:
+        from app.services.native_engine import find_native_python
+
+        found = find_native_python()
+        if found and Path(found).is_file():
+            return found
+    except Exception:
+        pass
+    for cand in ("/opt/conda/bin/python", "/usr/local/bin/python3", "/usr/bin/python3", sys.executable):
+        if cand and Path(cand).is_file():
             return cand
     return sys.executable
 
@@ -336,13 +346,34 @@ class CaptionJobManager:
             cmd.append("--tags-only")
 
         try:
+            env = dict(os.environ)
+            env.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+            env["PYTHONUNBUFFERED"] = "1"
+            self._update(slug, message="Starting JoyCaption worker...")
+
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
+                env=env,
             )
+            # Drain stderr continuously in the background so tqdm / Hugging Face
+            # progress bars can never fill the 64 KB pipe buffer and deadlock the worker.
+            stderr_tail: collections.deque[str] = collections.deque(maxlen=60)
+
+            def _drain_stderr(stream=proc.stderr) -> None:
+                if stream is None:
+                    return
+                try:
+                    for err_line in stream:
+                        stderr_tail.append(err_line)
+                except Exception:
+                    pass
+
+            stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            stderr_thread.start()
             assert proc.stdout is not None
             for line in proc.stdout:
                 line = line.strip()
@@ -376,8 +407,9 @@ class CaptionJobManager:
                 elif etype == "error":
                     self._update(slug, status="error", error=event.get("message", "Worker failed"))
 
-            stderr_out = proc.stderr.read() if proc.stderr else ""
             rc = proc.wait()
+            stderr_thread.join(timeout=5)
+            stderr_out = "".join(stderr_tail)
             if rc != 0:
                 current = self.get_status(slug)
                 if current.get("status") != "error":

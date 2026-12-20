@@ -1468,12 +1468,12 @@ function pollCaptionProgress() {
 }
 
 /* ========================================================================
-   STEP 4: TRAINING PLAN, KOHYA RUNNER & FORGE NEO HANDOFF
+   STEP 4: TRAINING PLAN, PLINTH NATIVE RUNNER & FORGE NEO HANDOFF
    ======================================================================== */
 
 /* ------------------------------------------------------------------------
    Structured Per-Epoch Preview Prompt cards.
-   Kohya sample_prompts.txt lines look like:
+   Sample prompt lines look like:
      <prompt> --n <negative> --w <w> --h <h> --s <steps> --l <cfg> --d <seed>
    These helpers parse them into structured cards and serialize cards back to
    the exact same line format (matching app/services/sample_prompt_codec.py).
@@ -1571,7 +1571,7 @@ function sampleCardHtml(entry, idx) {
     + '<div class="sample-prompt-head"><span class="sample-prompt-index">Preview ' + (idx + 1) + '</span>'
     + '<button type="button" class="sample-prompt-remove" data-action="remove" title="Remove this preview prompt" aria-label="Remove preview prompt ' + (idx + 1) + '">×</button></div>'
     + '<label class="field compact"><span>Prompt</span><textarea class="sp-prompt" rows="2" placeholder="Describe the preview image…">' + escAttr(entry.prompt) + '</textarea></label>'
-    + '<details class="sample-neg"><summary>Negative Prompt <span class="sample-neg-preview">' + escAttr(neg || "(none — Kohya default)") + '</span></summary>'
+    + '<details class="sample-neg"><summary>Negative Prompt <span class="sample-neg-preview">' + escAttr(neg || "(none — default)") + '</span></summary>'
     + '<textarea class="sp-neg" rows="2" placeholder="' + escAttr(SAMPLE_DEFAULT_NEGATIVE) + '">' + escAttr(neg) + '</textarea></details>'
     + '<div class="sample-prompt-options">'
     + '<label class="field compact"><span>Resolution</span><select class="sp-res">' + opts + '</select>'
@@ -4812,7 +4812,7 @@ function wirePhaseAC1Events() {
 
   document.querySelectorAll("#trainEngineGroup .seg-btn").forEach((btn) => {
     btn.onclick = async () => {
-      const eng = btn.dataset.engine || "kohya";
+      const eng = btn.dataset.engine || "native";
       setTrainingEngineUi(eng);
       if (!state.project) return;
       state.project.training_engine = eng;
@@ -4822,7 +4822,7 @@ function wirePhaseAC1Events() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ training_engine: eng }),
         });
-        showToast("Training engine set to " + (eng === "native" ? "Plinth Native" : "Kohya"));
+        showToast("Training engine set to " + "Plinth Native");
         pollTrainingStatus(false);
       } catch (err) {
         showToast("Could not switch training engine: " + err.message);
