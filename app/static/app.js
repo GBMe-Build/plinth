@@ -361,7 +361,7 @@ async function loadProject(slug) {
     state.selectedCaptionId = null;
   }
 
-  setTrainingEngineUi(state.project.training_engine || "kohya");
+  setTrainingEngineUi("native");
   $("downloadDatasetZipBtn").href = "/api/projects/" + encodeURIComponent(slug) + "/dataset.zip";
   renderGuideAndReadiness();
   renderPhotoGallery();
@@ -1176,7 +1176,7 @@ async function applyAllCrops() {
       showToast(
         "Cropped " + res.cropped_count + " photos" +
         (res.keep_full_resolution ? " at full original resolution" : "") +
-        (res.mixed_orientations ? " (mixed orientations — Kohya bucketing enabled)" : "")
+        (res.mixed_orientations ? " (mixed orientations — aspect-ratio bucketing enabled)" : "")
       );
       goToStep(3);
     }
@@ -1781,6 +1781,26 @@ function renderTrainingPlan(plan) {
   if ($("advTagDropout")) $("advTagDropout").value = ov.tag_dropout_rate != null ? ov.tag_dropout_rate : 0;
   if ($("advNoiseOffset")) $("advNoiseOffset").value = ov.noise_offset != null ? ov.noise_offset : (plan.noise_offset || 0);
   if ($("advShuffleTags")) $("advShuffleTags").checked = ov.shuffle_tags !== false;
+  updateTrainingRoutineHint();
+}
+
+const TRAINING_ROUTINE_DESCRIPTIONS = {
+  auto: "Matches your project goal automatically.",
+  person: "Straightforward likeness training: full strength across all face blocks, text encoders active the whole run, balanced for clean portraits.",
+  standard: "Uniform training across all layers with no special weighting or stage changes.",
+  detail: "Focuses on fine skin, eyes, and micro-texture at lower noise levels.",
+  pose: "Emphasizes body pose, framing, and composition structure.",
+  style: "Emphasizes color palette, lighting, and overall rendering style.",
+};
+
+function updateTrainingRoutineHint() {
+  const sel = $("advTrainingRoutine");
+  const hint = $("trainingRoutineHint");
+  if (!sel || !hint) return;
+  const val = sel.value || "auto";
+  const desc = TRAINING_ROUTINE_DESCRIPTIONS[val] || TRAINING_ROUTINE_DESCRIPTIONS.auto;
+  const label = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].text : val;
+  hint.innerHTML = "<strong>" + label + ":</strong> " + desc;
 }
 
 function readAdvancedOverrides() {
@@ -1831,9 +1851,9 @@ function renderTrainingLossSparkline(history) {
   const rawPath = rawVals.map((v, i) => (i === 0 ? "M" : "L") + xAt(i).toFixed(1) + "," + yAt(v).toFixed(1)).join(" ");
   const areaPath = emaPath + " L" + xAt(vals.length - 1).toFixed(1) + "," + (H - padY) + " L" + xAt(0).toFixed(1) + "," + (H - padY) + " Z";
   svg.innerHTML =
-    '<path d="' + areaPath + '" fill="rgba(59,130,246,0.14)" stroke="none"></path>' +
-    '<path d="' + rawPath + '" fill="none" stroke="rgba(148,163,184,0.32)" stroke-width="1"></path>' +
-    '<path d="' + emaPath + '" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>';
+    '<path d="' + areaPath + '" fill="rgba(37,99,235,0.10)" stroke="none"></path>' +
+    '<path d="' + rawPath + '" fill="none" stroke="#cbd5e1" stroke-width="1"></path>' +
+    '<path d="' + emaPath + '" fill="none" stroke="#2563eb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>';
   if (meta) {
     const latest = vals[vals.length - 1];
     meta.textContent = "Latest EMA " + latest.toFixed(4) + " · Min " + Math.min(...vals).toFixed(4) + " · Max " + Math.max(...vals).toFixed(4);
@@ -1849,7 +1869,9 @@ async function pollTrainingStatus(keepPolling = true) {
     const running = st.status === "running" || st.status === "stopping";
 
     $("startTrainingBtn").classList.toggle("hidden", running);
-    $("stopTrainingBtn").classList.toggle("hidden", !running);
+    const stopBtn = $("stopTrainingBtn");
+    stopBtn.classList.toggle("hidden", !running);
+    stopBtn.textContent = st.status === "stopping" ? "Force Stop Training" : "Stop Training (Keep Saved Epochs)";
 
     const badge = $("trainStatusBadge");
     badge.textContent = st.status.toUpperCase();
@@ -1859,9 +1881,8 @@ async function pollTrainingStatus(keepPolling = true) {
 
     const engBadge = $("trainEngineBadge");
     if (engBadge) {
-      const isNat = st.engine === "native";
-      engBadge.textContent = isNat ? "Plinth Native" : "Kohya";
-      engBadge.className = "badge " + (isNat ? "emerald" : "slate");
+      engBadge.textContent = "Plinth Native";
+      engBadge.className = "badge emerald";
     }
     const stageBadge = $("trainStageBadge");
     if (stageBadge) {
@@ -2300,14 +2321,28 @@ function wireEvents() {
     $("advancedDrawer").classList.toggle("hidden");
   };
 
+  if ($("advTrainingRoutine")) {
+    $("advTrainingRoutine").addEventListener("change", () => {
+      updateTrainingRoutineHint();
+      if (state.project) {
+        state.project.training_overrides = Object.assign({}, state.project.training_overrides || {}, {
+          training_routine: $("advTrainingRoutine").value || "auto",
+        });
+      }
+    });
+    updateTrainingRoutineHint();
+  }
+
   $("applyOverridesBtn").onclick = async () => {
     if (!state.project) return;
     try {
+      const ov = readAdvancedOverrides();
       const res = await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/training/plan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(readAdvancedOverrides()),
+        body: JSON.stringify(ov),
       });
+      state.project.training_overrides = res.overrides || ov;
       state.plan = res.plan;
       renderTrainingPlan(res.plan);
       showToast("Training plan recalculated.");
@@ -2342,12 +2377,11 @@ function wireEvents() {
         body: JSON.stringify({
           overrides: readAdvancedOverrides(),
           sample_prompts: prompts,
-          training_engine: (state.project && state.project.training_engine) || "kohya",
+          training_engine: "native",
           dry_run: false,
         }),
       });
-      const engLabel = ((state.project && state.project.training_engine) === "native") ? "Plinth Native" : "Kohya SDXL";
-      showToast(engLabel + " training started!");
+      showToast("Plinth Native training started!");
       pollTrainingStatus(true);
     } catch (err) {
       showToast("Cannot start training: " + err.message, 5000);
@@ -2356,10 +2390,15 @@ function wireEvents() {
 
   $("stopTrainingBtn").onclick = async () => {
     if (!state.project) return;
+    const isForce = $("stopTrainingBtn").textContent.includes("Force");
     try {
       await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/training/stop", { method: "POST" });
-      showToast("Stopping training cleanly — already-saved epochs are preserved.");
-      pollTrainingStatus(false);
+      showToast(
+        isForce
+          ? "Force-stopping training immediately…"
+          : "Stopping training cleanly — already-saved epochs are preserved."
+      );
+      pollTrainingStatus(true);
     } catch (err) {
       showToast(err.message);
     }
@@ -4590,27 +4629,21 @@ function syncProjectFieldsToUi(proj) {
   $("ponyScoreTagsToggle").checked = Boolean(proj.use_pony_score_tags);
   if ($("tagsOnlyCaptionsToggle")) $("tagsOnlyCaptionsToggle").checked = Boolean(proj.tags_only_captions);
   if ($("keepFullResToggle")) $("keepFullResToggle").checked = Boolean(proj.keep_full_resolution);
-  setTrainingEngineUi(proj.training_engine || "kohya");
+  setTrainingEngineUi("native");
   if ($("downloadDatasetZipBtn") && proj.slug) {
     $("downloadDatasetZipBtn").href = "/api/projects/" + encodeURIComponent(proj.slug) + "/dataset.zip";
   }
 }
 
-function setTrainingEngineUi(engine) {
-  const eng = engine === "native" ? "native" : "kohya";
-  document.querySelectorAll("#trainEngineGroup .seg-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.engine === eng);
-  });
+function setTrainingEngineUi() {
   const natRow = $("nativeAdvancedRow");
-  if (natRow) natRow.classList.toggle("hidden", eng !== "native");
+  if (natRow) natRow.classList.remove("hidden");
   const titleEl = $("trainPlanTitle");
-  if (titleEl) {
-    titleEl.textContent = eng === "native" ? "Auto-Scaled Plinth Native Plan" : "Auto-Scaled Kohya Training Plan";
-  }
+  if (titleEl) titleEl.textContent = "Auto-Scaled Plinth Native Plan";
   const badge = $("trainEngineBadge");
   if (badge) {
-    badge.textContent = eng === "native" ? "Plinth Native" : "Kohya";
-    badge.className = "badge " + (eng === "native" ? "emerald" : "slate");
+    badge.textContent = "Plinth Native";
+    badge.className = "badge emerald";
   }
 }
 
@@ -4675,21 +4708,20 @@ async function refreshPodDatasetsList() {
           '</div>' +
         '</div>' +
         '<div class="row-actions">' +
-          '<button type="button" class="btn primary sm clone-kohya-btn" title="Clone into a brand-new Kohya run">Clone (Kohya)</button>' +
-          '<button type="button" class="btn emerald sm clone-native-btn" title="Clone into a brand-new Plinth Native run">Clone (Native)</button>' +
+          '<button type="button" class="btn primary sm clone-project-btn" title="Clone into a brand-new project">Clone to New Project</button>' +
           '<button type="button" class="btn secondary sm import-here-btn" title="Import into the current project">Import Here</button>' +
           '<button type="button" class="btn ghost sm delete-snap-btn" title="Delete pod snapshot">Delete</button>' +
         '</div>';
 
-      const doClone = async (engine) => {
-        const suggested = s.name + "_" + engine;
+      row.querySelector(".clone-project-btn").onclick = async () => {
+        const suggested = s.name + "_copy";
         const projName = window.prompt("New project name for cloned run:", suggested);
         if (projName === null) return;
         try {
           const out = await api("/api/pod-datasets/" + encodeURIComponent(s.slug) + "/clone", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ project_name: projName.trim() || suggested, training_engine: engine }),
+            body: JSON.stringify({ project_name: projName.trim() || suggested, training_engine: "native" }),
           });
           closePodDatasetsModal();
           await refreshProjectsList();
@@ -4707,9 +4739,6 @@ async function refreshPodDatasetsList() {
           showToast("Clone failed: " + err.message, 5000);
         }
       };
-
-      row.querySelector(".clone-kohya-btn").onclick = () => doClone("kohya");
-      row.querySelector(".clone-native-btn").onclick = () => doClone("native");
 
       row.querySelector(".import-here-btn").onclick = async () => {
         if (!state.project) await saveSetup(false);

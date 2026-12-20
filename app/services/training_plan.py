@@ -203,11 +203,11 @@ def calculate_training_plan(
     goal_presets: dict[str, dict[str, Any]] = {
         "person": {
             "network_dim": 32,
-            "network_alpha": 16,
+            "network_alpha": 32,
             "unet_lr": 1e-4,
-            "text_encoder_lr": 1e-5,
+            "text_encoder_lr": 2e-5,
             "min_snr_gamma": 5.0,
-            "target_steps": 2200,
+            "target_steps": 1800,
             "use_locon": False,
             "conv_dim": 0,
             "conv_alpha": 0,
@@ -359,12 +359,12 @@ def calculate_training_plan(
     plan["saved_checkpoints"] = saved_checkpoints
     plan["summary_text"] = (
         f"{image_count} photos × {plan['repeats']} repeats × {plan['epochs']} epochs "
-        f"= {total_steps:,} steps, saving {saved_checkpoints} checkpoints to compare in Forge Neo"
+        f"= {total_steps:,} steps, saving {saved_checkpoints} checkpoints to compare in Plinth Native"
     )
     if plan["batch_size"] > 1:
         plan["summary_text"] = (
             f"{image_count} photos × {plan['repeats']} repeats ÷ batch {plan['batch_size']} "
-            f"× {plan['epochs']} epochs = {total_steps:,} steps, saving {saved_checkpoints} checkpoints to compare in Forge Neo"
+            f"× {plan['epochs']} epochs = {total_steps:,} steps, saving {saved_checkpoints} checkpoints to compare in Plinth Native"
         )
     return plan
 
