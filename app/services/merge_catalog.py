@@ -392,10 +392,115 @@ def classify_sdxl_key(key: str) -> str:
     return "OTHER"
 
 
+
+# ---------------------------------------------------------------------------
+# Built-In Conceptual Goal Presets (Checkpoint Merge & LoRA Bake-in)
+# ---------------------------------------------------------------------------
+
+GOAL_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "person_likeness",
+        "label": "Person / Likeness",
+        "description": "Locks in facial identity & expression while keeping outfits, poses, and backgrounds flexible.",
+        "text_encoder_weight": 0.45,
+        "easy_weights": {
+            "composition": 0.15,
+            "anatomy": 0.35,
+            "faces": 0.95,
+            "style": 0.30,
+            "lighting": 0.20,
+        },
+        "block_weights": {
+            "BASE": 0.10, "IN00": 0.10, "IN01": 0.15, "IN02": 0.20,
+            "IN03": 0.30, "IN04": 0.35, "IN05": 0.35, "IN06": 0.45,
+            "IN07": 0.85, "IN08": 0.95, "MID": 1.00, "OUT00": 1.00, "OUT01": 0.90,
+            "OUT02": 0.35, "OUT03": 0.30, "OUT04": 0.25, "OUT05": 0.25,
+            "OUT06": 0.20, "OUT07": 0.25, "OUT08": 0.20,
+        },
+    },
+    {
+        "id": "skin_eye_details",
+        "label": "Skin & Eye Details",
+        "description": "High-frequency pores, iris detail, hair strands, and crisp finish without bleeding faces or layout.",
+        "text_encoder_weight": 0.10,
+        "easy_weights": {
+            "composition": 0.00,
+            "anatomy": 0.10,
+            "faces": 0.25,
+            "style": 0.75,
+            "lighting": 1.00,
+        },
+        "block_weights": {
+            "BASE": 0.00, "IN00": 0.00, "IN01": 0.00, "IN02": 0.05,
+            "IN03": 0.05, "IN04": 0.05, "IN05": 0.10, "IN06": 0.10,
+            "IN07": 0.15, "IN08": 0.20, "MID": 0.20, "OUT00": 0.30, "OUT01": 0.45,
+            "OUT02": 0.55, "OUT03": 0.65, "OUT04": 0.80, "OUT05": 0.90,
+            "OUT06": 0.95, "OUT07": 1.00, "OUT08": 1.00,
+        },
+    },
+    {
+        "id": "pose_action",
+        "label": "Pose & Action",
+        "description": "Transfers posture, framing, limb structure, and spatial layout without memorizing faces or surface style.",
+        "text_encoder_weight": 0.35,
+        "easy_weights": {
+            "composition": 0.85,
+            "anatomy": 1.00,
+            "faces": 0.40,
+            "style": 0.15,
+            "lighting": 0.10,
+        },
+        "block_weights": {
+            "BASE": 0.75, "IN00": 0.85, "IN01": 0.90, "IN02": 0.95,
+            "IN03": 1.00, "IN04": 1.00, "IN05": 1.00, "IN06": 0.95,
+            "IN07": 0.55, "IN08": 0.40, "MID": 0.45, "OUT00": 0.35, "OUT01": 0.25,
+            "OUT02": 0.15, "OUT03": 0.15, "OUT04": 0.10, "OUT05": 0.10,
+            "OUT06": 0.10, "OUT07": 0.10, "OUT08": 0.10,
+        },
+    },
+    {
+        "id": "style_lighting",
+        "label": "Style & Lighting",
+        "description": "Aesthetic, brushwork, color grading, and photographic lighting without overriding subject identity.",
+        "text_encoder_weight": 0.30,
+        "easy_weights": {
+            "composition": 0.20,
+            "anatomy": 0.20,
+            "faces": 0.30,
+            "style": 0.95,
+            "lighting": 1.00,
+        },
+        "block_weights": {
+            "BASE": 0.20, "IN00": 0.20, "IN01": 0.25, "IN02": 0.25,
+            "IN03": 0.15, "IN04": 0.15, "IN05": 0.20, "IN06": 0.20,
+            "IN07": 0.20, "IN08": 0.20, "MID": 0.25, "OUT00": 0.35, "OUT01": 0.45,
+            "OUT02": 0.85, "OUT03": 0.95, "OUT04": 1.00, "OUT05": 1.00,
+            "OUT06": 1.00, "OUT07": 1.00, "OUT08": 0.95,
+        },
+    },
+    {
+        "id": "balanced",
+        "label": "Balanced",
+        "description": "Even full-model blend (0.50 for Checkpoint Merge, 1.00 for LoRA Bake-in).",
+        "text_encoder_weight": 0.50,
+        "bake_text_encoder_weight": 1.00,
+        "easy_weights": {
+            "composition": 0.50, "anatomy": 0.50, "faces": 0.50, "style": 0.50, "lighting": 0.50,
+        },
+        "bake_easy_weights": {
+            "composition": 1.00, "anatomy": 1.00, "faces": 1.00, "style": 1.00, "lighting": 1.00,
+        },
+        "block_weights": {bid: 0.50 for bid in SDXL_BLOCK_IDS},
+        "bake_block_weights": {bid: 1.00 for bid in SDXL_BLOCK_IDS},
+    },
+]
+
+
 def get_catalog_payload() -> dict[str, Any]:
     return {
         "methods": MERGE_METHODS,
         "blocks": SDXL_BLOCKS,
         "easy_groups": EASY_GROUPS,
+        "goal_presets": GOAL_PRESETS,
         "precisions": ["fp16", "bf16", "fp32"],
     }

@@ -49,6 +49,7 @@ class ProjectSetupRequest(BaseModel):
     target_height: int = Field(default=1152, ge=256, le=2048)
     use_pony_score_tags: bool = Field(default=False)
     keep_full_resolution: bool = Field(default=False)
+    training_engine: Literal["kohya", "native"] = Field(default="kohya")
 
 
 class CropSpec(BaseModel):
@@ -147,15 +148,37 @@ class TrainingOverrides(BaseModel):
     noise_offset: Optional[float] = Field(default=None, ge=0.0, le=0.5)
     caption_dropout_rate: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     lr_warmup_percent: Optional[float] = Field(default=None, ge=0.0, le=50.0)
+    optimizer: Optional[Literal["adamw_fused", "adamw8bit", "adafactor", "prodigy"]] = None
+    lr_scheduler: Optional[Literal["cosine", "cosine_with_restarts", "constant_with_warmup"]] = None
+    loss_type: Optional[Literal["mse", "huber"]] = None
+    tag_dropout_rate: Optional[float] = Field(default=None, ge=0.0, le=0.9)
+    shuffle_tags: Optional[bool] = None
+    gradient_checkpointing: Optional[Literal["auto", "on", "off"]] = None
+    resume_from: Optional[str] = None
 
 
 class SamplePromptsRequest(BaseModel):
     prompts: list[str] = Field(default_factory=list)
 
 
+class TrainingEngineRequest(BaseModel):
+    training_engine: Literal["kohya", "native"] = "kohya"
+
+
+class SavePodDatasetRequest(BaseModel):
+    snapshot_name: Optional[str] = Field(default=None, max_length=120)
+    overwrite: bool = False
+
+
+class ClonePodDatasetRequest(BaseModel):
+    project_name: Optional[str] = Field(default=None, max_length=80)
+    training_engine: Optional[Literal["kohya", "native"]] = None
+
+
 class StartTrainingRequest(BaseModel):
     overrides: Optional[TrainingOverrides] = None
     sample_prompts: Optional[list[str]] = None
+    training_engine: Optional[Literal["kohya", "native"]] = None
     dry_run: bool = False
 
 

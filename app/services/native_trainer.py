@@ -1,0 +1,381 @@
+"""Plinth Native Training Runner — manages native_train_worker.py subprocesses & JSON telemetry."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any, Optional
+
+from app.config import get_paths
+from app.services.native_engine import find_native_python
+from app.services.trainer import (
+    build_forge_prompt,
+    list_sample_images,
+    sync_epochs_to_forge,
+)
+from app.state import project_store
+
+
+class NativeTrainingRunner:
+    """Manages Plinth Native SDXL/Pony LoRA training runs with structured JSON telemetry & Stop Early."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._procs: dict[str, subprocess.Popen[str]] = {}
+        self._states: dict[str, dict[str, Any]] = {}
+        self._logs: dict[str, deque[str]] = {}
+        self._stop_flags: dict[str, Path] = {}
+
+    def get_status(self, slug: str) -> dict[str, Any]:
+        project = project_store.load_project(slug)
+        dirs = project_store.ensure_project_dirs(slug)
+        epochs = sync_epochs_to_forge(slug, dirs["output"])
+        samples = list_sample_images(dirs["output"])
+
+        trigger = (project or {}).get("trigger_word", "ohwx")
+        family = (project or {}).get("model_family", "pony")
+        for ep in epochs:
+            ep["forge_prompt"] = build_forge_prompt(ep["filename"], trigger, family)
+
+        with self._lock:
+            state = dict(
+                self._states.get(
+                    slug,
+                    {
+                        "engine": "native",
+                        "status": "idle",
+                        "current_step": 0,
+                        "total_steps": 0,
+                        "current_epoch": 0,
+                        "total_epochs": 0,
+                        "loss": None,
+                        "ema_loss": None,
+                        "grad_norm": None,
+                        "vram_gb": None,
+                        "step_ms": None,
+                        "steps_per_sec": None,
+                        "eta_sec": None,
+                        "stage": "",
+                        "cache_phase": "",
+                        "cache_hit": False,
+                        "loss_history": [],
+                        "percent": 0.0,
+                        "started_at": None,
+                        "finished_at": None,
+                        "error": None,
+                        "command": "",
+                    },
+                )
+            )
+            logs = list(self._logs.get(slug, deque()))
+
+        state["engine"] = "native"
+        state["epochs"] = epochs
+        state["samples"] = samples
+        state["logs"] = logs
+        state["resume_available"] = (dirs["output"] / "resume_state.pt").is_file()
+        return state
+
+    def list_active(self) -> list[dict[str, Any]]:
+        with self._lock:
+            active: list[dict[str, Any]] = []
+            for slug, st in self._states.items():
+                if st.get("status") in ("running", "stopping"):
+                    active.append(
+                        {
+                            "slug": slug,
+                            "engine": "native",
+                            "status": st.get("status"),
+                            "current_step": st.get("current_step", 0),
+                            "total_steps": st.get("total_steps", 0),
+                            "current_epoch": st.get("current_epoch", 0),
+                            "total_epochs": st.get("total_epochs", 0),
+                            "percent": st.get("percent", 0.0),
+                        }
+                    )
+            return active
+
+    def has_state(self, slug: str) -> bool:
+        with self._lock:
+            return slug in self._states
+
+    def start_training(
+        self,
+        slug: str,
+        project: dict[str, Any],
+        subset_dir: Path,
+        plan: dict[str, Any],
+        overrides: Optional[dict[str, Any]] = None,
+        dry_run: bool = False,
+        startup_messages: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            existing = self._procs.get(slug)
+            if existing and existing.poll() is None:
+                raise RuntimeError("Plinth Native training is already running for this project.")
+
+        dirs = project_store.ensure_project_dirs(slug)
+        paths = get_paths()
+        ov = overrides or {}
+
+        stop_flag = Path(tempfile.gettempdir()) / f"plinth_native_train_stop_{slug}_{os.getpid()}.flag"
+        stop_flag.unlink(missing_ok=True)
+
+        worker_cfg: dict[str, Any] = {
+            "slug": slug,
+            "subset_dir": str(subset_dir),
+            "output_dir": str(dirs["output"]),
+            "train_cache_dir": str(paths["train_cache"]),
+            "stop_flag_path": str(stop_flag),
+            "base_model_path": str(project.get("base_model_path") or ""),
+            "vae_path": str(project.get("vae_path") or "") if project.get("vae_mode") != "baked" else "",
+            "model_family": str(project.get("model_family") or "pony"),
+            "training_goal": str(project.get("training_goal") or "person"),
+            "dataset_sha256": str(project.get("dataset_sha256") or ""),
+            "resolution_width": int(plan.get("resolution_width", 832)),
+            "resolution_height": int(plan.get("resolution_height", 1152)),
+            "enable_bucket": bool(plan.get("enable_bucket", True)),
+            "repeats": int(plan.get("repeats", 10)),
+            "epochs": int(plan.get("epochs", 10)),
+            "batch_size": int(plan.get("batch_size", 2)),
+            "unet_lr": float(plan.get("unet_lr", 1e-4)),
+            "text_encoder_lr": float(plan.get("text_encoder_lr", 0.0)),
+            "network_dim": int(plan.get("network_dim", 32)),
+            "network_alpha": int(plan.get("network_alpha", 16)),
+            "use_locon": bool(plan.get("use_locon", False)),
+            "conv_dim": int(plan.get("conv_dim", 16)),
+            "conv_alpha": int(plan.get("conv_alpha", 8)),
+            "min_snr_gamma": float(plan.get("min_snr_gamma", 5.0)),
+            "keep_tokens": int(plan.get("keep_tokens", 1)),
+            "save_every_n_epochs": int(plan.get("save_every_n_epochs", 1)),
+            "noise_offset": float(plan.get("noise_offset", 0.0)),
+            "caption_dropout_rate": float(plan.get("caption_dropout_rate", 0.05)),
+            "lr_warmup_percent": float(plan.get("lr_warmup_percent", 5.0)),
+            "optimizer": str(ov.get("optimizer") or ""),
+            "lr_scheduler": str(ov.get("lr_scheduler") or "cosine"),
+            "loss_type": str(ov.get("loss_type") or "mse"),
+            "shuffle_tags": bool(ov.get("shuffle_tags", True)),
+            "tag_dropout_rate": float(ov.get("tag_dropout_rate", 0.0)),
+            "gradient_checkpointing": str(ov.get("gradient_checkpointing") or "auto"),
+            "resume_from": str(ov.get("resume_from") or ""),
+            "seed": int(ov.get("seed", 42)),
+        }
+
+        cfg_path = dirs["config"] / "native_train_config.json"
+        cfg_path.write_text(json.dumps(worker_cfg, indent=2), encoding="utf-8")
+
+        py_bin = find_native_python()
+        worker_script = Path(__file__).resolve().parent / "native_train_worker.py"
+        cmd = [py_bin, "-u", str(worker_script), "--config", str(cfg_path)]
+        cmd_str = " ".join(cmd)
+
+        log_buf: deque[str] = deque(maxlen=400)
+        for msg in (startup_messages or []):
+            log_buf.append(msg)
+
+        initial_state: dict[str, Any] = {
+            "engine": "native",
+            "status": "dry_run" if dry_run else "running",
+            "current_step": 0,
+            "total_steps": int(plan.get("total_steps", 0)),
+            "current_epoch": 0,
+            "total_epochs": int(plan.get("epochs", 0)),
+            "loss": None,
+            "ema_loss": None,
+            "grad_norm": None,
+            "vram_gb": None,
+            "step_ms": None,
+            "steps_per_sec": None,
+            "eta_sec": None,
+            "stage": "Initializing",
+            "cache_phase": "starting",
+            "cache_hit": False,
+            "loss_history": [],
+            "percent": 0.0,
+            "started_at": time.time(),
+            "finished_at": time.time() if dry_run else None,
+            "error": None,
+            "command": cmd_str,
+        }
+
+        if dry_run:
+            log_buf.append("[Dry Run] Generated native_train_config.json without launching worker.")
+            log_buf.append(f"[Dry Run] Command: {cmd_str}")
+            with self._lock:
+                self._states[slug] = initial_state
+                self._logs[slug] = log_buf
+            return self.get_status(slug)
+
+        if not worker_cfg["base_model_path"] or not Path(worker_cfg["base_model_path"]).is_file():
+            raise RuntimeError(
+                f"Base checkpoint not found: {worker_cfg['base_model_path'] or '(none selected)'}"
+            )
+
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PLINTH_NATIVE_EXTRAS"] = str(paths["native_extras"])
+        extras_str = str(paths["native_extras"])
+        env["PYTHONPATH"] = f"{extras_str}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else extras_str
+
+        log_file = dirs["logs"] / "native_training.log"
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+
+        with self._lock:
+            self._procs[slug] = proc
+            self._states[slug] = initial_state
+            self._logs[slug] = log_buf
+            self._stop_flags[slug] = stop_flag
+
+        t = threading.Thread(
+            target=self._monitor_process,
+            args=(slug, proc, log_file, stop_flag),
+            daemon=True,
+        )
+        t.start()
+        return self.get_status(slug)
+
+    def _monitor_process(
+        self,
+        slug: str,
+        proc: subprocess.Popen[str],
+        log_file: Path,
+        stop_flag: Path,
+    ) -> None:
+        with log_file.open("a", encoding="utf-8") as lf:
+            lf.write(f"\n=== Plinth Native Training started at {time.ctime()} ===\n")
+            if proc.stdout:
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\n")
+                    lf.write(line + "\n")
+                    lf.flush()
+                    if line.startswith("PLINTH_EVENT:"):
+                        self._handle_event(slug, line[len("PLINTH_EVENT:") :])
+                    else:
+                        with self._lock:
+                            self._logs[slug].append(line)
+
+        rc = proc.wait()
+        stop_flag.unlink(missing_ok=True)
+        with self._lock:
+            st = self._states.get(slug)
+            if st:
+                st["finished_at"] = time.time()
+                if st["status"] == "stopping":
+                    st["status"] = "stopped"
+                    st["stage"] = "Stopped Early"
+                elif rc == 0:
+                    st["status"] = "completed"
+                    st["stage"] = "Completed"
+                    st["percent"] = 100.0
+                else:
+                    st["status"] = "error"
+                    st["stage"] = "Error"
+                    if not st.get("error"):
+                        st["error"] = f"Plinth Native trainer exited with code {rc}. Check the training log."
+
+        # Sync epochs to /workspace/models/loras/<slug>/ immediately on finish
+        try:
+            dirs = project_store.ensure_project_dirs(slug)
+            sync_epochs_to_forge(slug, dirs["output"])
+        except Exception:
+            pass
+
+    def _handle_event(self, slug: str, raw_json: str) -> None:
+        try:
+            ev = json.loads(raw_json)
+        except Exception:
+            return
+        etype = ev.get("event")
+        with self._lock:
+            st = self._states.get(slug)
+            if not st:
+                return
+            if etype == "cache":
+                phase = ev.get("phase", "")
+                hit = bool(ev.get("cache_hit", False))
+                done = int(ev.get("done", 0))
+                total = int(ev.get("total", 0))
+                st["cache_phase"] = phase
+                st["cache_hit"] = hit
+                if phase == "loading_model":
+                    st["stage"] = "Loading checkpoint…"
+                elif phase == "latents":
+                    st["stage"] = "Latent cache hit!" if hit else f"Caching latents ({done}/{total})"
+                elif phase == "text_encoders":
+                    st["stage"] = "TE cache hit!" if hit else f"Caching captions ({done}/{total})"
+            elif etype == "started":
+                st["total_steps"] = int(ev.get("total_steps", st["total_steps"]))
+                st["total_epochs"] = int(ev.get("total_epochs", st["total_epochs"]))
+                st["stage"] = "Training"
+                st["cache_phase"] = "done"
+            elif etype == "step":
+                step = int(ev.get("step", st["current_step"]))
+                total = max(1, int(ev.get("total_steps", st["total_steps"]) or 1))
+                st["current_step"] = step
+                st["total_steps"] = total
+                st["current_epoch"] = int(ev.get("epoch", st["current_epoch"]))
+                st["total_epochs"] = int(ev.get("total_epochs", st["total_epochs"]))
+                st["loss"] = ev.get("loss")
+                st["ema_loss"] = ev.get("ema_loss")
+                st["grad_norm"] = ev.get("grad_norm")
+                st["vram_gb"] = ev.get("vram_gb")
+                st["step_ms"] = ev.get("step_ms")
+                st["steps_per_sec"] = ev.get("steps_per_sec")
+                st["eta_sec"] = ev.get("eta_sec")
+                st["stage"] = ev.get("stage") or "Training"
+                st["percent"] = round(min(100.0, (step / total) * 100.0), 1)
+                hist = st.setdefault("loss_history", [])
+                if ev.get("ema_loss") is not None:
+                    hist.append({"step": step, "loss": ev.get("loss"), "ema": ev.get("ema_loss")})
+                    if len(hist) > 120:
+                        del hist[:-120]
+            elif etype == "epoch_saved":
+                st["current_epoch"] = int(ev.get("epoch", st["current_epoch"]))
+                try:
+                    dirs = project_store.ensure_project_dirs(slug)
+                    sync_epochs_to_forge(slug, dirs["output"])
+                except Exception:
+                    pass
+            elif etype == "error":
+                st["error"] = ev.get("message") or "Unknown native training error"
+
+    def stop_training(self, slug: str) -> dict[str, Any]:
+        with self._lock:
+            proc = self._procs.get(slug)
+            st = self._states.get(slug)
+            stop_flag = self._stop_flags.get(slug)
+            if not proc or proc.poll() is not None:
+                return self.get_status(slug)
+            if st:
+                st["status"] = "stopping"
+                st["stage"] = "Saving checkpoint & stopping…"
+            if stop_flag:
+                try:
+                    stop_flag.write_text("stop", encoding="utf-8")
+                except OSError:
+                    pass
+            try:
+                proc.send_signal(signal.SIGUSR1)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        return self.get_status(slug)
+
+
+native_trainer = NativeTrainingRunner()

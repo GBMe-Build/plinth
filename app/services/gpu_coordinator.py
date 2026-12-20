@@ -69,7 +69,7 @@ class GpuCoordinator:
         with self._lock:
             self._sync_live_owners_locked()
             if self._owner in ("training", "captioning"):
-                label = "Kohya training" if self._owner == "training" else "JoyCaption tagging"
+                label = "LoRA training" if self._owner == "training" else "JoyCaption tagging"
                 suffix = f" ({self._detail})" if self._detail else ""
                 raise GpuBusyError(
                     f"Cannot start Plinth Native generation while {label}{suffix} is using the GPU. "

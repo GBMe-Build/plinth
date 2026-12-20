@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import os
+import shutil
+import tempfile
 import uuid
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -289,65 +294,329 @@ def apply_crop_and_save(
         "keep_full_resolution": keep_full_resolution,
     }
 
+MAX_ZIP_MEMBERS = 5000
+MAX_ZIP_UNCOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024  # 4 GB zip-bomb guard
 
-def export_dataset_zip(project: dict[str, Any], subset_dir: Path) -> bytes:
-    """Bundle cropped images, .txt captions, and manifest into a reusable Dataset ZIP."""
-    buf = io.BytesIO()
-    manifest = {
-        "format": "sdxl-lora-studio-dataset-v1",
-        "project_name": project.get("name", ""),
+
+def compute_file_sha256(path: Path) -> str:
+    """Stream SHA-256 hex digest of a file without loading it all into RAM."""
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_text_sha256(text: str) -> str:
+    """Return SHA-256 hex digest of UTF-8 normalized caption text."""
+    return hashlib.sha256((text or "").strip().encode("utf-8")).hexdigest()
+
+
+def compute_dataset_sha256(entries: list[tuple[str, str, str]]) -> str:
+    """Deterministic dataset digest over sorted (filename, image_sha256, caption_sha256)."""
+    h = hashlib.sha256()
+    for fname, img_hash, cap_hash in sorted(entries, key=lambda x: x[0]):
+        h.update(f"{fname}|{img_hash}|{cap_hash}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _extract_tags_from_raw(raw_caption: str) -> list[str]:
+    """Best-effort tag list parser for manifest-less Kohya .txt captions."""
+    if not raw_caption:
+        return []
+    parts = [p.strip() for p in raw_caption.split(",") if p.strip()]
+    # If it looks like comma-separated tags (more than 1 part, mostly short phrases)
+    if len(parts) >= 2:
+        return parts
+    return []
+
+
+def build_dataset_manifest_v2(
+    project: dict[str, Any],
+    subset_dir: Path,
+) -> tuple[dict[str, Any], list[tuple[dict[str, Any], Path, str]]]:
+    """Build a plinth-dataset-v2 manifest strictly from active cropped project images.
+
+    Returns (manifest_dict, active_items) where each active item is
+    (image_record, disk_image_path, resolved_caption_raw).
+    """
+    active_items: list[tuple[dict[str, Any], Path, str]] = []
+    manifest_images: list[dict[str, Any]] = []
+    hash_entries: list[tuple[str, str, str]] = []
+
+    for img in project.get("images", []):
+        if not img.get("cropped") or not img.get("cropped_filename"):
+            continue
+        fname = Path(str(img["cropped_filename"])).name
+        img_path = subset_dir / fname
+        if not img_path.is_file():
+            continue
+
+        txt_path = subset_dir / f"{img_path.stem}.txt"
+        caption_raw = (img.get("caption_raw") or "").strip()
+        if not caption_raw and txt_path.is_file():
+            caption_raw = txt_path.read_text(encoding="utf-8", errors="replace").strip()
+
+        img_sha = compute_file_sha256(img_path)
+        cap_sha = compute_text_sha256(caption_raw)
+        hash_entries.append((fname, img_sha, cap_sha))
+        active_items.append((img, img_path, caption_raw))
+
+        manifest_images.append(
+            {
+                "id": img.get("id"),
+                "cropped_filename": fname,
+                "original_filename": img.get("original_filename") or fname,
+                "image_sha256": img_sha,
+                "caption_sha256": cap_sha,
+                "cropped_width": img.get("cropped_width") or img.get("target_width") or img.get("width"),
+                "cropped_height": img.get("cropped_height") or img.get("target_height") or img.get("height"),
+                "target_width": img.get("target_width"),
+                "target_height": img.get("target_height"),
+                "crop": img.get("crop") or {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0},
+                "caption_sentence": img.get("caption_sentence", ""),
+                "caption_tags": img.get("caption_tags", []),
+                "caption_raw": caption_raw,
+            }
+        )
+
+    dataset_sha256 = compute_dataset_sha256(hash_entries)
+    proj_meta = {
+        "name": project.get("name", ""),
         "trigger_word": project.get("trigger_word", ""),
         "model_family": project.get("model_family", "pony"),
         "training_goal": project.get("training_goal", "person"),
         "focus_note": project.get("focus_note", ""),
-        "target_width": project.get("target_width", 832),
-        "target_height": project.get("target_height", 1152),
-        "images": [
-            {
-                "id": img.get("id"),
-                "cropped_filename": img.get("cropped_filename"),
-                "target_width": img.get("target_width"),
-                "target_height": img.get("target_height"),
-                "caption_sentence": img.get("caption_sentence", ""),
-                "caption_tags": img.get("caption_tags", []),
-                "caption_raw": img.get("caption_raw", ""),
-            }
-            for img in project.get("images", [])
-            if img.get("cropped") and img.get("cropped_filename")
-        ],
+        "target_width": int(project.get("target_width", 832)),
+        "target_height": int(project.get("target_height", 1152)),
+        "use_pony_score_tags": bool(project.get("use_pony_score_tags", False)),
+        "tags_only_captions": bool(project.get("tags_only_captions", False)),
+        "keep_full_resolution": bool(project.get("keep_full_resolution", False)),
+        "training_overrides": dict(project.get("training_overrides") or {}),
+        "sample_prompts": list(project.get("sample_prompts") or []),
+        "vae_mode": project.get("vae_mode", "baked"),
+        "vae_path": project.get("vae_path", ""),
+        "base_model_path": project.get("base_model_path", ""),
+        "training_engine": project.get("training_engine", "kohya"),
     }
 
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("dataset_manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
-        if subset_dir.exists():
-            for file in sorted(subset_dir.iterdir()):
-                if not file.is_file():
-                    continue
-                if file.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS or file.suffix.lower() == ".txt":
-                    zf.write(file, arcname=f"dataset/{file.name}")
+    manifest: dict[str, Any] = {
+        "format": "plinth-dataset-v2",
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "dataset_sha256": dataset_sha256,
+        "image_count": len(manifest_images),
+        "captions_count": sum(1 for m in manifest_images if m["caption_raw"]),
+        "project": proj_meta,
+        # Legacy v1 top-level keys retained for backward compatibility
+        "project_name": proj_meta["name"],
+        "trigger_word": proj_meta["trigger_word"],
+        "model_family": proj_meta["model_family"],
+        "training_goal": proj_meta["training_goal"],
+        "focus_note": proj_meta["focus_note"],
+        "target_width": proj_meta["target_width"],
+        "target_height": proj_meta["target_height"],
+        "images": manifest_images,
+    }
+    return manifest, active_items
 
-    return buf.getvalue()
+
+def export_dataset_zip_to_file(
+    project: dict[str, Any],
+    subset_dir: Path,
+) -> tuple[Path, dict[str, Any]]:
+    """Stream active cropped images, .txt captions, and plinth-dataset-v2 manifest to a temp ZIP file."""
+    manifest, active_items = build_dataset_manifest_v2(project, subset_dir)
+    if not active_items:
+        raise ValueError("No cropped images found to export. Apply crops first.")
+
+    fd, tmp_name = tempfile.mkstemp(prefix="plinth_dataset_", suffix=".zip")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+
+    try:
+        with zipfile.ZipFile(tmp_path, "w") as zf:
+            zf.writestr(
+                "dataset_manifest.json",
+                json.dumps(manifest, indent=2, ensure_ascii=False),
+                compress_type=zipfile.ZIP_DEFLATED,
+            )
+            for _img, img_path, caption_raw in active_items:
+                # Images are already compressed (PNG/JPG/WEBP); ZIP_STORED avoids wasted CPU
+                zf.write(
+                    img_path,
+                    arcname=f"dataset/{img_path.name}",
+                    compress_type=zipfile.ZIP_STORED,
+                )
+                if caption_raw:
+                    zf.writestr(
+                        f"dataset/{img_path.stem}.txt",
+                        caption_raw + "\n",
+                        compress_type=zipfile.ZIP_DEFLATED,
+                    )
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    return tmp_path, manifest
 
 
-def import_dataset_zip(
-    zip_bytes: bytes,
+def export_dataset_zip(project: dict[str, Any], subset_dir: Path) -> bytes:
+    """Backward-compatible in-memory wrapper around export_dataset_zip_to_file."""
+    tmp_path, _manifest = export_dataset_zip_to_file(project, subset_dir)
+    try:
+        return tmp_path.read_bytes()
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _is_safe_zip_member(filename: str) -> bool:
+    """Reject absolute paths, drive prefixes, and parent directory traversal."""
+    if not filename or filename.startswith(("/", "\\")):
+        return False
+    norm = filename.replace("\\", "/")
+    parts = norm.split("/")
+    if any(p == ".." for p in parts):
+        return False
+    if parts and ":" in parts[0]:
+        return False
+    return True
+
+
+def _allocate_unique_filename(desired_name: str, used_names: set[str]) -> str:
+    """Return a collision-free filename preserving extension (e.g. photo_2.png)."""
+    p = Path(desired_name)
+    stem = p.stem or "image"
+    suffix = p.suffix.lower()
+    cand = f"{stem}{suffix}"
+    idx = 2
+    while cand.lower() in used_names:
+        cand = f"{stem}_{idx}{suffix}"
+        idx += 1
+    used_names.add(cand.lower())
+    return cand
+
+
+def extract_manifest_project_settings(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Extract normalized project settings from a v2 or v1 dataset manifest."""
+    if not isinstance(manifest, dict) or not manifest:
+        return {}
+    proj = manifest.get("project") if isinstance(manifest.get("project"), dict) else {}
+    out: dict[str, Any] = {}
+
+    def _pick(key: str, legacy_key: Optional[str] = None) -> Any:
+        if key in proj and proj[key] is not None:
+            return proj[key]
+        lk = legacy_key or key
+        if lk in manifest and manifest[lk] is not None:
+            return manifest[lk]
+        return None
+
+    for key, legacy in [
+        ("trigger_word", None),
+        ("model_family", None),
+        ("training_goal", None),
+        ("focus_note", None),
+        ("target_width", None),
+        ("target_height", None),
+        ("use_pony_score_tags", None),
+        ("tags_only_captions", None),
+        ("keep_full_resolution", None),
+        ("training_overrides", None),
+        ("sample_prompts", None),
+        ("vae_mode", None),
+        ("vae_path", None),
+        ("base_model_path", None),
+        ("training_engine", None),
+    ]:
+        val = _pick(key, legacy)
+        if val is not None:
+            out[key] = val
+
+    return out
+
+
+def peek_dataset_zip_metadata(zip_path: Path) -> dict[str, Any]:
+    """Quickly inspect a dataset ZIP's manifest and image count without extracting files."""
+    manifest: dict[str, Any] = {}
+    image_count = 0
+    total_uncompressed = 0
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_ZIP_MEMBERS:
+            raise ValueError(f"Dataset ZIP contains too many entries ({len(infos)} > {MAX_ZIP_MEMBERS}).")
+        for info in infos:
+            if info.is_dir():
+                continue
+            if not _is_safe_zip_member(info.filename):
+                raise ValueError(f"Unsafe path in ZIP archive: {info.filename}")
+            total_uncompressed += max(0, int(info.file_size))
+            if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
+                raise ValueError("Dataset ZIP exceeds maximum allowed uncompressed size (4 GB).")
+            name = Path(info.filename).name
+            if not name or name.startswith(".") or "__MACOSX" in info.filename:
+                continue
+            if name == "dataset_manifest.json":
+                try:
+                    manifest = json.loads(zf.read(info).decode("utf-8"))
+                except Exception:
+                    manifest = {}
+            elif Path(name).suffix.lower() in ALLOWED_IMAGE_EXTENSIONS:
+                image_count += 1
+
+    return {
+        "manifest": manifest,
+        "image_count": image_count,
+        "project_settings": extract_manifest_project_settings(manifest),
+    }
+
+
+def import_dataset_zip_file(
+    zip_path: Path,
     raw_dir: Path,
     subset_dir: Path,
+    existing_filenames: Optional[set[str]] = None,
 ) -> dict[str, Any]:
-    """Import a previously exported Dataset ZIP (cropped images + .txt captions)."""
+    """Stream-import a Dataset ZIP from disk with collision safety, .txt writeback, and SHA-256 verification."""
     raw_dir.mkdir(parents=True, exist_ok=True)
     subset_dir.mkdir(parents=True, exist_ok=True)
 
-    manifest: dict[str, Any] = {}
-    extracted_images: dict[str, Path] = {}
-    extracted_captions: dict[str, str] = {}
+    used_names: set[str] = {n.lower() for n in (existing_filenames or set())}
+    for d in (raw_dir, subset_dir):
+        if d.exists():
+            for f in d.iterdir():
+                if f.is_file() and f.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS:
+                    used_names.add(f.name.lower())
 
-    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-        for info in zf.infolist():
+    manifest: dict[str, Any] = {}
+    # Keyed by (parent_dir_posix, stem) -> caption text so nested dirs don't collide
+    captions_by_rel_stem: dict[tuple[str, str], str] = {}
+    image_infos: list[tuple[zipfile.ZipInfo, str, str]] = []  # (info, parent_posix, basename)
+
+    total_uncompressed = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_ZIP_MEMBERS:
+            raise ValueError(f"Dataset ZIP contains too many entries ({len(infos)} > {MAX_ZIP_MEMBERS}).")
+
+        for info in infos:
             if info.is_dir():
                 continue
-            name = Path(info.filename).name
-            if not name or name.startswith(".") or "__MACOSX" in info.filename:
+            if not _is_safe_zip_member(info.filename):
+                raise ValueError(f"Unsafe path in ZIP archive: {info.filename}")
+            total_uncompressed += max(0, int(info.file_size))
+            if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
+                raise ValueError("Dataset ZIP exceeds maximum allowed uncompressed size (4 GB).")
+
+            norm = info.filename.replace("\\", "/")
+            if "__MACOSX" in norm:
+                continue
+            p = Path(norm)
+            name = p.name
+            if not name or name.startswith("."):
                 continue
 
             if name == "dataset_manifest.json":
@@ -357,69 +626,137 @@ def import_dataset_zip(
                     manifest = {}
                 continue
 
-            suffix = Path(name).suffix.lower()
+            parent_posix = p.parent.as_posix()
+            suffix = p.suffix.lower()
             if suffix in ALLOWED_IMAGE_EXTENSIONS:
-                data = zf.read(info)
-                stem = Path(name).stem
-                safe_name = f"{stem}{suffix}"
-                raw_path = raw_dir / safe_name
-                sub_path = subset_dir / safe_name
-                raw_path.write_bytes(data)
-                sub_path.write_bytes(data)
-                extracted_images[stem] = sub_path
+                image_infos.append((info, parent_posix, name))
             elif suffix == ".txt":
-                stem = Path(name).stem
                 text = zf.read(info).decode("utf-8", errors="replace").strip()
-                extracted_captions[stem] = text
-                (subset_dir / f"{stem}.txt").write_text(text, encoding="utf-8")
+                captions_by_rel_stem[(parent_posix, p.stem)] = text
 
-    manifest_by_file = {
-        Path(item.get("cropped_filename", "")).stem: item
-        for item in manifest.get("images", [])
-        if item.get("cropped_filename")
-    }
+        manifest_by_exact: dict[str, dict[str, Any]] = {}
+        manifest_by_stem: dict[str, dict[str, Any]] = {}
+        for item in manifest.get("images", []):
+            cf = item.get("cropped_filename")
+            if cf:
+                cf_name = Path(str(cf)).name
+                manifest_by_exact[cf_name.lower()] = item
+                manifest_by_stem.setdefault(Path(cf_name).stem.lower(), item)
 
-    records: list[dict[str, Any]] = []
-    existing_hashes: dict[str, int] = {}
+        records: list[dict[str, Any]] = []
+        hash_entries: list[tuple[str, str, str]] = []
+        per_file_mismatches: list[str] = []
 
-    for stem, sub_path in sorted(extracted_images.items()):
-        img_id = uuid.uuid4().hex[:10]
-        with Image.open(sub_path) as im:
-            w, h = im.size
-            blur = compute_blur_score(im)
-            dh = compute_dhash(im)
+        for info, parent_posix, orig_basename in sorted(image_infos, key=lambda x: (x[1], x[2])):
+            final_name = _allocate_unique_filename(orig_basename, used_names)
+            raw_path = raw_dir / final_name
+            sub_path = subset_dir / final_name
 
-        existing_hashes[img_id] = dh
-        caption_raw = extracted_captions.get(stem, "")
-        m_item = manifest_by_file.get(stem, {})
-        records.append(
-            {
-                "id": img_id,
-                "original_filename": sub_path.name,
-                "raw_filename": sub_path.name,
-                "width": w,
-                "height": h,
-                "blur_score": blur,
-                "is_blurry": False,
-                "is_low_res": False,
-                "dhash": f"{dh:016x}",
-                "duplicate_of": None,
-                "crop": {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0},
-                "target_width": w,
-                "target_height": h,
-                "upscale_warning": False,
-                "warnings": [],
-                "cropped": True,
-                "cropped_filename": sub_path.name,
-                "caption_sentence": m_item.get("caption_sentence", ""),
-                "caption_tags": m_item.get("caption_tags", []),
-                "caption_raw": caption_raw or m_item.get("caption_raw", ""),
-            }
-        )
+            # Stream image bytes directly to disk
+            with zf.open(info, "r") as src, sub_path.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
+            try:
+                if raw_path.exists():
+                    raw_path.unlink()
+                os.link(sub_path, raw_path)
+            except OSError:
+                shutil.copy2(sub_path, raw_path)
+
+            orig_stem = Path(orig_basename).stem
+            m_item = (
+                manifest_by_exact.get(orig_basename.lower())
+                or manifest_by_stem.get(orig_stem.lower())
+                or {}
+            )
+
+            caption_raw = captions_by_rel_stem.get((parent_posix, orig_stem), "")
+            if not caption_raw:
+                caption_raw = (m_item.get("caption_raw") or "").strip()
+
+            # Always write <stem>.txt to subset_dir whenever caption_raw is non-empty
+            if caption_raw:
+                (subset_dir / f"{sub_path.stem}.txt").write_text(
+                    caption_raw + "\n", encoding="utf-8"
+                )
+
+            img_sha = compute_file_sha256(sub_path)
+            cap_sha = compute_text_sha256(caption_raw)
+            hash_entries.append((orig_basename, img_sha, cap_sha))
+
+            expected_img_sha = m_item.get("image_sha256")
+            if expected_img_sha and expected_img_sha != img_sha:
+                per_file_mismatches.append(orig_basename)
+            expected_cap_sha = m_item.get("caption_sha256")
+            if expected_cap_sha and expected_cap_sha != cap_sha:
+                per_file_mismatches.append(f"{orig_basename} (caption)")
+
+            img_id = uuid.uuid4().hex[:10]
+            with Image.open(sub_path) as im:
+                w, h = im.size
+                blur = compute_blur_score(im)
+                dh = compute_dhash(im)
+
+            caption_tags = list(m_item.get("caption_tags") or [])
+            if not caption_tags and caption_raw:
+                caption_tags = _extract_tags_from_raw(caption_raw)
+
+            records.append(
+                {
+                    "id": img_id,
+                    "original_filename": m_item.get("original_filename") or orig_basename,
+                    "raw_filename": final_name,
+                    "width": w,
+                    "height": h,
+                    "cropped_width": int(m_item.get("cropped_width") or w),
+                    "cropped_height": int(m_item.get("cropped_height") or h),
+                    "blur_score": blur,
+                    "is_blurry": False,
+                    "is_low_res": False,
+                    "dhash": f"{dh:016x}",
+                    "duplicate_of": None,
+                    "crop": m_item.get("crop") or {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0},
+                    "target_width": int(m_item.get("target_width") or w),
+                    "target_height": int(m_item.get("target_height") or h),
+                    "upscale_warning": False,
+                    "warnings": [],
+                    "cropped": True,
+                    "cropped_filename": final_name,
+                    "image_sha256": img_sha,
+                    "caption_sentence": m_item.get("caption_sentence", ""),
+                    "caption_tags": caption_tags,
+                    "caption_raw": caption_raw,
+                }
+            )
+
+    computed_dataset_sha256 = compute_dataset_sha256(hash_entries)
+    expected_dataset_sha256 = manifest.get("dataset_sha256")
+    verified: Optional[bool] = None
+    if expected_dataset_sha256:
+        verified = (computed_dataset_sha256 == expected_dataset_sha256) and not per_file_mismatches
 
     return {
         "imported_count": len(records),
         "captions_count": sum(1 for r in records if r["caption_raw"]),
         "manifest": manifest,
+        "project_settings": extract_manifest_project_settings(manifest),
+        "dataset_sha256": computed_dataset_sha256,
+        "verified": verified,
+        "mismatches": per_file_mismatches,
         "images": records,
     }
+
+
+def import_dataset_zip(
+    zip_bytes: bytes,
+    raw_dir: Path,
+    subset_dir: Path,
+) -> dict[str, Any]:
+    """Backward-compatible in-memory wrapper around import_dataset_zip_file."""
+    fd, tmp_name = tempfile.mkstemp(prefix="plinth_import_", suffix=".zip")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        tmp_path.write_bytes(zip_bytes)
+        return import_dataset_zip_file(tmp_path, raw_dir, subset_dir)
+    finally:
+        tmp_path.unlink(missing_ok=True)

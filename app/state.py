@@ -142,6 +142,7 @@ class ProjectStore:
             "target_height": int(payload.get("target_height", 1152)),
             "use_pony_score_tags": bool(payload.get("use_pony_score_tags", False)),
             "keep_full_resolution": bool(payload.get("keep_full_resolution", existing.get("keep_full_resolution", False))),
+            "training_engine": str(payload.get("training_engine") or existing.get("training_engine") or "kohya"),
             "images": existing.get("images", []),
             "cropped_dir": existing.get("cropped_dir", ""),
             "sample_prompts": existing.get("sample_prompts", []),
