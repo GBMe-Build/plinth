@@ -305,7 +305,13 @@ async def api_native_hires_fix(body: dict[str, Any] = Body(...)) -> dict[str, An
             }
         )
 
-    parsed_info = {"seed": used_seed, "all_seeds": [used_seed], "infotexts": infotexts, "engine": "native"}
+    parsed_info = {
+        "seed": used_seed,
+        "all_seeds": [used_seed],
+        "infotexts": infotexts,
+        "engine": "native",
+        "notes": res.get("notes") or [],
+    }
     return {
         "images": images,
         "info": json.dumps(parsed_info),

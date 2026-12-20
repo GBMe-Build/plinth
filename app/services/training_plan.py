@@ -203,7 +203,8 @@ def calculate_training_plan(
     goal_presets: dict[str, dict[str, Any]] = {
         "person": {
             "network_dim": 32,
-            "network_alpha": 32,
+            # alpha = dim/2 (scale 0.5) keeps late epochs from overcooking into plastic / B&W results
+            "network_alpha": 16,
             "unet_lr": 1e-4,
             "text_encoder_lr": 2e-5,
             "min_snr_gamma": 5.0,
@@ -303,6 +304,8 @@ def calculate_training_plan(
         "conv_alpha": base["conv_alpha"],
         "min_snr_gamma": base["min_snr_gamma"],
         "keep_tokens": keep_tokens,
+        # Off by default so JoyCaption sentences and Pony score_9 prefixes keep their order.
+        "shuffle_tags": False,
         "max_token_length": 225,
         "noise_offset": 0.03,
         "caption_dropout_rate": 0.05,

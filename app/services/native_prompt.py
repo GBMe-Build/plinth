@@ -32,17 +32,29 @@ def extract_loras_and_clean_prompt(
     merged: list[dict[str, Any]] = []
     seen: dict[str, int] = {}
 
-    def _add(name: str, weight: float, te_weight: Optional[float] = None) -> None:
+    def _add(
+        name: str,
+        weight: float,
+        te_weight: Optional[float] = None,
+        path: Optional[str] = None,
+    ) -> None:
         clean_name = str(name or "").strip()
         if not clean_name:
             return
         key = clean_name.lower()
+        clean_path = str(path or "").strip()
         if key in seen:
+            # A prompt <lora:...> tag has no path; keep the exact file path from the LoRA chip if present.
+            existing = merged[seen[key]]
+            if clean_path and not existing.get("path"):
+                existing["path"] = clean_path
             return
         seen[key] = len(merged)
         item: dict[str, Any] = {"name": clean_name, "weight": float(weight)}
         if te_weight is not None:
             item["te_weight"] = float(te_weight)
+        if clean_path:
+            item["path"] = clean_path
         merged.append(item)
 
     for m in _LORA_TAG_RE.finditer(text):
@@ -69,7 +81,7 @@ def extract_loras_and_clean_prompt(
             w = 1.0
         te_raw = item.get("te_weight")
         te_w = float(te_raw) if te_raw is not None else None
-        _add(lname, w, te_w)
+        _add(lname, w, te_w, path=item.get("path"))
 
     cleaned = _LORA_TAG_RE.sub(" ", text)
     # Clean stray whitespace and orphan commas caused by tag removal
