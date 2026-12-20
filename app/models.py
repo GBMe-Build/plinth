@@ -163,7 +163,7 @@ class SamplePromptsRequest(BaseModel):
 
 
 class TrainingEngineRequest(BaseModel):
-    training_engine: Literal["kohya", "native"] = "kohya"
+    training_engine: Literal["kohya", "native"] = "native"
 
 
 class SavePodDatasetRequest(BaseModel):

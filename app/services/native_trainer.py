@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app.config import get_paths
+from app.services.gpu_coordinator import gpu_coordinator
 from app.services.native_engine import find_native_python
 from app.services.trainer import (
     build_forge_prompt,
@@ -122,6 +123,8 @@ class NativeTrainingRunner:
             existing = self._procs.get(slug)
             if existing and existing.poll() is None:
                 raise RuntimeError("Plinth Native training is already running for this project.")
+            if existing and existing.poll() is not None:
+                self._procs.pop(slug, None)
 
         dirs = project_store.ensure_project_dirs(slug)
         paths = get_paths()
@@ -238,6 +241,7 @@ class NativeTrainingRunner:
             text=True,
             bufsize=1,
             env=env,
+            start_new_session=True,
         )
 
         with self._lock:
@@ -276,13 +280,19 @@ class NativeTrainingRunner:
 
         rc = proc.wait()
         stop_flag.unlink(missing_ok=True)
+        any_active = False
         with self._lock:
+            if self._procs.get(slug) is proc:
+                self._procs.pop(slug, None)
+            if self._stop_flags.get(slug) == stop_flag:
+                self._stop_flags.pop(slug, None)
             st = self._states.get(slug)
             if st:
                 st["finished_at"] = time.time()
-                if st["status"] == "stopping":
+                if st["status"] in ("stopping", "stopped"):
                     st["status"] = "stopped"
-                    st["stage"] = "Stopped Early"
+                    if not st.get("stage") or "stopping" in str(st.get("stage")).lower():
+                        st["stage"] = "Stopped Early"
                 elif rc == 0:
                     st["status"] = "completed"
                     st["stage"] = "Completed"
@@ -292,6 +302,13 @@ class NativeTrainingRunner:
                     st["stage"] = "Error"
                     if not st.get("error"):
                         st["error"] = f"Plinth Native trainer exited with code {rc}. Check the training log."
+            any_active = any(s.get("status") in ("running", "stopping") for s in self._states.values())
+
+        if not any_active:
+            try:
+                gpu_coordinator.release_heavy_task("training")
+            except Exception:
+                pass
 
         # Sync epochs to /workspace/models/loras/<slug>/ immediately on finish
         try:
@@ -364,28 +381,146 @@ class NativeTrainingRunner:
             elif etype == "error":
                 st["error"] = ev.get("message") or "Unknown native training error"
 
+    def _kill_process_group(self, proc: subprocess.Popen[str], sig: int) -> None:
+        try:
+            os.killpg(os.getpgid(proc.pid), sig)
+        except ProcessLookupError:
+            return
+        except Exception:
+            try:
+                proc.send_signal(sig)
+            except Exception:
+                pass
+
+    def _finalize_stopped(
+        self,
+        slug: str,
+        proc: Optional[subprocess.Popen[str]],
+        stop_flag: Optional[Path],
+        stage_label: str = "Stopped Early",
+    ) -> None:
+        if stop_flag:
+            try:
+                stop_flag.unlink(missing_ok=True)
+            except OSError:
+                pass
+        any_active = False
+        with self._lock:
+            if proc is None or self._procs.get(slug) is proc:
+                self._procs.pop(slug, None)
+            if stop_flag is None or self._stop_flags.get(slug) == stop_flag:
+                self._stop_flags.pop(slug, None)
+            st = self._states.get(slug)
+            if st and st.get("status") in ("running", "stopping"):
+                st["status"] = "stopped"
+                st["stage"] = stage_label
+                st["finished_at"] = time.time()
+            any_active = any(s.get("status") in ("running", "stopping") for s in self._states.values())
+        if not any_active:
+            try:
+                gpu_coordinator.release_heavy_task("training")
+            except Exception:
+                pass
+
+    def _escalate_stop(self, slug: str, proc: subprocess.Popen[str], stop_flag: Optional[Path]) -> None:
+        """Wait for graceful SIGUSR1 exit, then escalate to SIGTERM -> SIGKILL so Stop never hangs."""
+        deadline_usr1 = time.monotonic() + 6.0
+        while time.monotonic() < deadline_usr1:
+            if proc.poll() is not None:
+                self._finalize_stopped(slug, proc, stop_flag, "Stopped Early")
+                return
+            time.sleep(0.25)
+
+        with self._lock:
+            if slug in self._logs:
+                self._logs[slug].append("[Plinth Native] Worker still running after 6s — sending SIGTERM…")
+            st = self._states.get(slug)
+            if st and st.get("status") == "stopping":
+                st["stage"] = "Terminating worker…"
+        self._kill_process_group(proc, signal.SIGTERM)
+
+        deadline_term = time.monotonic() + 3.0
+        while time.monotonic() < deadline_term:
+            if proc.poll() is not None:
+                self._finalize_stopped(slug, proc, stop_flag, "Stopped Early")
+                return
+            time.sleep(0.2)
+
+        with self._lock:
+            if slug in self._logs:
+                self._logs[slug].append("[Plinth Native] Worker still running after SIGTERM — force-killing (SIGKILL)…")
+        self._kill_process_group(proc, signal.SIGKILL)
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+        self._finalize_stopped(slug, proc, stop_flag, "Force Stopped")
+
     def stop_training(self, slug: str) -> dict[str, Any]:
+        force_now = False
         with self._lock:
             proc = self._procs.get(slug)
             st = self._states.get(slug)
             stop_flag = self._stop_flags.get(slug)
             if not proc or proc.poll() is not None:
-                return self.get_status(slug)
-            if st:
-                st["status"] = "stopping"
-                st["stage"] = "Saving checkpoint & stopping…"
+                # Clear any stale state so a new run is never blocked
+                self._procs.pop(slug, None)
+                self._stop_flags.pop(slug, None)
+                if st and st.get("status") in ("running", "stopping"):
+                    st["status"] = "stopped"
+                    st["stage"] = "Stopped Early"
+                    st["finished_at"] = time.time()
+                stale = True
+            else:
+                stale = False
+                force_now = bool(st and st.get("status") == "stopping")
+                if st:
+                    st["status"] = "stopping"
+                    st["stage"] = "Force stopping…" if force_now else "Saving checkpoint & stopping…"
+                if slug in self._logs:
+                    self._logs[slug].append(
+                        "[Plinth Native] Force Stop requested — terminating process group immediately…"
+                        if force_now
+                        else "[Plinth Native] Stop Training requested — saving checkpoint & stopping…"
+                    )
+
+        if stale:
             if stop_flag:
                 try:
-                    stop_flag.write_text("stop", encoding="utf-8")
+                    stop_flag.unlink(missing_ok=True)
                 except OSError:
                     pass
             try:
+                gpu_coordinator.release_heavy_task("training")
+            except Exception:
+                pass
+            return self.get_status(slug)
+
+        if stop_flag:
+            try:
+                stop_flag.write_text("stop", encoding="utf-8")
+            except OSError:
+                pass
+
+        if force_now and proc is not None:
+            self._kill_process_group(proc, signal.SIGKILL)
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            self._finalize_stopped(slug, proc, stop_flag, "Force Stopped")
+            return self.get_status(slug)
+
+        if proc is not None:
+            try:
                 proc.send_signal(signal.SIGUSR1)
             except Exception:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+                self._kill_process_group(proc, signal.SIGTERM)
+            threading.Thread(
+                target=self._escalate_stop,
+                args=(slug, proc, stop_flag),
+                daemon=True,
+            ).start()
         return self.get_status(slug)
 
 

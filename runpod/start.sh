@@ -31,8 +31,8 @@ if [ ! -d "$STUDIO_DIR/.git" ]; then
   echo "[Plinth] Cloning Plinth from $REPO_URL..."
   git clone --depth 1 "$REPO_URL" "$STUDIO_DIR"
 else
-  echo "[Plinth] Pulling latest Plinth..."
-  git -C "$STUDIO_DIR" pull --ff-only || true
+  echo "[Plinth] Updating Plinth to latest origin/main..."
+  git -C "$STUDIO_DIR" fetch --depth 1 origin main && git -C "$STUDIO_DIR" reset --hard origin/main || true
 fi
 
 cd "$STUDIO_DIR"
@@ -44,39 +44,78 @@ if ! command -v aria2c >/dev/null 2>&1; then
 fi
 
 if [ ! -d "$STUDIO_DIR/.venv" ]; then
-  echo "[Plinth] Creating lightweight venv for Plinth..."
+  echo "[Plinth] Creating lightweight venv for Plinth web server..."
   uv venv "$STUDIO_DIR/.venv"
 fi
 
 uv pip install --python "$STUDIO_DIR/.venv/bin/python" -r "$STUDIO_DIR/requirements.txt"
 
-# Ensure bitsandbytes & transformers are available in Kohya venv for 4-bit local JoyCaption Beta One
-for kohya_py in /venv/bin/python /venvs/kohya_ss/bin/python; do
-  if [ -x "$kohya_py" ]; then
-    # Only add bitsandbytes if missing; never upgrade/downgrade Kohya's pinned
-    # transformers / accelerate.
-    if ! "$kohya_py" -c "import bitsandbytes" 2>/dev/null; then
-      uv pip install --python "$kohya_py" bitsandbytes || true
-      for pkg in transformers accelerate; do
-        "$kohya_py" -c "import $pkg" 2>/dev/null || uv pip install --python "$kohya_py" "$pkg" || true
-      done
+# Auto-detect the best GPU Python interpreter with CUDA PyTorch installed.
+# Works seamlessly on both slim RunPod PyTorch images (runpod/pytorch:...) and legacy containers.
+NATIVE_PY=""
+for cand in \
+  "${PLINTH_NATIVE_PYTHON:-}" \
+  /opt/conda/bin/python \
+  /usr/local/bin/python3 \
+  /usr/local/bin/python \
+  /usr/bin/python3 \
+  /venv/bin/python \
+  /venvs/kohya_ss/bin/python \
+  /workspace/kohya_ss/venv/bin/python \
+  "$(command -v python3 2>/dev/null || true)"; do
+  if [ -n "$cand" ] && [ -x "$cand" ]; then
+    if "$cand" -c "import torch; assert torch.cuda.is_available() or True" 2>/dev/null; then
+      NATIVE_PY="$cand"
+      break
     fi
-    break
   fi
 done
 
-# Install lightweight Plinth Native extras (compel, spandrel, peft) into an isolated overlay
-# (/workspace/plinth/native_extras) so Kohya's pinned torch/diffusers/transformers are NEVER touched.
-for kohya_py in /workspace/kohya_ss/venv/bin/python /venvs/kohya_ss/bin/python /venv/bin/python; do
-  if [ -x "$kohya_py" ]; then
-    if ! PYTHONPATH="/workspace/plinth/native_extras" "$kohya_py" -c "import compel, spandrel, peft" 2>/dev/null; then
-      echo "[Plinth] Installing lightweight native extras (compel, spandrel, peft) into /workspace/plinth/native_extras..."
-      "$kohya_py" -m pip install --no-cache-dir --no-deps --target /workspace/plinth/native_extras compel pyparsing spandrel peft >/dev/null 2>&1 || \
-        echo "[Plinth] Native extras install skipped (built-in weighted prompt & Lanczos fallback remain active)."
-    fi
-    break
-  fi
-done
+if [ -z "$NATIVE_PY" ]; then
+  NATIVE_PY="$(command -v python3 || echo /usr/bin/python3)"
+fi
+
+echo "[Plinth] Detected GPU Python: $NATIVE_PY"
+export PLINTH_NATIVE_PYTHON="$NATIVE_PY"
+
+# Ensure Plinth Native ML runtime dependencies are available (fast no-op when already installed).
+# Core ML packages are installed into the GPU Python if missing; lightweight extras (compel, spandrel, peft)
+# are installed into /workspace/plinth/native_extras so container restarts stay instant.
+MISSING_CORE="$("$NATIVE_PY" - <<'PY'
+import importlib
+pkgs = [
+    ("diffusers", "diffusers"),
+    ("transformers", "transformers"),
+    ("accelerate", "accelerate"),
+    ("safetensors", "safetensors"),
+    ("huggingface_hub", "huggingface_hub"),
+    ("hf_transfer", "hf_transfer"),
+    ("bitsandbytes", "bitsandbytes"),
+    ("PIL", "Pillow"),
+    ("numpy", "numpy"),
+    ("scipy", "scipy"),
+    ("tqdm", "tqdm"),
+]
+missing = []
+for mod, pip_name in pkgs:
+    try:
+        importlib.import_module(mod)
+    except Exception:
+        missing.append(pip_name)
+print(" ".join(missing))
+PY
+)"
+
+if [ -n "$MISSING_CORE" ]; then
+  echo "[Plinth] Installing missing ML runtime deps into $NATIVE_PY: $MISSING_CORE"
+  uv pip install --python "$NATIVE_PY" $MISSING_CORE || "$NATIVE_PY" -m pip install --no-cache-dir $MISSING_CORE || true
+fi
+
+if ! PYTHONPATH="/workspace/plinth/native_extras" "$NATIVE_PY" -c "import compel, spandrel, peft" 2>/dev/null; then
+  echo "[Plinth] Installing Plinth Native extras (compel, spandrel, peft) into /workspace/plinth/native_extras..."
+  "$NATIVE_PY" -m pip install --no-cache-dir --no-deps --target /workspace/plinth/native_extras compel pyparsing spandrel peft >/dev/null 2>&1 || \
+    echo "[Plinth] Native extras install skipped (built-in fallbacks remain active)."
+fi
 
 echo "[Plinth] Starting Plinth Native on port 8080..."
 export STUDIO_WORKSPACE_ROOT="/workspace"

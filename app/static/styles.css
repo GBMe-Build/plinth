@@ -2590,16 +2590,33 @@ body.lightbox-open { overflow: hidden; }
 }
 .train-sparkline-wrap {
   margin-top: 12px;
-  padding: 10px 12px;
+  padding: 12px 14px;
   border-radius: 10px;
-  background: rgba(15, 23, 42, 0.35);
-  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
 }
 .train-sparkline-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
   margin-bottom: 6px;
+  color: #0f172a;
+}
+.train-sparkline-head .muted {
+  color: #475569;
+}
+.train-sparkline-head strong {
+  color: #0f172a;
+}
+.routine-hint {
+  margin: 8px 0 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  color: #334155;
+  font-size: 12.5px;
+  line-height: 1.45;
 }
 .train-loss-sparkline {
   width: 100%;

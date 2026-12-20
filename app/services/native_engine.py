@@ -38,23 +38,53 @@ NATIVE_SCHEDULERS = [
 ]
 
 
+_CACHED_NATIVE_PYTHON: Optional[str] = None
+
+
 def find_native_python() -> str:
-    """Locate Kohya's Python interpreter for the native inference worker (never bloats Plinth's venv)."""
+    """Locate the GPU Python interpreter with PyTorch/CUDA for Plinth Native workers."""
+    global _CACHED_NATIVE_PYTHON
     env_py = os.environ.get("PLINTH_NATIVE_PYTHON", "").strip()
     if env_py and Path(env_py).is_file():
         return env_py
+    if _CACHED_NATIVE_PYTHON and Path(_CACHED_NATIVE_PYTHON).is_file():
+        return _CACHED_NATIVE_PYTHON
 
     candidates = [
-        "/workspace/kohya_ss/venv/bin/python",
-        "/venvs/kohya_ss/bin/python",
-        "/venv/bin/python",
-        sys.executable,
+        "/opt/conda/bin/python",
+        "/usr/local/bin/python3",
+        "/usr/local/bin/python",
+        "/usr/bin/python3",
         shutil.which("python3") or "",
+        "/venv/bin/python",
+        "/venvs/kohya_ss/bin/python",
+        "/workspace/kohya_ss/venv/bin/python",
+        sys.executable,
     ]
+    seen: set[str] = set()
+    existing: list[str] = []
     for cand in candidates:
-        if cand and Path(cand).is_file():
-            return cand
-    return sys.executable
+        if not cand or cand in seen or not Path(cand).is_file():
+            continue
+        seen.add(cand)
+        existing.append(cand)
+
+    # Prefer the first interpreter that actually has torch installed
+    for cand in existing:
+        try:
+            r = subprocess.run(
+                [cand, "-c", "import torch"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+            if r.returncode == 0:
+                _CACHED_NATIVE_PYTHON = cand
+                return cand
+        except Exception:
+            continue
+
+    return existing[0] if existing else sys.executable
 
 
 class NativeEngineManager:

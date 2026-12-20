@@ -131,14 +131,8 @@ def _save_safetensors_atomic(
 # ---------------------------------------------------------------------------
 
 _ROUTINE_BLOCK_MULTS: dict[str, dict[str, float]] = {
-    "person": {
-        "BASE": 0.25, "IN00": 0.25, "IN01": 0.25, "IN02": 0.25,
-        "IN03": 0.55, "IN04": 0.55, "IN05": 0.55, "IN06": 0.55,
-        "IN07": 1.00, "IN08": 1.00, "MID": 1.00,
-        "OUT00": 1.00, "OUT01": 1.00,
-        "OUT02": 0.45, "OUT03": 0.45, "OUT04": 0.45, "OUT05": 0.45,
-        "OUT06": 0.50, "OUT07": 0.50, "OUT08": 0.50,
-    },
+    # Uniform 1.0x across ALL UNet blocks for straightforward, reliable facial likeness
+    "person": {},
     "detail": {
         "BASE": 0.10, "IN00": 0.10, "IN01": 0.10, "IN02": 0.10,
         "IN03": 0.10, "IN04": 0.10, "IN05": 0.10, "IN06": 0.10,
@@ -179,33 +173,13 @@ def _resolve_epoch_stage(
 ) -> dict[str, Any]:
     """Return active stage config for the given epoch & routine."""
     if routine == "person":
-        s1_end = max(1, int(round(total_epochs * 0.30)))
-        s2_end = max(s1_end, int(round(total_epochs * 0.80)))
-        if epoch <= s1_end:
-            return {
-                "name": "Stage 1 · Identity Anchor",
-                "freeze_te": False,
-                "polish_mult": 1.0,
-                "tag_dropout": max(base_tag_drop, 0.10),
-                "caption_dropout": base_cap_drop,
-                "shuffle_tags": True,
-            }
-        if epoch <= s2_end or total_epochs <= 2:
-            return {
-                "name": "Stage 2 · Likeness & Flexibility (TE Frozen)" if has_te else "Stage 2 · Likeness & Flexibility",
-                "freeze_te": True,
-                "polish_mult": 1.0,
-                "tag_dropout": max(base_tag_drop, 0.20),
-                "caption_dropout": max(base_cap_drop, 0.05),
-                "shuffle_tags": True,
-            }
         return {
-            "name": "Stage 3 · Detail Polish (TE Frozen)" if has_te else "Stage 3 · Detail Polish",
-            "freeze_te": True,
-            "polish_mult": 1.15,
-            "tag_dropout": max(base_tag_drop, 0.20),
-            "caption_dropout": max(base_cap_drop, 0.05),
-            "shuffle_tags": True,
+            "name": "Identity & Likeness",
+            "freeze_te": False,
+            "polish_mult": 1.0,
+            "tag_dropout": max(base_tag_drop, 0.05),
+            "caption_dropout": base_cap_drop,
+            "shuffle_tags": base_shuffle,
         }
 
     if routine == "detail":
@@ -931,7 +905,7 @@ def run_training(cfg: dict[str, Any]) -> int:
             continue
         blk = classify_sdxl_key(kname)
         bmult = float(block_mults.get(blk, 1.0)) if block_mults else 1.0
-        is_polish = (training_routine == "person") and (blk in _PERSON_POLISH_BLOCKS)
+        is_polish = False
         unet_group_buckets[(round(bmult, 4), is_polish)].extend(
             [mod.lora_down.weight, mod.lora_up.weight]  # type: ignore[attr-defined]
         )
@@ -945,8 +919,6 @@ def run_training(cfg: dict[str, Any]) -> int:
         group_kinds.append("unet_polish" if is_polish else "unet")
 
     effective_te_lr = te_lr
-    if training_routine == "person" and te_params and te_lr > 0.0:
-        effective_te_lr = min(te_lr, unet_lr * 0.25)
 
     if te_params and effective_te_lr > 0.0:
         param_groups.append({"params": te_params, "lr": effective_te_lr})

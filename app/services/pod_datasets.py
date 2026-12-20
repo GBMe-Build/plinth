@@ -333,7 +333,7 @@ def clone_pod_snapshot_to_project(
         "target_height": int(settings.get("target_height") or 1152),
         "use_pony_score_tags": bool(settings.get("use_pony_score_tags", False)),
         "keep_full_resolution": bool(settings.get("keep_full_resolution", False)),
-        "training_engine": training_engine or settings.get("training_engine") or "kohya",
+        "training_engine": "native",
     }
     project = project_store.create_or_update_project(payload)
     if settings.get("tags_only_captions") is not None:

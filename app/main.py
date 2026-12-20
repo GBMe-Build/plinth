@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Response, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from starlette.background import BackgroundTask
 from fastapi.responses import FileResponse, HTMLResponse, Response as StarletteResponse
 from fastapi.staticfiles import StaticFiles
@@ -80,7 +80,6 @@ from app.services.png_info import (
     extract_png_parameters,
     parse_a1111_parameters,
 )
-from app.services.trainer import detect_kohya_environment, training_runner
 from app.services.native_trainer import native_trainer
 from app.services.pod_datasets import (
     clone_pod_snapshot_to_project,
@@ -97,7 +96,6 @@ from app.services.gpu_coordinator import gpu_coordinator
 from app.services.native_engine import native_engine
 from app.services.native_prompt import extract_loras_and_clean_prompt
 from app.services.model_manager import model_manager
-from app.services.checkpoint_sanitizer import prepare_checkpoint_for_kohya
 from app.services.training_plan import (
     DATASET_GUIDES,
     build_default_sample_prompts,
@@ -112,12 +110,26 @@ from app.state import project_store, session_secrets
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 app = FastAPI(title=APP_TITLE, version=APP_VERSION)
+
+
+@app.middleware("http")
+async def _no_cache_ui_assets(request: Request, call_next: Any) -> Any:
+    """Prevent browsers from serving stale cached HTML/JS/CSS after pod restarts or git pulls."""
+    response = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
+
+
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 app.include_router(merge_router)
 app.include_router(models_router)
 app.include_router(native_router)
 
-gpu_coordinator.register_live_checker("training", lambda: bool(training_runner.list_active() or native_trainer.list_active()))
+gpu_coordinator.register_live_checker("training", lambda: bool(native_trainer.list_active()))
 gpu_coordinator.register_live_checker(
     "captioning",
     lambda: any(
@@ -161,7 +173,7 @@ def api_health() -> dict[str, Any]:
         "app": APP_TITLE,
         "version": APP_VERSION,
         "gpu": gpu,
-        "kohya_env": detect_kohya_environment(),
+        "training_engine": "native",
         "has_civitai_key": session_secrets.has_civitai_key(),
         "defaults": {
             "checkpoint": DEFAULT_CHECKPOINT,
@@ -1059,7 +1071,7 @@ def api_preview_training_plan(slug: str, overrides: Optional[TrainingOverrides] 
         overrides=override_dict,
         mixed_orientations=_has_mixed_orientations(images),
     )
-    return {"ok": True, "plan": plan, "gpu": gpu}
+    return {"ok": True, "plan": plan, "overrides": override_dict, "gpu": gpu}
 
 
 @app.put("/api/projects/{slug}/sample-prompts")
@@ -1158,65 +1170,33 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
     sample_prompts_path = dirs["config"] / "sample_prompts.txt"
     sample_prompts_path.write_text("\n".join(project["sample_prompts"]) + "\n", encoding="utf-8")
 
-    dataset_toml_path = dirs["config"] / "dataset.toml"
-    dataset_toml = generate_dataset_toml(project, Path(subset_dir_str), plan)
-    dataset_toml_path.write_text(dataset_toml, encoding="utf-8")
-
-    # Auto-sanitize checkpoints with incompatible ".wrapped." CLIP keys
-    # (e.g. RealTastic) into <checkpoint_dir>/.kohya_cache/ before Kohya starts.
     startup_messages: list[str] = []
     if startup_caption_note:
         startup_messages.append(startup_caption_note)
-    base_model_path = (project.get("base_model_path") or "").strip()
-    kohya_model_path = base_model_path
-    if base_model_path:
-        kohya_model_path = str(
-            prepare_checkpoint_for_kohya(base_model_path, log=startup_messages.append)
-        )
 
-    training_toml_path = dirs["config"] / "training_config.toml"
-    training_toml = generate_training_toml(
-        project=project,
-        plan=plan,
-        dataset_toml_path=dataset_toml_path,
-        output_dir=dirs["output"],
-        sample_prompts_path=sample_prompts_path if project["sample_prompts"] else None,
-        pretrained_model_override=kohya_model_path or None,
-    )
-    training_toml_path.write_text(training_toml, encoding="utf-8")
-
-    selected_engine = body.training_engine or project.get("training_engine") or "kohya"
+    selected_engine = "native"
     if project.get("training_engine") != selected_engine:
         project["training_engine"] = selected_engine
         project_store.save_project(slug, project)
 
-    # Single-GPU safety: never run Kohya and Plinth Native simultaneously
-    if training_runner.list_active() or native_trainer.list_active():
+    # Single-GPU safety: never run two training jobs simultaneously
+    if native_trainer.list_active():
         raise HTTPException(
             status_code=409,
             detail="Another training run is already active on the GPU. Stop it or wait for it to finish first.",
         )
 
-    gpu_coordinator.acquire_for_heavy_task("training", detail=f"{slug} ({selected_engine})")
+    gpu_coordinator.acquire_for_heavy_task("training", detail=f"{slug} (native)")
     try:
-        if selected_engine == "native":
-            status = native_trainer.start_training(
-                slug=slug,
-                project=project,
-                subset_dir=Path(subset_dir_str),
-                plan=plan,
-                overrides=override_dict,
-                dry_run=body.dry_run,
-                startup_messages=startup_messages,
-            )
-        else:
-            status = training_runner.start_training(
-                slug=slug,
-                training_toml_path=training_toml_path,
-                plan=plan,
-                dry_run=body.dry_run,
-                startup_messages=startup_messages,
-            )
+        status = native_trainer.start_training(
+            slug=slug,
+            project=project,
+            subset_dir=Path(subset_dir_str),
+            plan=plan,
+            overrides=override_dict,
+            dry_run=body.dry_run,
+            startup_messages=startup_messages,
+        )
     except RuntimeError as exc:
         gpu_coordinator.release_heavy_task("training")
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1227,8 +1207,6 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
         "status": status,
         "plan": plan,
         "config_files": {
-            "dataset_toml": str(dataset_toml_path),
-            "training_toml": str(training_toml_path),
             "sample_prompts": str(sample_prompts_path),
         },
     }
@@ -1237,30 +1215,22 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
 @app.put("/api/projects/{slug}/training/engine")
 def api_set_training_engine(slug: str, body: TrainingEngineRequest) -> dict[str, Any]:
     project = _require_project(slug)
-    project["training_engine"] = body.training_engine
+    project["training_engine"] = "native"
     project = project_store.save_project(slug, project)
-    return {"ok": True, "training_engine": project["training_engine"]}
+    return {"ok": True, "training_engine": "native"}
 
 
 @app.post("/api/projects/{slug}/training/stop")
 def api_stop_training(slug: str) -> dict[str, Any]:
-    project = _require_project(slug)
-    if any(a["slug"] == slug for a in native_trainer.list_active()):
-        status = native_trainer.stop_training(slug)
-    elif any(a["slug"] == slug for a in training_runner.list_active()):
-        status = training_runner.stop_training(slug)
-    elif project.get("training_engine") == "native":
-        status = native_trainer.stop_training(slug)
-    else:
-        status = training_runner.stop_training(slug)
-    gpu_coordinator.release_heavy_task("training")
+    _require_project(slug)
+    status = native_trainer.stop_training(slug)
     return {"ok": True, "status": status}
 
 
 @app.get("/api/training/active")
 def api_active_training() -> dict[str, Any]:
     """List training runs that are currently running/stopping so the UI can reattach after reload."""
-    active = training_runner.list_active() + native_trainer.list_active()
+    active = native_trainer.list_active()
     for item in active:
         project = project_store.load_project(item["slug"]) or {}
         item["name"] = project.get("name") or item["slug"]
@@ -1269,18 +1239,8 @@ def api_active_training() -> dict[str, Any]:
 
 @app.get("/api/projects/{slug}/training/status")
 def api_training_status(slug: str) -> dict[str, Any]:
-    project = _require_project(slug)
-    if any(a["slug"] == slug for a in native_trainer.list_active()):
-        return native_trainer.get_status(slug)
-    if any(a["slug"] == slug for a in training_runner.list_active()):
-        return training_runner.get_status(slug)
-    if project.get("training_engine") == "native" or native_trainer.has_state(slug):
-        st = native_trainer.get_status(slug)
-        if project.get("training_engine") == "native" or st.get("status") != "idle":
-            return st
-    st = training_runner.get_status(slug)
-    st.setdefault("engine", "kohya")
-    return st
+    _require_project(slug)
+    return native_trainer.get_status(slug)
 
 
 @app.get("/api/projects/{slug}/samples/{filename}")

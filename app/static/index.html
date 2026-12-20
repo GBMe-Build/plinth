@@ -981,20 +981,6 @@
         </div>
       </div>
 
-      <!-- Training Engine Toggle (Kohya | Plinth Native) -->
-      <div class="card" style="margin-bottom: 16px;">
-        <div class="card-head-row">
-          <div>
-            <h2 class="card-title">Training Engine</h2>
-            <p class="muted small" id="trainEngineHint">Side-by-side A/B mode: switch between Kohya sd-scripts and Plinth Native (TF32 + Fused SDPA + GPU-resident latent cache).</p>
-          </div>
-          <div class="segmented" id="trainEngineGroup" role="group" aria-label="Training Engine">
-            <button type="button" class="seg-btn active" data-engine="kohya">Kohya</button>
-            <button type="button" class="seg-btn" data-engine="native">Plinth Native</button>
-          </div>
-        </div>
-      </div>
-
       <!-- Auto-Scaled Training Plan -->
       <div class="card">
         <div class="card-head-row">
@@ -1020,12 +1006,12 @@
             <label class="field compact"><span>Network Dim</span><input type="number" id="advDim" step="4" min="4" max="256" /></label>
             <label class="field compact"><span>Network Alpha</span><input type="number" id="advAlpha" step="4" min="1" max="256" /></label>
           </div>
-          <div id="nativeAdvancedRow" class="form-row-4 hidden" style="margin-top: 12px;">
+          <div id="nativeAdvancedRow" class="form-row-4" style="margin-top: 12px;">
             <label class="field compact">
               <span>Training Routine</span>
               <select id="advTrainingRoutine">
                 <option value="auto">Auto (Match Project Goal)</option>
-                <option value="person">Person / Likeness (3-Stage)</option>
+                <option value="person">Person / Likeness</option>
                 <option value="detail">Skin &amp; Eye Details</option>
                 <option value="pose">Pose &amp; Action</option>
                 <option value="style">Style &amp; Lighting</option>
@@ -1078,6 +1064,7 @@
               <span>Shuffle Tags</span>
             </label>
           </div>
+          <p id="trainingRoutineHint" class="routine-hint"></p>
           <div class="row-actions" style="margin-top: 12px;">
             <label class="checkbox-label"><input type="checkbox" id="advLocon" /><span>Enable LoCon Conv Layers</span></label>
             <label class="checkbox-label"><input type="checkbox" id="advBucket" /><span>Enable Aspect-Ratio Bucketing</span></label>
@@ -1091,7 +1078,7 @@
         <div class="card-head-row">
           <div>
             <h2 class="card-title">Per-Epoch Preview Prompts</h2>
-            <p class="muted small">Kohya renders one preview image per prompt after every epoch (Euler a) so you can watch likeness &amp; detail evolve live.</p>
+            <p class="muted small">Plinth Native renders one preview image per prompt after every epoch (Euler a) so you can watch likeness &amp; detail evolve live.</p>
           </div>
           <div class="row-actions">
             <button type="button" class="btn ghost sm" id="resetSuggestedPromptsBtn" title="Reload Plinth's suggested preview prompts for this project's goal and model">Reset Suggested</button>
@@ -1113,7 +1100,7 @@
             <button type="button" class="btn danger lg hidden" id="stopTrainingBtn">Stop Training (Keep Saved Epochs)</button>
           </div>
           <div class="train-metrics">
-            <span class="badge slate" id="trainEngineBadge">Kohya</span>
+            <span class="badge emerald" id="trainEngineBadge">Plinth Native</span>
             <span class="badge cobalt hidden" id="trainStageBadge"></span>
             <span class="badge slate" id="trainStatusBadge">Idle</span>
             <span class="muted small" id="trainMetricsText">Step 0 / 0 · Epoch 0 / 0</span>
