@@ -111,10 +111,20 @@ if [ -n "$MISSING_CORE" ]; then
   uv pip install --python "$NATIVE_PY" $MISSING_CORE || "$NATIVE_PY" -m pip install --no-cache-dir $MISSING_CORE || true
 fi
 
-if ! PYTHONPATH="/workspace/plinth/native_extras" "$NATIVE_PY" -c "import compel, spandrel, peft" 2>/dev/null; then
-  echo "[Plinth] Installing Plinth Native extras (compel, spandrel, peft) into /workspace/plinth/native_extras..."
+# --no-deps keeps torch/diffusers/transformers from being duplicated into native_extras.
+# Compel's only lightweight non-torch dependency is pyparsing, so install it explicitly alongside compel.
+if ! PYTHONPATH="/workspace/plinth/native_extras" "$NATIVE_PY" -c "import compel, pyparsing, spandrel, peft" 2>/dev/null; then
+  echo "[Plinth] Installing Plinth Native extras (compel, pyparsing, spandrel, peft) into /workspace/plinth/native_extras..."
   "$NATIVE_PY" -m pip install --no-cache-dir --no-deps --target /workspace/plinth/native_extras compel pyparsing spandrel peft >/dev/null 2>&1 || \
     echo "[Plinth] Native extras install skipped (built-in fallbacks remain active)."
+fi
+# Make sure pyparsing is present even if compel itself was already importable from the GPU Python.
+if ! PYTHONPATH="/workspace/plinth/native_extras" "$NATIVE_PY" -c "import pyparsing" 2>/dev/null; then
+  "$NATIVE_PY" -m pip install --no-cache-dir --no-deps --target /workspace/plinth/native_extras pyparsing >/dev/null 2>&1 || true
+fi
+if ! PYTHONPATH="/workspace/plinth/native_extras" "$NATIVE_PY" -c "import compel" 2>/tmp/plinth_compel_import.err; then
+  echo "[Plinth] WARNING: Compel is not importable; Generate will use the Diffusers prompt encoder. Reason:"
+  tail -n 3 /tmp/plinth_compel_import.err 2>/dev/null || true
 fi
 
 echo "[Plinth] Starting Plinth Native on port 8080..."

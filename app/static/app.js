@@ -2561,17 +2561,38 @@ function attachPromptShortcuts(textarea) {
   textarea.addEventListener("keydown", (e) => {
     const mod = e.ctrlKey || e.metaKey;
     if (!mod) return;
-    if (e.key === "Enter") {
-      e.preventDefault();
-      runForgeGenerate();
-      return;
-    }
+    // Ctrl/Cmd+Enter is handled by the document-level Generate shortcut below (avoids double-firing).
     if (e.key === "ArrowUp" || e.key === "ArrowDown") {
       e.preventDefault();
       adjustPromptWeight(textarea, e.key === "ArrowUp" ? 0.1 : -0.1);
     }
   });
 }
+
+// Global Ctrl/Cmd+Enter: trigger Generate from anywhere on the Generate tab.
+function isGenerateOverlayOpen() {
+  if (state.lightbox) return true;
+  return Array.from(document.querySelectorAll('[aria-modal="true"], [role="dialog"]')).some(
+    (el) => {
+      // Note: offsetParent is always null for position:fixed overlays, so check computed style instead.
+      if (el.classList.contains("hidden")) return false;
+      const cs = window.getComputedStyle(el);
+      return cs.display !== "none" && cs.visibility !== "hidden" && el.getClientRects().length > 0;
+    }
+  );
+}
+
+document.addEventListener("keydown", (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.key !== "Enter" || e.altKey || e.shiftKey) return;
+  if (state.mode !== "generate") return;
+  const view = $("view-generate");
+  if (!view || !view.classList.contains("active")) return;
+  if (isGenerateOverlayOpen()) return;
+  const btn = $("genRunBtn");
+  if (!btn || btn.disabled || state.genGenerating) return;
+  e.preventDefault();
+  runForgeGenerate();
+});
 
 /* ========================================================================
    GENERATE STUDIO (FORGE NEO OVERLAY)
@@ -2611,7 +2632,6 @@ function syncActiveModelState() {
 async function refreshForgeState() {
   state.activeEngine = "native";
   const nativeBadge = $("nativeStatusBadge");
-  const topBadge = $("forgeStatusBadgeTop");
   try {
     const [data, st] = await Promise.all([
       api("/api/engine/models"),
@@ -2702,21 +2722,11 @@ async function refreshForgeState() {
         nativeBadge.className = "badge cobalt";
       }
     }
-    if (topBadge) {
-      topBadge.textContent = ns.loaded_checkpoint_name
-        ? "Native · " + ns.loaded_checkpoint_name
-        : "Plinth Native · Ready";
-      topBadge.className = "badge cobalt";
-    }
     syncActiveModelState();
   } catch (err) {
     if (nativeBadge) {
       nativeBadge.textContent = "Plinth Native · Offline";
       nativeBadge.className = "badge amber";
-    }
-    if (topBadge) {
-      topBadge.textContent = "Plinth Native · Offline";
-      topBadge.className = "badge amber";
     }
   }
 }

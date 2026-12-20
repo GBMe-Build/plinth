@@ -76,14 +76,6 @@
       }
     }
 
-    const forgeBadgeTop = $("forgeStatusBadgeTop");
-    if (forgeBadgeTop) {
-      forgeBadgeTop.textContent = ns.loaded_checkpoint_name
-        ? "Native · " + ns.loaded_checkpoint_name
-        : "Plinth Native · Ready";
-      forgeBadgeTop.className = "badge cobalt";
-    }
-
     const note = $("genFaceDetailerEngineNote");
     if (note) {
       note.textContent = "ADetailer-lite feathered face refinement pass";
