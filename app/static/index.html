@@ -280,14 +280,14 @@
                 <span>Batch</span>
                 <input type="number" id="genBatchCount" value="1" min="1" max="8" />
               </label>
-              <label class="field compact seed-field">
-                <span>Seed</span>
+              <div class="field compact seed-field">
+                <label for="genSeed">Seed</label>
                 <div class="seed-input-wrap">
                   <input type="number" id="genSeed" value="-1" step="1" inputmode="numeric" title="Seed (-1 = random each time)" />
                   <button type="button" class="btn ghost sm icon-only seed-btn" id="genRandomSeedBtn" title="Random seed: sets Seed to -1 (new random seed every Generate)" aria-label="Random seed (-1)">🎲</button>
                   <button type="button" class="btn ghost sm icon-only seed-btn" id="genReuseSeedBtn" title="Reuse the seed of the last generated image" aria-label="Reuse last generated seed">♻</button>
                 </div>
-              </label>
+              </div>
             </div>
 
             <div class="form-row-2" style="margin-top: 10px;">

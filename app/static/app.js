@@ -33,6 +33,8 @@ const state = {
   genExtraModules: [],
   genGallery: [],
   genGenerating: false,
+  genAbortController: null,
+  genStopSafetyTimer: null,
   genLastSeed: -1,
   genProgressTimer: null,
   compareProjects: [],
@@ -2809,8 +2811,13 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
   if (state.genGenerating) return;
   const payload = customPayload || readGeneratePayload();
   state.genGenerating = true;
+  clearTimeout(state.genStopSafetyTimer);
+  const controller = new AbortController();
+  state.genAbortController = controller;
   $("genRunBtn").disabled = true;
   $("genRunBtn").textContent = labelPrefix ? labelPrefix + "…" : "Generating…";
+  $("genInterruptBtn").disabled = false;
+  $("genInterruptBtn").textContent = "Stop";
   $("genInterruptBtn").classList.remove("hidden");
   $("genTopProgressWrap").classList.remove("hidden");
   $("genProgressText").textContent = labelPrefix || "Starting generation…";
@@ -2822,9 +2829,13 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
   if (isNative) {
     payload.checkpoint = $("genModelSelect") ? $("genModelSelect").value : "";
     payload.vae = $("genVaeSelect") ? $("genVaeSelect").value : "";
-    payload.modules = Array.isArray(state.genActiveModules) ? [...state.genActiveModules] : [];
+    payload.modules = Array.isArray(state.genExtraModules)
+      ? state.genExtraModules.map((m) => m.filename || m.name).filter(Boolean)
+      : [];
     payload.loras = Array.isArray(state.genLoras) ? state.genLoras.map((l) => ({ name: l.name, weight: Number(l.weight) })) : [];
-    payload.clip_skip = $("genClipSkip") ? Number($("genClipSkip").value || 2) : 2;
+    const csSel = $("genClipSkipSelect") ? $("genClipSkipSelect").value : "";
+    const csNum = $("genClipSkip") ? Number($("genClipSkip").value || 2) : 2;
+    payload.clip_skip = (csSel && csSel !== "auto") ? Number(csSel) : csNum;
     payload.enable_face_detailer = Boolean($("genEnableFaceDetailer") && $("genEnableFaceDetailer").checked);
     payload.face_denoise = $("genFaceDenoise") ? Number($("genFaceDenoise").value || 0.4) : 0.4;
     payload.face_steps = $("genFaceSteps") ? Number($("genFaceSteps").value || 16) : 16;
@@ -2839,7 +2850,13 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+      signal: controller.signal,
     });
+
+    if (res && res.cancelled) {
+      showToast("Generation stopped.");
+      return;
+    }
 
     const images = res.images || [];
     const info = res.parsed_info || {};
@@ -2871,12 +2888,23 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
     renderGenGallery();
     showToast("Generated " + images.length + " image" + (images.length === 1 ? "" : "s") + ".");
   } catch (err) {
-    showToast("Generation failed: " + err.message, 6000);
+    if (err && (err.name === "AbortError" || /cancelled|aborted/i.test(String(err.message || "")))) {
+      showToast("Generation stopped.");
+    } else {
+      showToast("Generation failed: " + err.message, 6000);
+    }
   } finally {
+    clearTimeout(state.genStopSafetyTimer);
+    state.genStopSafetyTimer = null;
+    if (state.genAbortController === controller) {
+      state.genAbortController = null;
+    }
     state.genGenerating = false;
     clearTimeout(state.genProgressTimer);
     $("genRunBtn").disabled = false;
     $("genRunBtn").textContent = "Generate";
+    $("genInterruptBtn").disabled = false;
+    $("genInterruptBtn").textContent = "Stop";
     $("genInterruptBtn").classList.add("hidden");
     $("genTopProgressWrap").classList.add("hidden");
   }
@@ -3076,7 +3104,12 @@ async function applyHiresFixToGalleryItem(item) {
   item.hiresProgress = 0;
   item.hiresStatus = "Applying Hires Fix (" + scale + "× → " + targetW + "×" + targetH + ")…";
   state.genGenerating = true;
+  clearTimeout(state.genStopSafetyTimer);
+  const hrController = new AbortController();
+  state.genAbortController = hrController;
   $("genRunBtn").disabled = true;
+  $("genInterruptBtn").disabled = false;
+  $("genInterruptBtn").textContent = "Stop";
   $("genInterruptBtn").classList.remove("hidden");
   $("genTopProgressWrap").classList.remove("hidden");
   $("genProgressText").textContent = item.hiresStatus;
@@ -3093,7 +3126,7 @@ async function applyHiresFixToGalleryItem(item) {
           image_b64: imageData,
           checkpoint: $("genModelSelect") ? $("genModelSelect").value : "",
           vae: $("genVaeSelect") ? $("genVaeSelect").value : "",
-          modules: Array.isArray(state.genActiveModules) ? [...state.genActiveModules] : [],
+          modules: Array.isArray(state.genExtraModules) ? state.genExtraModules.map((m) => m.filename || m.name).filter(Boolean) : [],
           prompt: (item.params && item.params.prompt) || ($("genPrompt") ? $("genPrompt").value : ""),
           negative_prompt: (item.params && item.params.negative_prompt) || ($("genNegPrompt") ? $("genNegPrompt").value : ""),
           loras: Array.isArray(state.genLoras) ? state.genLoras.map((l) => ({ name: l.name, weight: Number(l.weight) })) : [],
@@ -3127,7 +3160,12 @@ async function applyHiresFixToGalleryItem(item) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(hrBody),
+      signal: hrController.signal,
     });
+    if (res && res.cancelled) {
+      showToast("Hires Fix stopped.");
+      return;
+    }
     const b64 = (res.images || [])[0];
     if (!b64) throw new Error("Forge Neo returned no image.");
     const meta = (Array.isArray(res.gallery) && res.gallery[0]) || {};
@@ -3163,12 +3201,23 @@ async function applyHiresFixToGalleryItem(item) {
     };
     showToast("Hires Fix applied: " + srcW + "×" + srcH + " → " + newW + "×" + newH, 5000);
   } catch (err) {
-    showToast("Hires Fix failed: " + err.message, 6000);
+    if (err && (err.name === "AbortError" || /cancelled|aborted/i.test(String(err.message || "")))) {
+      showToast("Hires Fix stopped.");
+    } else {
+      showToast("Hires Fix failed: " + err.message, 6000);
+    }
   } finally {
+    clearTimeout(state.genStopSafetyTimer);
+    state.genStopSafetyTimer = null;
+    if (state.genAbortController === hrController) {
+      state.genAbortController = null;
+    }
     item.hiresBusy = false;
     clearTimeout(item._hiresTimer);
     state.genGenerating = false;
     $("genRunBtn").disabled = false;
+    $("genInterruptBtn").disabled = false;
+    $("genInterruptBtn").textContent = "Stop";
     $("genInterruptBtn").classList.add("hidden");
     $("genTopProgressWrap").classList.add("hidden");
     renderGenGallery();
@@ -3750,21 +3799,40 @@ function wirePlinthEvents() {
   });
 
   if ($("genRandomSeedBtn")) {
-    $("genRandomSeedBtn").onclick = () => {
-      $("genSeed").value = "-1";
+    $("genRandomSeedBtn").onclick = (e) => {
+      if (e) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      const input = $("genSeed");
+      if (input) {
+        input.value = "-1";
+        input.defaultValue = "-1";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      }
       flashSeedButton($("genRandomSeedBtn"));
-      showToast("Seed set to -1 — a new random seed is used on every Generate.");
+      showToast("Seed reset to -1 — a new random seed is used on every Generate.");
     };
   }
   if ($("genReuseSeedBtn")) {
-    $("genReuseSeedBtn").onclick = () => {
+    $("genReuseSeedBtn").onclick = (e) => {
+      if (e) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
       let last = Number(state.genLastSeed);
       if (!(last >= 0) && state.genGallery.length) {
         const g = state.genGallery.find((it) => Number(it.seed) >= 0);
         if (g) last = Number(g.seed);
       }
       if (last >= 0) {
-        $("genSeed").value = String(last);
+        const input = $("genSeed");
+        if (input) {
+          input.value = String(last);
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          input.dispatchEvent(new Event("change", { bubbles: true }));
+        }
         state.genLastSeed = last;
         flashSeedButton($("genReuseSeedBtn"));
         showToast("Reusing last seed: " + last);
@@ -3777,13 +3845,42 @@ function wirePlinthEvents() {
   if ($("genRunBtn")) $("genRunBtn").onclick = () => runForgeGenerate();
   if ($("genInterruptBtn")) {
     $("genInterruptBtn").onclick = async () => {
+      const stopBtn = $("genInterruptBtn");
+      if (stopBtn) {
+        stopBtn.disabled = true;
+        stopBtn.textContent = "Stopping…";
+      }
       try {
         const url = state.activeEngine === "native" ? "/api/native/interrupt" : "/api/forge/interrupt";
         await api(url, { method: "POST" });
-        showToast("Interrupt requested.");
+        showToast("Stopping generation…");
       } catch (err) {
         showToast(err.message);
       }
+      // Safety net: if the in-flight HTTP request hangs behind a proxy or takes too long to unwind,
+      // abort the client fetch so the UI always resets cleanly and allows a new generation immediately.
+      clearTimeout(state.genStopSafetyTimer);
+      state.genStopSafetyTimer = setTimeout(() => {
+        if (state.genAbortController) {
+          try {
+            state.genAbortController.abort();
+          } catch {}
+        }
+        if (state.genGenerating) {
+          state.genGenerating = false;
+          clearTimeout(state.genProgressTimer);
+          if ($("genRunBtn")) {
+            $("genRunBtn").disabled = false;
+            $("genRunBtn").textContent = "Generate";
+          }
+          if ($("genInterruptBtn")) {
+            $("genInterruptBtn").disabled = false;
+            $("genInterruptBtn").textContent = "Stop";
+            $("genInterruptBtn").classList.add("hidden");
+          }
+          if ($("genTopProgressWrap")) $("genTopProgressWrap").classList.add("hidden");
+        }
+      }, 2500);
     };
   }
   if ($("genClearGalleryBtn")) {

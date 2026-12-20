@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -78,6 +79,7 @@ from app.routes_models import router as models_router
 from app.routes_native import router as native_router
 from app.services.gallery_store import gallery_store
 from app.services.gpu_coordinator import gpu_coordinator
+from app.services.native_engine import native_engine
 from app.services.native_prompt import extract_loras_and_clean_prompt
 from app.services.model_manager import model_manager
 from app.services.checkpoint_sanitizer import prepare_checkpoint_for_kohya
@@ -1345,6 +1347,17 @@ async def api_forge_upscalers() -> Any:
         raise _handle_forge_error(exc) from exc
 
 
+async def _release_native_vram_for_forge() -> None:
+    """Unload Plinth Native to 0 MB VRAM before Forge Neo loads a model or generates."""
+    try:
+        native_running = bool(native_engine.get_status().get("running"))
+        gpu_owner = gpu_coordinator.get_status().get("owner")
+        if native_running or gpu_owner == "native":
+            await asyncio.to_thread(native_engine.unload_and_stop)
+    except Exception:
+        pass
+
+
 @app.get("/api/forge/options")
 async def api_forge_get_options() -> Any:
     try:
@@ -1357,6 +1370,7 @@ async def api_forge_get_options() -> Any:
 async def api_forge_set_options(body: ForgeOptionsRequest) -> Any:
     payload: dict[str, Any] = dict(body.extra)
     if body.sd_model_checkpoint is not None:
+        await _release_native_vram_for_forge()
         payload["sd_model_checkpoint"] = body.sd_model_checkpoint
         record_generate_active_state(checkpoint=body.sd_model_checkpoint)
     try:
@@ -1459,6 +1473,7 @@ def normalize_txt2img_overrides(payload: dict[str, Any]) -> dict[str, Any]:
 
 @app.post("/api/forge/txt2img")
 async def api_forge_txt2img(payload: dict[str, Any] = Body(...)) -> Any:
+    await _release_native_vram_for_forge()
     payload = normalize_txt2img_overrides(payload)
     ov = payload.get("override_settings") or {}
     active_mods = list(ov.get("forge_additional_modules") or [])
@@ -1774,6 +1789,7 @@ async def _upscale_with_forge_upscaler(image_b64: str, upscaler: str, target_w: 
 @app.post("/api/forge/hires-fix")
 async def api_forge_post_hires_fix(body: dict[str, Any] = Body(...)) -> Any:
     """Apply Hires Fix to an already generated image (img2img at the hires target size, hires steps only)."""
+    await _release_native_vram_for_forge()
     payload, target_w, target_h = build_post_hires_img2img_payload(body)
     upscaler = str(body.get("hr_upscaler") or (body.get("params") or {}).get("hr_upscaler") or "None").strip()
     upscaled_first = False
@@ -1800,6 +1816,7 @@ async def api_forge_post_hires_fix(body: dict[str, Any] = Body(...)) -> Any:
 
 @app.post("/api/forge/img2img")
 async def api_forge_img2img(payload: dict[str, Any] = Body(...)) -> Any:
+    await _release_native_vram_for_forge()
     payload = normalize_txt2img_overrides(payload)
     try:
         res = await forge_request("POST", "/sdapi/v1/img2img", json_body=payload, timeout=300.0)
