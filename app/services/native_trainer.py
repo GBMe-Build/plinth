@@ -20,6 +20,7 @@ from app.services.trainer import (
     list_sample_images,
     sync_epochs_to_forge,
 )
+from app.services.training_plan import resolve_training_routine
 from app.state import project_store
 
 
@@ -63,6 +64,7 @@ class NativeTrainingRunner:
                         "steps_per_sec": None,
                         "eta_sec": None,
                         "stage": "",
+                        "training_routine": "",
                         "cache_phase": "",
                         "cache_hit": False,
                         "loss_history": [],
@@ -138,6 +140,7 @@ class NativeTrainingRunner:
             "vae_path": str(project.get("vae_path") or "") if project.get("vae_mode") != "baked" else "",
             "model_family": str(project.get("model_family") or "pony"),
             "training_goal": str(project.get("training_goal") or "person"),
+            "training_routine": resolve_training_routine(ov.get("training_routine"), project.get("training_goal")),
             "dataset_sha256": str(project.get("dataset_sha256") or ""),
             "resolution_width": int(plan.get("resolution_width", 832)),
             "resolution_height": int(plan.get("resolution_height", 1152)),
@@ -155,12 +158,14 @@ class NativeTrainingRunner:
             "min_snr_gamma": float(plan.get("min_snr_gamma", 5.0)),
             "keep_tokens": int(plan.get("keep_tokens", 1)),
             "save_every_n_epochs": int(plan.get("save_every_n_epochs", 1)),
+            "sample_every_n_epochs": int(plan.get("sample_every_n_epochs", 1)),
+            "sample_prompts": list(project.get("sample_prompts") or []),
             "noise_offset": float(plan.get("noise_offset", 0.0)),
             "caption_dropout_rate": float(plan.get("caption_dropout_rate", 0.05)),
             "lr_warmup_percent": float(plan.get("lr_warmup_percent", 5.0)),
             "optimizer": str(ov.get("optimizer") or ""),
             "lr_scheduler": str(ov.get("lr_scheduler") or "cosine"),
-            "loss_type": str(ov.get("loss_type") or "mse"),
+            "loss_type": str(ov.get("loss_type") or ""),
             "shuffle_tags": bool(ov.get("shuffle_tags", True)),
             "tag_dropout_rate": float(ov.get("tag_dropout_rate", 0.0)),
             "gradient_checkpointing": str(ov.get("gradient_checkpointing") or "auto"),
@@ -195,6 +200,7 @@ class NativeTrainingRunner:
             "steps_per_sec": None,
             "eta_sec": None,
             "stage": "Initializing",
+            "training_routine": worker_cfg["training_routine"],
             "cache_phase": "starting",
             "cache_hit": False,
             "loss_history": [],
@@ -350,6 +356,11 @@ class NativeTrainingRunner:
                     sync_epochs_to_forge(slug, dirs["output"])
                 except Exception:
                     pass
+            elif etype == "sample_saved":
+                # get_status() scans <output_dir>/sample automatically; just keep stage fresh
+                st["last_sample"] = ev.get("filename") or ""
+            elif etype == "stage":
+                st["stage"] = ev.get("stage") or st.get("stage") or "Training"
             elif etype == "error":
                 st["error"] = ev.get("message") or "Unknown native training error"
 

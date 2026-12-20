@@ -154,6 +154,7 @@ class NativeEngineManager:
             text=True,
             bufsize=1,
             env=env,
+            start_new_session=True,
         )
         # Wait for initial {"type": "ready"} handshake
         assert self._proc.stdout is not None
@@ -413,39 +414,115 @@ class NativeEngineManager:
             pass
         return {"ok": True, "cancelled": True}
 
+    @staticmethod
+    def _sweep_orphan_native_workers(exclude_pids: set[int]) -> list[int]:
+        """Find and SIGKILL any orphaned native_worker.py subprocesses still holding GPU VRAM."""
+        import signal as _sig
+
+        killed: list[int] = []
+        my_pid = os.getpid()
+        proc_root = Path("/proc")
+        if not proc_root.is_dir():
+            return killed
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == my_pid or pid in exclude_pids:
+                continue
+            try:
+                cmdline = (entry / "cmdline").read_bytes().decode("utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "native_worker.py" not in cmdline or "native_train_worker.py" in cmdline:
+                continue
+            try:
+                os.kill(pid, _sig.SIGKILL)
+                killed.append(pid)
+            except OSError:
+                pass
+        return killed
+
+    @staticmethod
+    def _query_gpu_vram_used_mb() -> Optional[int]:
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                text=True,
+            ).strip()
+            first = out.splitlines()[0].strip() if out else ""
+            return int(float(first)) if first else None
+        except Exception:
+            return None
+
     def unload_and_stop(self) -> dict[str, Any]:
-        """Unload model and terminate the worker process cleanly so 100% of VRAM (0 MB) is freed."""
+        """Hard-terminate the native_worker subprocess (and any orphans) so Linux/CUDA frees 100% of VRAM."""
+        import signal as _sig
+
         self.interrupt()
         proc: Optional[subprocess.Popen[str]] = None
         with self._lock:
             proc = self._proc
-        if proc is not None and proc.poll() is None:
-            try:
-                if proc.stdin:
-                    proc.stdin.write(json.dumps({"id": "shutdown", "cmd": "shutdown"}) + "\n")
-                    proc.stdin.flush()
-                proc.wait(timeout=5.0)
-            except Exception:
+            self._proc = None
+
+        killed_pids: list[int] = []
+        handled_pids: set[int] = set()
+        if proc is not None:
+            handled_pids.add(proc.pid)
+            if proc.poll() is None:
+                # Terminate process group first (1.5s grace), then hard SIGKILL so stuck CUDA ops release VRAM immediately
                 try:
-                    proc.terminate()
-                    proc.wait(timeout=3.0)
+                    pgid = os.getpgid(proc.pid)
+                except OSError:
+                    pgid = None
+                try:
+                    if pgid is not None:
+                        os.killpg(pgid, _sig.SIGTERM)
+                    else:
+                        proc.terminate()
+                    proc.wait(timeout=1.5)
                 except Exception:
                     try:
+                        if pgid is not None:
+                            os.killpg(pgid, _sig.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
                         proc.kill()
+                        proc.wait(timeout=3.0)
                     except Exception:
                         pass
+                killed_pids.append(proc.pid)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    if stream:
+                        stream.close()
+                except Exception:
+                    pass
+
+        # Sweep any orphaned native_worker.py processes that might still pin VRAM
+        killed_pids.extend(self._sweep_orphan_native_workers(handled_pids))
+
         try:
             if os.path.exists(self._cancel_flag_path):
                 os.remove(self._cancel_flag_path)
         except OSError:
             pass
+
         with self._lock:
             self._proc = None
             self._state = "stopped"
             self._loaded_checkpoint = None
             self._loaded_vae = None
             self._loaded_modules = []
-            self._vram = {"cuda": self._vram.get("cuda", False), "allocated_mb": 0, "reserved_mb": 0, "total_mb": self._vram.get("total_mb", 0)}
+            self._vram = {
+                "cuda": self._vram.get("cuda", False),
+                "allocated_mb": 0,
+                "reserved_mb": 0,
+                "total_mb": self._vram.get("total_mb", 0),
+            }
             self._progress = {
                 "active": False,
                 "phase": "idle",
@@ -456,7 +533,14 @@ class NativeEngineManager:
                 "message": "",
             }
         gpu_coordinator.release_native()
-        return {"ok": True, "state": "stopped", "vram_allocated_mb": 0}
+        vram_used_mb = self._query_gpu_vram_used_mb()
+        return {
+            "ok": True,
+            "state": "stopped",
+            "vram_allocated_mb": 0,
+            "gpu_vram_used_mb": vram_used_mb,
+            "killed_pids": killed_pids,
+        }
 
     def load_model(
         self,

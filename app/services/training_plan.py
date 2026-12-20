@@ -575,3 +575,53 @@ def generate_training_toml(
 
     lines.append("")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Plinth Native Goal-Specialized Training Routines (Phase C2)
+# ---------------------------------------------------------------------------
+
+TRAINING_ROUTINES: dict[str, dict[str, Any]] = {
+    "person": {
+        "id": "person",
+        "label": "Person / Likeness (3-Stage)",
+        "summary": "Identity-block focus (IN07-08, MID, OUT00-01) with 3-stage timeline: Identity Anchor -> Frozen-TE Flexibility -> Detail Polish.",
+    },
+    "detail": {
+        "id": "detail",
+        "label": "Skin & Eye Details",
+        "summary": "High-res output block focus (OUT05-08) with low/mid noise timestep bias, TE frozen after Epoch 1, and Huber loss.",
+    },
+    "pose": {
+        "id": "pose",
+        "label": "Pose & Action",
+        "summary": "Structure & composition block focus (IN03-06, BASE, IN00-02) with mid/high noise timestep bias.",
+    },
+    "style": {
+        "id": "style",
+        "label": "Style & Lighting",
+        "summary": "Rendering block focus (OUT02-08) with gentle first-half TE then freeze, higher caption dropout, and subtle noise offset.",
+    },
+    "standard": {
+        "id": "standard",
+        "label": "Standard (Uniform)",
+        "summary": "Uniform 1.0x LR across all SDXL blocks, uniform timestep sampling, single stage (classic baseline).",
+    },
+}
+
+
+def resolve_training_routine(requested: Optional[str], training_goal: Optional[str]) -> str:
+    """Resolve 'auto' or empty routine to the matching goal routine."""
+    req = (requested or "").strip().lower()
+    if req in TRAINING_ROUTINES:
+        return req
+    goal = (training_goal or "person").strip().lower()
+    if goal in ("person", "character", "likeness", "face"):
+        return "person"
+    if goal in ("detail", "details", "skin", "anatomy", "eyes"):
+        return "detail"
+    if goal in ("pose", "action", "composition"):
+        return "pose"
+    if goal in ("style", "lighting", "aesthetic"):
+        return "style"
+    return "standard"

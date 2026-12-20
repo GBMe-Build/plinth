@@ -219,12 +219,23 @@
   }
 
   async function unloadNativeVram() {
+    const btn = $("nativeUnloadBtn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Unloading…";
+    }
     try {
-      await apiJson("/api/native/unload", { method: "POST" });
-      toast("Plinth Native VRAM unloaded (0 MB held).");
+      const res = await apiJson("/api/native/unload", { method: "POST" });
+      const used = typeof res.gpu_vram_used_mb === "number" ? " (GPU at " + res.gpu_vram_used_mb + " MB)" : " (worker reset)";
+      toast("Plinth Native VRAM freed" + used + ".");
       await refreshEngineStatus();
     } catch (err) {
       toast("Unload failed: " + err.message, 5000);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Unload VRAM";
+      }
     }
   }
 
@@ -341,14 +352,17 @@
       img.loading = "lazy";
       img.decoding = "async";
       img.onclick = () => {
-        if (window.PlinthGen && typeof window.PlinthGen.openLightbox === "function") {
-          window.PlinthGen.openLightbox([{
-            dataUrl: item.url,
-            filename: item.filename,
-            seed: item.seed,
-            label: (item.engine === "native" ? "Plinth Native" : "Forge Neo") + " · Seed " + item.seed,
-            params: item.recipe || {},
-          }], 0);
+        const lbOpen = (window.PlinthLightbox && window.PlinthLightbox.open) || (window.PlinthGen && window.PlinthGen.openLightbox);
+        if (typeof lbOpen === "function") {
+          const allItems = nativeState.galleryItems.map((gi) => ({
+            dataUrl: gi.url,
+            filename: gi.filename,
+            seed: gi.seed,
+            label: (gi.engine === "native" ? "Plinth Native" : "Forge Neo") + " · Seed " + gi.seed,
+            params: gi.recipe || {},
+          }));
+          const idx = nativeState.galleryItems.indexOf(item);
+          lbOpen(allItems, Math.max(0, idx));
         }
       };
       imgWrap.appendChild(img);
@@ -861,19 +875,48 @@
     refreshEngineStatus();
   }
 
+  async function openEvalLabForProject(slug, epochFilenames, triggerPrompt) {
+    if (typeof window.setWorkspaceMode === "function") {
+      window.setWorkspaceMode("generate");
+    }
+    switchGenSubView("grid");
+    await loadEvalLoraOptions();
+    const listEl = $("evalGridEpochsList");
+    if (listEl && Array.isArray(epochFilenames) && epochFilenames.length) {
+      const targetStems = epochFilenames.map((f) => String(f).replace(/\.safetensors$/i, "").toLowerCase());
+      const boxes = Array.from(listEl.querySelectorAll("input[type='checkbox']"));
+      boxes.forEach((cb) => { cb.checked = false; });
+      const matching = boxes.filter((cb) => {
+        const val = String(cb.value || "").toLowerCase();
+        const pth = String(cb.dataset.path || "").toLowerCase();
+        return targetStems.some((st) => val === st || val.endsWith("/" + st) || pth.includes(st + ".safetensors"));
+      });
+      // Select up to 6 evenly spaced epochs if more than 6 exist
+      let picked = matching;
+      if (matching.length > 6) {
+        picked = [];
+        for (let i = 0; i < 6; i++) {
+          const idx = Math.round((i * (matching.length - 1)) / 5);
+          if (!picked.includes(matching[idx])) picked.push(matching[idx]);
+        }
+      }
+      picked.forEach((cb) => { cb.checked = true; });
+    }
+    if (triggerPrompt && $("genPrompt") && !$("genPrompt").value.trim()) {
+      $("genPrompt").value = triggerPrompt;
+    }
+    toast("Opened Eval Lab with your project's saved epochs pre-selected!");
+  }
+
   window.PlinthNative = {
     state: nativeState,
     refreshEngineStatus,
     selectEngine,
     switchGenSubView,
     loadPersistentGallery,
-  };
-
-  window.PlinthNative = {
-    switchGenSubView,
     onWorkspaceModeChange,
     clearPersistentGalleryDOM,
-    refreshEngineStatus,
+    openEvalLabForProject,
   };
 
   if (document.readyState === "loading") {
