@@ -1780,7 +1780,9 @@ function renderTrainingPlan(plan) {
   if ($("advGradCkpt")) $("advGradCkpt").value = ov.gradient_checkpointing || "auto";
   if ($("advTagDropout")) $("advTagDropout").value = ov.tag_dropout_rate != null ? ov.tag_dropout_rate : 0;
   if ($("advNoiseOffset")) $("advNoiseOffset").value = ov.noise_offset != null ? ov.noise_offset : (plan.noise_offset || 0);
-  if ($("advShuffleTags")) $("advShuffleTags").checked = ov.shuffle_tags !== false;
+  if ($("advShuffleTags")) {
+    $("advShuffleTags").checked = ov.shuffle_tags != null ? Boolean(ov.shuffle_tags) : plan.shuffle_tags === true;
+  }
   updateTrainingRoutineHint();
 }
 
@@ -2719,6 +2721,30 @@ async function refreshForgeState() {
   }
 }
 
+// Surface LoRA load warnings recorded by the native worker (e.g. a LoRA file that could not be found).
+function showLoraNotes(info) {
+  const notes = info && Array.isArray(info.notes) ? info.notes : [];
+  notes.forEach((n) => {
+    if (n && /LoRA/i.test(String(n)) && /NOT loaded|not found/i.test(String(n))) {
+      showToast("Warning: " + n, 9000);
+    }
+  });
+}
+
+// Send the exact file path (when known) so the backend loads that file and never a same-named copy.
+function loraPayloadEntry(l) {
+  const entry = { name: l.name, weight: Number(l.weight) };
+  const meta = (state.loraMetaByName && state.loraMetaByName[String(l.name || "").toLowerCase()]) || null;
+  const path = l.path || (meta && meta.path) || "";
+  if (path) entry.path = path;
+  return entry;
+}
+
+function lookupLoraPath(name) {
+  const meta = (state.loraMetaByName && state.loraMetaByName[String(name || "").toLowerCase()]) || null;
+  return (meta && meta.path) || "";
+}
+
 function cacheForgeLoraMeta(loras) {
   if (!state.loraMetaByName) state.loraMetaByName = {};
   (loras || []).forEach((l) => {
@@ -2727,6 +2753,7 @@ function cacheForgeLoraMeta(loras) {
       trigger_words: Array.isArray(l.trigger_words) ? l.trigger_words : [],
       recommended_weight: typeof l.recommended_weight === "number" ? l.recommended_weight : null,
       base_model: l.base_model || "",
+      path: l.path || "",
     };
   });
 }
@@ -3064,7 +3091,7 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
     payload.modules = Array.isArray(state.genExtraModules)
       ? state.genExtraModules.map((m) => m.filename || m.name).filter(Boolean)
       : [];
-    payload.loras = Array.isArray(state.genLoras) ? state.genLoras.map((l) => ({ name: l.name, weight: Number(l.weight) })) : [];
+    payload.loras = Array.isArray(state.genLoras) ? state.genLoras.map(loraPayloadEntry) : [];
     const csSel = $("genClipSkipSelect") ? $("genClipSkipSelect").value : "";
     const csNum = $("genClipSkip") ? Number($("genClipSkip").value || 2) : 2;
     payload.clip_skip = (csSel && csSel !== "auto") ? Number(csSel) : csNum;
@@ -3127,6 +3154,7 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
 
     renderGenGallery();
     showToast("Generated " + images.length + " image" + (images.length === 1 ? "" : "s") + ".");
+    showLoraNotes(info);
   } catch (err) {
     if (err && (err.name === "AbortError" || /cancelled|aborted/i.test(String(err.message || "")))) {
       showToast("Generation stopped.");
@@ -3370,7 +3398,7 @@ async function applyHiresFixToGalleryItem(item) {
           modules: Array.isArray(state.genExtraModules) ? state.genExtraModules.map((m) => m.filename || m.name).filter(Boolean) : [],
           prompt: (item.params && item.params.prompt) || ($("genPrompt") ? $("genPrompt").value : ""),
           negative_prompt: (item.params && item.params.negative_prompt) || ($("genNegPrompt") ? $("genNegPrompt").value : ""),
-          loras: Array.isArray(state.genLoras) ? state.genLoras.map((l) => ({ name: l.name, weight: Number(l.weight) })) : [],
+          loras: Array.isArray(state.genLoras) ? state.genLoras.map(loraPayloadEntry) : [],
           sampler_name: (item.params && item.params.sampler_name) || ($("genSamplerSelect") ? $("genSamplerSelect").value : "Euler a"),
           scheduler: (item.params && item.params.scheduler) || ($("genSchedulerSelect") ? $("genSchedulerSelect").value : "Automatic"),
           steps: (item.params && item.params.steps) || Number($("genSteps") ? $("genSteps").value : 28),
@@ -3409,6 +3437,7 @@ async function applyHiresFixToGalleryItem(item) {
     }
     const b64 = (res.images || [])[0];
     if (!b64) throw new Error("Plinth Native returned no image.");
+    showLoraNotes(res.parsed_info);
     const meta = (Array.isArray(res.gallery) && res.gallery[0]) || {};
     const newSrc = meta.url || (b64.startsWith("data:") ? b64 : "data:image/png;base64," + b64);
     let newW = meta.width;
@@ -3694,10 +3723,15 @@ async function sendPngInfoToGenerate() {
 
   // LoRAs
   if (Array.isArray(p.loras)) {
-    state.genLoras = p.loras.map((l) => ({
-      name: l.name,
-      weight: Number.isFinite(Number(l.weight)) ? Number(l.weight) : 1.0,
-    }));
+    state.genLoras = p.loras.map((l) => {
+      const entry = {
+        name: l.name,
+        weight: Number.isFinite(Number(l.weight)) ? Number(l.weight) : 1.0,
+      };
+      const path = l.path || lookupLoraPath(l.name);
+      if (path) entry.path = path;
+      return entry;
+    });
     renderActiveLoraChips();
     if (state.genLoras.length) applied.push(state.genLoras.length + " LoRA" + (state.genLoras.length === 1 ? "" : "s"));
   }
@@ -3887,11 +3921,13 @@ function wirePlinthEvents() {
       }
       const meta = (state.loraMetaByName && state.loraMetaByName[String(name).toLowerCase()]) || null;
       const defaultW = (meta && typeof meta.recommended_weight === "number") ? meta.recommended_weight : 0.8;
-      state.genLoras.push({
+      const loraEntry = {
         name,
         weight: defaultW,
         trigger_words: (meta && meta.trigger_words) ? meta.trigger_words : [],
-      });
+      };
+      if (meta && meta.path) loraEntry.path = meta.path;
+      state.genLoras.push(loraEntry);
       renderActiveLoraChips();
     };
   }
@@ -4495,11 +4531,13 @@ window.useModelInGenerate = async function (category, item) {
     const exists = state.genLoras.some((l) => String(l.name).toLowerCase() === stem.toLowerCase());
     if (!exists) {
       const w = typeof item.recommended_weight === "number" ? item.recommended_weight : 0.8;
-      state.genLoras.push({
+      const loraEntry = {
         name: stem,
         weight: w,
         trigger_words: Array.isArray(item.trigger_words) ? item.trigger_words : [],
-      });
+      };
+      if (item.path) loraEntry.path = item.path;
+      state.genLoras.push(loraEntry);
       renderActiveLoraChips();
     }
     showToast("Added LoRA " + stem + " to Generate.");
@@ -4567,10 +4605,15 @@ function applyRecipeToGenerate(recipe) {
     if (Array.from($("genVaeSelect").options).some((o) => o.value === v)) $("genVaeSelect").value = v;
   }
   if (Array.isArray(recipe.loras)) {
-    state.genLoras = recipe.loras.map((l) => ({
-      name: String(l.name || ""),
-      weight: Number(l.weight !== undefined ? l.weight : 1.0),
-    })).filter((l) => l.name);
+    state.genLoras = recipe.loras.map((l) => {
+      const entry = {
+        name: String(l.name || ""),
+        weight: Number(l.weight !== undefined ? l.weight : 1.0),
+      };
+      const path = l.path || lookupLoraPath(entry.name);
+      if (path) entry.path = path;
+      return entry;
+    }).filter((l) => l.name);
     renderActiveLoraChips();
   }
   if ($("genEnableHr") && recipe.enable_hr !== undefined) {

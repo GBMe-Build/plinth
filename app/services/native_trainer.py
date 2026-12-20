@@ -169,7 +169,7 @@ class NativeTrainingRunner:
             "optimizer": str(ov.get("optimizer") or ""),
             "lr_scheduler": str(ov.get("lr_scheduler") or "cosine"),
             "loss_type": str(ov.get("loss_type") or ""),
-            "shuffle_tags": bool(ov.get("shuffle_tags", True)),
+            "shuffle_tags": bool(ov.get("shuffle_tags", plan.get("shuffle_tags", False))),
             "tag_dropout_rate": float(ov.get("tag_dropout_rate", 0.0)),
             "gradient_checkpointing": str(ov.get("gradient_checkpointing") or "auto"),
             "resume_from": str(ov.get("resume_from") or ""),

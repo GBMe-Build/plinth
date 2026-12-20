@@ -7,6 +7,7 @@ Emits structured single-line JSON telemetry prefixed with 'PLINTH_EVENT:' on std
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import hashlib
 import json
@@ -100,6 +101,75 @@ def augment_caption(
         r.shuffle(tail)
 
     return ", ".join(head + tail)
+
+
+_RESNET_SUBKEY_TO_SGM = {
+    "conv1": "in_layers.2",
+    "conv2": "out_layers.3",
+    "time_emb_proj": "emb_layers.1",
+    "conv_shortcut": "skip_connection",
+}
+
+
+def diffusers_unet_name_to_kohya_sdxl(full_name: str, layers_per_block: int = 2) -> str:
+    """Map a Diffusers SDXL UNet module path to the standard Kohya/SGM SDXL module path.
+
+    Example: "down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q"
+          -> "input_blocks.4.1.transformer_blocks.0.attn1.to_q"
+
+    Forge / A1111 / ComfyUI expect Kohya/SGM block names (input_blocks / middle_block /
+    output_blocks). Diffusers accepts both. Names outside a down/mid/up block (e.g. conv_in)
+    are returned unchanged.
+    """
+    parts = str(full_name).split(".")
+    stride = int(layers_per_block) + 1
+
+    def _rest(rest_parts: list[str], is_resnet: bool) -> str:
+        if is_resnet and rest_parts and rest_parts[0] in _RESNET_SUBKEY_TO_SGM:
+            return ".".join([_RESNET_SUBKEY_TO_SGM[rest_parts[0]]] + rest_parts[1:])
+        return ".".join(rest_parts)
+
+    try:
+        head = parts[0]
+        if head == "down_blocks" and len(parts) >= 3:
+            block_id, kind = int(parts[1]), parts[2]
+            if kind == "downsamplers" and len(parts) >= 4:
+                i = (block_id + 1) * stride
+                tail = parts[4:]
+                if tail and tail[0] == "conv":
+                    tail = ["op"] + tail[1:]
+                return ".".join(["input_blocks", str(i), "0"] + tail)
+            if kind in ("resnets", "attentions") and len(parts) >= 4:
+                layer_id = int(parts[3])
+                i = block_id * stride + layer_id + 1
+                inner = "0" if kind == "resnets" else "1"
+                rest = _rest(parts[4:], kind == "resnets")
+                return ".".join(["input_blocks", str(i), inner] + ([rest] if rest else []))
+        elif head == "mid_block" and len(parts) >= 3:
+            kind, sub = parts[1], int(parts[2])
+            if kind == "resnets":
+                inner = "0" if sub == 0 else "2"
+                rest = _rest(parts[3:], True)
+            elif kind == "attentions":
+                inner = "1"
+                rest = _rest(parts[3:], False)
+            else:
+                return full_name
+            return ".".join(["middle_block", inner] + ([rest] if rest else []))
+        elif head == "up_blocks" and len(parts) >= 3:
+            block_id, kind = int(parts[1]), parts[2]
+            if kind == "upsamplers" and len(parts) >= 4:
+                i = block_id * stride + int(layers_per_block)
+                return ".".join(["output_blocks", str(i), "2"] + parts[4:])
+            if kind in ("resnets", "attentions") and len(parts) >= 4:
+                layer_id = int(parts[3])
+                i = block_id * stride + layer_id
+                inner = "0" if kind == "resnets" else "1"
+                rest = _rest(parts[4:], kind == "resnets")
+                return ".".join(["output_blocks", str(i), inner] + ([rest] if rest else []))
+    except (ValueError, IndexError):
+        return full_name
+    return full_name
 
 
 def _file_fingerprint(path: str) -> str:
@@ -393,7 +463,7 @@ def run_training(cfg: dict[str, Any]) -> int:
     batch_size = max(1, int(cfg.get("batch_size", 2)))
     save_every = max(1, int(cfg.get("save_every_n_epochs", 1)))
     keep_tokens = int(cfg.get("keep_tokens", 1))
-    shuffle_tags = bool(cfg.get("shuffle_tags", True))
+    shuffle_tags = bool(cfg.get("shuffle_tags", False))
     tag_dropout_rate = float(cfg.get("tag_dropout_rate", 0.0))
     caption_dropout_rate = float(cfg.get("caption_dropout_rate", 0.05))
     min_snr_gamma = float(cfg.get("min_snr_gamma", 5.0))
@@ -590,7 +660,14 @@ def run_training(cfg: dict[str, Any]) -> int:
         no_grad: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         ctx = torch.inference_mode() if no_grad else torch.enable_grad()
-        with ctx:
+        # Live TE forward (TE LoRA training): run under bf16 autocast like the UNet so the
+        # bf16 base weights and fp32 LoRA weights always mix cleanly.
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            if (not no_grad and torch.cuda.is_available())
+            else contextlib.nullcontext()
+        )
+        with ctx, amp_ctx:
             # Tokenize up to 225 tokens (3 x 75-token chunks) for long captions
             max_chunks = 3
             chunk_len = 75
@@ -768,6 +845,11 @@ def run_training(cfg: dict[str, Any]) -> int:
                 text_encoder.gradient_checkpointing_enable()
             if hasattr(text_encoder_2, "gradient_checkpointing_enable"):
                 text_encoder_2.gradient_checkpointing_enable()
+            # Make the embedding output require grad so torch.utils.checkpoint never skips the
+            # backward pass through the (frozen-embedding) text encoders -> LoRA TE grads flow.
+            for _te in (text_encoder, text_encoder_2):
+                if hasattr(_te, "enable_input_require_grads"):
+                    _te.enable_input_require_grads()
         text_encoder.train()
         text_encoder_2.train()
 
@@ -861,10 +943,19 @@ def run_training(cfg: dict[str, Any]) -> int:
 
         for parent, attr, full_name, mod in targets:
             kohya_name = f"{prefix}_{full_name.replace('.', '_')}"
+            # Export key: standard Kohya/SGM SDXL block naming for the UNet (input_blocks /
+            # middle_block / output_blocks) so Forge / A1111 / ComfyUI load every UNet weight.
+            # Internal kohya_name stays Diffusers-style so classify_sdxl_key() and
+            # resume_state.pt keys remain consistent with earlier runs.
+            if prefix == "lora_unet":
+                export_key = f"{prefix}_{diffusers_unet_name_to_kohya_sdxl(full_name).replace('.', '_')}"
+            else:
+                export_key = kohya_name
             if isinstance(mod, nn.Linear):
                 wrapper: nn.Module = LoRALinear(mod, kohya_name, network_dim, network_alpha)
             else:
                 wrapper = LoRAConv2d(mod, kohya_name, conv_dim, conv_alpha)  # type: ignore[arg-type]
+            wrapper.export_key = export_key  # type: ignore[attr-defined]
             setattr(parent, attr, wrapper)
             lora_modules.append(wrapper)
             param_bucket.extend([wrapper.lora_down.weight, wrapper.lora_up.weight])  # type: ignore[attr-defined]
@@ -1041,7 +1132,7 @@ def run_training(cfg: dict[str, Any]) -> int:
     def export_kohya_lora(filename: str, epoch_num: int, step_num: int) -> Path:
         tensors: dict[str, torch.Tensor] = {}
         for mod in lora_modules:
-            kname = mod.kohya_name  # type: ignore[attr-defined]
+            kname = getattr(mod, "export_key", None) or mod.kohya_name  # type: ignore[attr-defined]
             tensors[f"{kname}.lora_down.weight"] = mod.lora_down.weight.detach().to(torch.float16).cpu().contiguous()  # type: ignore[attr-defined]
             tensors[f"{kname}.lora_up.weight"] = mod.lora_up.weight.detach().to(torch.float16).cpu().contiguous()  # type: ignore[attr-defined]
             tensors[f"{kname}.alpha"] = torch.tensor(float(mod.alpha), dtype=torch.float32)  # type: ignore[attr-defined]

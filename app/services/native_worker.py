@@ -417,6 +417,7 @@ class NativeWorker:
         self.loaded_vae: Optional[str] = None
         self.loaded_modules: list[str] = []
         self.loaded_loras: dict[str, str] = {}  # adapter_name -> file path
+        self.lora_warnings: list[str] = []  # LoRAs requested but not loaded (missing/unresolved path)
         self.active_lora_signature: str = ""
         self.compel_cache_key: Optional[str] = None
         self.compel_instance: Any = None
@@ -599,9 +600,26 @@ class NativeWorker:
     def _sync_loras(self, loras: list[dict[str, Any]]) -> None:
         """Hot-swap LoRA adapters on the pinned pipeline without reloading the base checkpoint."""
         resolved: list[tuple[str, str, float]] = []
+        self.lora_warnings = []
         for idx, item in enumerate(loras or []):
             fpath = str(item.get("path") or "").strip()
+            label = str(item.get("name") or "").strip() or fpath or f"#{idx}"
             if not fpath or not os.path.isfile(fpath):
+                warn = (
+                    f"LoRA '{label}' was NOT loaded: "
+                    + (f"file not found at {fpath}" if fpath else "its file could not be found on the pod")
+                    + ". Check the LoRA name/path in Generate."
+                )
+                print(f"[native_worker] WARNING: {warn}", file=sys.stderr, flush=True)
+                self.lora_warnings.append(warn)
+                emit({
+                    "type": "progress",
+                    "phase": "lora",
+                    "current_step": 0,
+                    "total_steps": 0,
+                    "percent": 1.0,
+                    "message": "WARNING: " + warn,
+                })
                 continue
             adapter_name = f"lora_{idx}_{Path(fpath).stem[:24]}".replace(".", "_").replace("-", "_")
             weight = float(item.get("weight", 1.0))
@@ -648,6 +666,12 @@ class NativeWorker:
         weights = [w for _, _, w in resolved]
         self.pipe.set_adapters(names, adapter_weights=weights)
         self.active_lora_signature = sig
+        for _adapter_name, fpath, weight in resolved:
+            print(
+                f"[native_worker] Loaded LoRA: {Path(fpath).stem} (weight={weight}) from {fpath}",
+                file=sys.stderr,
+                flush=True,
+            )
 
     def _encode_prompts(self, prompt: str, negative_prompt: str, clip_skip: int) -> dict[str, Any]:
         """Use Compel when installed for exact prompt weighting; fall back cleanly to built-in weighting."""
@@ -842,7 +866,7 @@ class NativeWorker:
             images_b64: list[str] = []
             all_seeds: list[int] = []
             infotexts: list[str] = []
-            notes: list[str] = []
+            notes: list[str] = list(self.lora_warnings)
 
             for idx in range(n_iter):
                 if self._is_cancelled():
@@ -1081,6 +1105,7 @@ class NativeWorker:
             "infotexts": [params_text],
             "target_width": target_w,
             "target_height": target_h,
+            "notes": list(self.lora_warnings),
         }
 
     def serve_forever(self) -> None:

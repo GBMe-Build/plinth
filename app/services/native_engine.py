@@ -317,11 +317,27 @@ class NativeEngineManager:
         if p.is_file():
             return p.resolve()
         paths = get_paths()
-        for folder in (paths["loras"], paths["projects"]):
-            if not folder.exists():
-                continue
-            for f in folder.rglob("*.safetensors"):
-                if f.name.lower() == raw.lower() or f.stem.lower() == Path(raw).stem.lower():
+        raw_name = Path(raw).name.lower()
+        raw_stem = Path(raw).stem.lower()
+
+        def _matches(f: Path) -> bool:
+            return f.is_file() and not f.name.startswith(".") and (
+                f.name.lower() == raw_name or f.stem.lower() == raw_stem
+            )
+
+        # Same order as list_local_loras(): trained project outputs first, then /workspace/models/loras,
+        # so a newly trained epoch wins over an older copy with the same filename.
+        projects = paths["projects"]
+        if projects.exists():
+            hits = sorted(f for f in projects.rglob("*.safetensors") if _matches(f))
+            output_hits = [f for f in hits if "output" in f.relative_to(projects).parts]
+            chosen = output_hits or hits
+            if chosen:
+                return chosen[0].resolve()
+        loras_dir = paths["loras"]
+        if loras_dir.exists():
+            for f in sorted(loras_dir.rglob("*.safetensors")):
+                if _matches(f):
                     return f.resolve()
         return None
 
