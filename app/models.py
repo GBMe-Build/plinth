@@ -154,6 +154,7 @@ class TrainingOverrides(BaseModel):
     tag_dropout_rate: Optional[float] = Field(default=None, ge=0.0, le=0.9)
     shuffle_tags: Optional[bool] = None
     gradient_checkpointing: Optional[Literal["auto", "on", "off"]] = None
+    training_routine: Optional[Literal["auto", "person", "detail", "pose", "style", "standard"]] = None
     resume_from: Optional[str] = None
 
 

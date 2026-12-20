@@ -65,13 +65,13 @@ for kohya_py in /venv/bin/python /venvs/kohya_ss/bin/python; do
   fi
 done
 
-# Install lightweight Plinth Native extras (compel, spandrel) into an isolated overlay
+# Install lightweight Plinth Native extras (compel, spandrel, peft) into an isolated overlay
 # (/workspace/plinth/native_extras) so Kohya's pinned torch/diffusers/transformers are NEVER touched.
 for kohya_py in /workspace/kohya_ss/venv/bin/python /venvs/kohya_ss/bin/python /venv/bin/python; do
   if [ -x "$kohya_py" ]; then
-    if ! PYTHONPATH="/workspace/plinth/native_extras" "$kohya_py" -c "import compel, spandrel" 2>/dev/null; then
-      echo "[Plinth] Installing lightweight native extras (compel, spandrel) into /workspace/plinth/native_extras..."
-      "$kohya_py" -m pip install --no-cache-dir --no-deps --target /workspace/plinth/native_extras compel pyparsing spandrel >/dev/null 2>&1 || \
+    if ! PYTHONPATH="/workspace/plinth/native_extras" "$kohya_py" -c "import compel, spandrel, peft" 2>/dev/null; then
+      echo "[Plinth] Installing lightweight native extras (compel, spandrel, peft) into /workspace/plinth/native_extras..."
+      "$kohya_py" -m pip install --no-cache-dir --no-deps --target /workspace/plinth/native_extras compel pyparsing spandrel peft >/dev/null 2>&1 || \
         echo "[Plinth] Native extras install skipped (built-in weighted prompt & Lanczos fallback remain active)."
     fi
     break

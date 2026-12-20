@@ -823,6 +823,7 @@
             <div class="row-actions">
               <button type="button" class="btn secondary sm" id="perImageFlipBtn" disabled>⇄ Flip This Photo</button>
               <button type="button" class="btn ghost sm" id="resetCropBtn" disabled>Auto-Center</button>
+              <button type="button" class="btn danger sm" id="cropDeleteBtn" disabled title="Delete this photo and jump to the next one">Delete Photo</button>
             </div>
           </div>
 
@@ -1021,6 +1022,17 @@
           </div>
           <div id="nativeAdvancedRow" class="form-row-4 hidden" style="margin-top: 12px;">
             <label class="field compact">
+              <span>Training Routine</span>
+              <select id="advTrainingRoutine">
+                <option value="auto">Auto (Match Project Goal)</option>
+                <option value="person">Person / Likeness (3-Stage)</option>
+                <option value="detail">Skin &amp; Eye Details</option>
+                <option value="pose">Pose &amp; Action</option>
+                <option value="style">Style &amp; Lighting</option>
+                <option value="standard">Standard (Uniform)</option>
+              </select>
+            </label>
+            <label class="field compact">
               <span>Optimizer</span>
               <select id="advOptimizer">
                 <option value="">Auto (Fused AdamW ≥32GB)</option>
@@ -1102,6 +1114,7 @@
           </div>
           <div class="train-metrics">
             <span class="badge slate" id="trainEngineBadge">Kohya</span>
+            <span class="badge cobalt hidden" id="trainStageBadge"></span>
             <span class="badge slate" id="trainStatusBadge">Idle</span>
             <span class="muted small" id="trainMetricsText">Step 0 / 0 · Epoch 0 / 0</span>
           </div>
@@ -1109,6 +1122,13 @@
 
         <div class="progress-wrap" style="margin-top: 14px;">
           <div class="progress-track lg"><div class="progress-fill" id="trainProgressBar"></div></div>
+        </div>
+        <div id="trainSparklineWrap" class="train-sparkline-wrap hidden">
+          <div class="train-sparkline-head">
+            <span class="muted small"><strong>Live Loss Curve</strong> (EMA smoothed)</span>
+            <span class="muted small" id="trainSparklineMeta"></span>
+          </div>
+          <svg id="trainLossSparkline" class="train-loss-sparkline" viewBox="0 0 360 64" preserveAspectRatio="none" aria-label="Training loss sparkline"></svg>
         </div>
         <div id="trainErrorAlert" class="alert amber hidden" style="margin-top: 12px;"></div>
       </div>
@@ -1118,7 +1138,10 @@
         <div class="card">
           <div class="card-head-row">
             <h2 class="card-title">Saved LoRA Epochs</h2>
-            <span class="badge emerald">Ready in Plinth Native</span>
+            <div class="row-actions">
+              <button type="button" class="btn secondary sm hidden" id="openEvalLabFromEpochsBtn">Open in Eval Lab (Epoch × Weight Grid) →</button>
+              <span class="badge emerald">Ready in Plinth Native</span>
+            </div>
           </div>
           <div id="epochsList" class="epochs-list">
             <div class="empty-state">Finished epoch .safetensors files will appear here as soon as Epoch 1 completes.</div>
@@ -1922,6 +1945,13 @@
     <div class="lightbox-bottom-bar">
       <span id="lightboxLabel" class="lightbox-label"></span>
       <span id="lightboxCounter" class="lightbox-counter"></span>
+      <div class="lightbox-zoom-controls" aria-label="Zoom controls">
+        <button type="button" class="btn ghost sm" id="lightboxZoomOutBtn" title="Zoom Out (-)">−</button>
+        <button type="button" class="btn ghost sm" id="lightboxZoomFitBtn" title="Fit to Screen (0)">Fit</button>
+        <button type="button" class="btn ghost sm" id="lightboxZoom100Btn" title="Actual Size 1:1 (1)">100%</button>
+        <button type="button" class="btn ghost sm" id="lightboxZoomInBtn" title="Zoom In (+)">+</button>
+        <span id="lightboxZoomPct" class="muted small" style="min-width:44px;text-align:center;">Fit</span>
+      </div>
       <div class="lightbox-actions">
         <a id="lightboxDownloadBtn" class="btn ghost sm" href="#" download>Download</a>
         <button type="button" class="btn primary sm" id="lightboxHiresBtn">Apply Hires Fix</button>

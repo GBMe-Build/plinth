@@ -2534,3 +2534,80 @@ body.lightbox-open { overflow: hidden; }
 .btn.emerald:hover {
   background: #047857;
 }
+
+
+/* Phase C2 + Fixes: Lightbox Zoom/Pan, Live Output Preview, Loss Sparkline */
+.lightbox-stage {
+  overflow: hidden;
+  cursor: zoom-in;
+  user-select: none;
+}
+.lightbox-stage.is-zoomed {
+  cursor: grab;
+}
+.lightbox-stage.is-zoomed.is-dragging {
+  cursor: grabbing;
+}
+#lightboxImg {
+  transition: transform 0.08s ease-out;
+  transform-origin: center center;
+  will-change: transform;
+}
+.lightbox-stage.is-dragging #lightboxImg {
+  transition: none;
+}
+.lightbox-zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.08);
+}
+.gen-live-output-card {
+  position: relative;
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  background: rgba(15, 23, 42, 0.5);
+}
+.gen-live-output-card img {
+  width: 100%;
+  height: auto;
+  display: block;
+  object-fit: contain;
+  border-radius: 8px;
+}
+.gen-live-output-badge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  background: rgba(15, 23, 42, 0.82);
+  color: #e2e8f0;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  backdrop-filter: blur(6px);
+}
+.train-sparkline-wrap {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.35);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+.train-sparkline-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.train-loss-sparkline {
+  width: 100%;
+  height: 64px;
+  display: block;
+}
+.png-preview-frame img,
+.sample-card img,
+.gen-card-img-wrap img {
+  cursor: zoom-in;
+}

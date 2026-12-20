@@ -260,6 +260,7 @@ def compute_sha256(path: Path, cancel_event: Optional[threading.Event] = None) -
 DOWNLOAD_CHUNK_BYTES = 4 * 1024 * 1024
 SHA256_CHUNK_BYTES = 8 * 1024 * 1024
 PARALLEL_CONNECTIONS = 8
+ARIA2_CONNECTIONS = 16
 PARALLEL_MIN_BYTES = 8 * 1024 * 1024
 PARALLEL_MIN_SEGMENT_BYTES = 1 * 1024 * 1024
 PARALLEL_STATE_SUFFIX = ".plinth-ranges.json"
@@ -312,8 +313,8 @@ def build_aria2_command(
     """
     cmd = [
         aria2_bin,
-        "-x", str(PARALLEL_CONNECTIONS),
-        "-s", str(PARALLEL_CONNECTIONS),
+        "-x", str(ARIA2_CONNECTIONS),
+        "-s", str(ARIA2_CONNECTIONS),
         "-k", "4M",
         "--continue=true",
         "--file-allocation=none",
@@ -602,6 +603,8 @@ class ModelManager:
             "percent": 0.0,
             "speed_mbps": 0.0,
             "eta_seconds": None,
+            "download_engine": "",
+            "fallback_reason": "",
             "needs_api_key": False,
             "sha256": "",
             "error": None,
@@ -906,6 +909,7 @@ class ModelManager:
                         last_report = t_start
                         checked_magic = is_partial
 
+                        self._update_job(job_id, download_engine="single_stream")
                         with part_path.open(open_mode) as fh:
                             for chunk in resp.iter_bytes(chunk_size=DOWNLOAD_CHUNK_BYTES):
                                 if cancel_ev.is_set():
@@ -1534,33 +1538,43 @@ class ModelManager:
         resume_state: Optional[dict[str, Any]],
         aria2_resume: bool,
     ) -> bool:
-        """Try aria2c then 8-thread Range download. Returns True if the .part is complete."""
+        """Try aria2c (16x) then 8-thread Range download. Returns True if the .part is complete."""
         aria2_bin = self._aria2_available()
+        fallback_reason = ""
         if aria2_bin and resume_state is None and (prefix_bytes == 0 or aria2_resume):
             try:
+                self._update_job(job_id, download_engine="aria2c", fallback_reason="")
                 self._download_with_aria2(
                     job_id, aria2_bin, final_url, part_path, dest_dir, total_bytes, cancel_ev
                 )
                 return True
             except (InterruptedError, _AuthRequiredError):
                 raise
-            except Exception:
+            except Exception as exc:
                 if cancel_ev.is_set():
                     raise InterruptedError("Cancelled")
+                fallback_reason = f"aria2c failed ({str(exc)[:160]}); using 8-thread fallback"
+                print(f"[Plinth Download] {fallback_reason}", flush=True)
                 # aria2 left a segmented partial that is unsafe for sequential resume
                 _unlink_quiet(part_path)
                 cleanup_download_sidecars(part_path)
                 prefix_bytes = 0
                 aria2_resume = False
-        elif aria2_resume and not aria2_bin:
-            # Segmented aria2 partial cannot be resumed sequentially
-            _unlink_quiet(part_path)
-            cleanup_download_sidecars(part_path)
-            prefix_bytes = 0
+        else:
+            if not aria2_bin:
+                fallback_reason = "aria2c not installed on pod"
+            elif resume_state is not None:
+                fallback_reason = "resuming 8-thread partial"
+            if aria2_resume and not aria2_bin:
+                # Segmented aria2 partial cannot be resumed sequentially
+                _unlink_quiet(part_path)
+                cleanup_download_sidecars(part_path)
+                prefix_bytes = 0
 
         if cancel_ev.is_set():
             raise InterruptedError("Cancelled")
         try:
+            self._update_job(job_id, download_engine="parallel_8", fallback_reason=fallback_reason)
             self._download_parallel_ranges(
                 job_id,
                 final_url,
@@ -1573,7 +1587,10 @@ class ModelManager:
             return True
         except (InterruptedError, _AuthRequiredError):
             raise
-        except _ParallelUnsupported:
+        except _ParallelUnsupported as exc:
+            reason = f"parallel ranges unsupported ({str(exc)[:120]}); using single stream"
+            print(f"[Plinth Download] {reason}", flush=True)
+            self._update_job(job_id, download_engine="single_stream", fallback_reason=reason)
             _unlink_quiet(part_path)
             cleanup_download_sidecars(part_path)
             return False

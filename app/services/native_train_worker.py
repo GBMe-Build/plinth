@@ -10,9 +10,11 @@ import argparse
 import gc
 import hashlib
 import json
+import logging
 import math
 import os
 import random
+import re
 import signal
 import sys
 import time
@@ -20,7 +22,11 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Optional
 
-# Ensure Plinth native_extras is importable without touching Kohya's pinned packages
+# Ensure Plinth repo root and native_extras are importable without touching Kohya's pinned packages
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 _EXTRAS = os.environ.get("PLINTH_NATIVE_EXTRAS", "/workspace/plinth/native_extras")
 if _EXTRAS and os.path.isdir(_EXTRAS) and _EXTRAS not in sys.path:
     sys.path.insert(0, _EXTRAS)
@@ -119,12 +125,224 @@ def _save_safetensors_atomic(
     part_path.replace(dest_path)
 
 
+
+# ---------------------------------------------------------------------------
+# Phase C2: Goal-Specialized Block Multipliers, Multi-Stage Timelines & Samples
+# ---------------------------------------------------------------------------
+
+_ROUTINE_BLOCK_MULTS: dict[str, dict[str, float]] = {
+    "person": {
+        "BASE": 0.25, "IN00": 0.25, "IN01": 0.25, "IN02": 0.25,
+        "IN03": 0.55, "IN04": 0.55, "IN05": 0.55, "IN06": 0.55,
+        "IN07": 1.00, "IN08": 1.00, "MID": 1.00,
+        "OUT00": 1.00, "OUT01": 1.00,
+        "OUT02": 0.45, "OUT03": 0.45, "OUT04": 0.45, "OUT05": 0.45,
+        "OUT06": 0.50, "OUT07": 0.50, "OUT08": 0.50,
+    },
+    "detail": {
+        "BASE": 0.10, "IN00": 0.10, "IN01": 0.10, "IN02": 0.10,
+        "IN03": 0.10, "IN04": 0.10, "IN05": 0.10, "IN06": 0.10,
+        "IN07": 0.15, "IN08": 0.15, "MID": 0.15,
+        "OUT00": 0.45, "OUT01": 0.45,
+        "OUT02": 0.75, "OUT03": 0.75, "OUT04": 0.75,
+        "OUT05": 1.00, "OUT06": 1.00, "OUT07": 1.00, "OUT08": 1.00,
+    },
+    "pose": {
+        "BASE": 0.85, "IN00": 0.85, "IN01": 0.85, "IN02": 0.85,
+        "IN03": 1.00, "IN04": 1.00, "IN05": 1.00, "IN06": 1.00,
+        "IN07": 0.60, "IN08": 0.60, "MID": 0.60,
+        "OUT00": 0.25, "OUT01": 0.25, "OUT02": 0.25, "OUT03": 0.25,
+        "OUT04": 0.25, "OUT05": 0.25, "OUT06": 0.25, "OUT07": 0.25, "OUT08": 0.25,
+    },
+    "style": {
+        "BASE": 0.20, "IN00": 0.20, "IN01": 0.20, "IN02": 0.20,
+        "IN03": 0.20, "IN04": 0.20, "IN05": 0.20, "IN06": 0.20,
+        "IN07": 0.35, "IN08": 0.35, "MID": 0.35,
+        "OUT00": 0.35, "OUT01": 0.35,
+        "OUT02": 1.00, "OUT03": 1.00, "OUT04": 1.00, "OUT05": 1.00,
+        "OUT06": 1.00, "OUT07": 1.00, "OUT08": 1.00,
+    },
+    "standard": {},
+}
+
+_PERSON_POLISH_BLOCKS = {"OUT01", "OUT06", "OUT07", "OUT08"}
+
+
+def _resolve_epoch_stage(
+    routine: str,
+    epoch: int,
+    total_epochs: int,
+    base_tag_drop: float,
+    base_cap_drop: float,
+    base_shuffle: bool,
+    has_te: bool,
+) -> dict[str, Any]:
+    """Return active stage config for the given epoch & routine."""
+    if routine == "person":
+        s1_end = max(1, int(round(total_epochs * 0.30)))
+        s2_end = max(s1_end, int(round(total_epochs * 0.80)))
+        if epoch <= s1_end:
+            return {
+                "name": "Stage 1 · Identity Anchor",
+                "freeze_te": False,
+                "polish_mult": 1.0,
+                "tag_dropout": max(base_tag_drop, 0.10),
+                "caption_dropout": base_cap_drop,
+                "shuffle_tags": True,
+            }
+        if epoch <= s2_end or total_epochs <= 2:
+            return {
+                "name": "Stage 2 · Likeness & Flexibility (TE Frozen)" if has_te else "Stage 2 · Likeness & Flexibility",
+                "freeze_te": True,
+                "polish_mult": 1.0,
+                "tag_dropout": max(base_tag_drop, 0.20),
+                "caption_dropout": max(base_cap_drop, 0.05),
+                "shuffle_tags": True,
+            }
+        return {
+            "name": "Stage 3 · Detail Polish (TE Frozen)" if has_te else "Stage 3 · Detail Polish",
+            "freeze_te": True,
+            "polish_mult": 1.15,
+            "tag_dropout": max(base_tag_drop, 0.20),
+            "caption_dropout": max(base_cap_drop, 0.05),
+            "shuffle_tags": True,
+        }
+
+    if routine == "detail":
+        if epoch <= 1:
+            return {
+                "name": "Stage 1 · Detail Anchor",
+                "freeze_te": False,
+                "polish_mult": 1.0,
+                "tag_dropout": base_tag_drop,
+                "caption_dropout": base_cap_drop,
+                "shuffle_tags": base_shuffle,
+            }
+        return {
+            "name": "Stage 2 · Fine Texture Polish (TE Frozen)" if has_te else "Stage 2 · Fine Texture Polish",
+            "freeze_te": True,
+            "polish_mult": 1.0,
+            "tag_dropout": base_tag_drop,
+            "caption_dropout": base_cap_drop,
+            "shuffle_tags": base_shuffle,
+        }
+
+    if routine == "pose":
+        return {
+            "name": "Pose & Composition",
+            "freeze_te": False,
+            "polish_mult": 1.0,
+            "tag_dropout": base_tag_drop,
+            "caption_dropout": base_cap_drop,
+            "shuffle_tags": base_shuffle,
+        }
+
+    if routine == "style":
+        half = max(1, total_epochs // 2)
+        if epoch <= half:
+            return {
+                "name": "Stage 1 · Style & Palette",
+                "freeze_te": False,
+                "polish_mult": 1.0,
+                "tag_dropout": base_tag_drop,
+                "caption_dropout": max(base_cap_drop, 0.12),
+                "shuffle_tags": base_shuffle,
+            }
+        return {
+            "name": "Stage 2 · Rendering Lock (TE Frozen)" if has_te else "Stage 2 · Rendering Lock",
+            "freeze_te": True,
+            "polish_mult": 1.0,
+            "tag_dropout": base_tag_drop,
+            "caption_dropout": max(base_cap_drop, 0.12),
+            "shuffle_tags": base_shuffle,
+        }
+
+    return {
+        "name": "Standard Training",
+        "freeze_te": False,
+        "polish_mult": 1.0,
+        "tag_dropout": base_tag_drop,
+        "caption_dropout": base_cap_drop,
+        "shuffle_tags": base_shuffle,
+    }
+
+
+def _parse_sample_prompt(
+    raw: str,
+    default_w: int,
+    default_h: int,
+    default_seed: int,
+) -> dict[str, Any]:
+    """Parse a Kohya-style sample prompt line with optional --n --w --h --s --l --d flags."""
+    text = (raw or "").strip()
+    neg = "score_6, score_5, score_4, worst quality, low quality, blurry, deformed, bad anatomy"
+    w = snap_to_64(default_w, 512, 1536)
+    h = snap_to_64(default_h, 512, 1536)
+    steps = 20
+    cfg_scale = 6.0
+    seed_val = default_seed
+
+    # Extract --n negative prompt (runs up to next --<flag> or end)
+    m_neg = re.search(r"\s--n\s+(.*?)(?=\s--[a-zA-Z]\b|$)", text)
+    if m_neg:
+        neg = m_neg.group(1).strip()
+        text = (text[: m_neg.start()] + text[m_neg.end() :]).strip()
+
+    def _pop_num(flag: str, cur: float, is_int: bool = True) -> float:
+        nonlocal text
+        m = re.search(rf"\s--{flag}\s+(-?\d+(?:\.\d+)?)", text)
+        if not m:
+            return cur
+        val = float(m.group(1))
+        text = (text[: m.start()] + text[m.end() :]).strip()
+        return int(round(val)) if is_int else val
+
+    w = snap_to_64(int(_pop_num("w", w, True)), 512, 1536)
+    h = snap_to_64(int(_pop_num("h", h, True)), 512, 1536)
+    steps = max(8, min(35, int(_pop_num("s", steps, True))))
+    cfg_scale = max(1.0, min(15.0, float(_pop_num("l", cfg_scale, False))))
+    seed_val = int(_pop_num("d", seed_val, True))
+    if seed_val < 0:
+        seed_val = default_seed
+
+    # Remove any other stray --flags
+    text = re.sub(r"\s--[a-zA-Z]+(?:\s+\S+)?", "", text).strip()
+    return {
+        "prompt": text,
+        "negative_prompt": neg,
+        "width": w,
+        "height": h,
+        "steps": steps,
+        "cfg_scale": cfg_scale,
+        "seed": seed_val,
+    }
+
+
 def run_training(cfg: dict[str, Any]) -> int:
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
-    from diffusers import AutoencoderKL, DDPMScheduler, StableDiffusionXLPipeline
+    from diffusers import (
+        AutoencoderKL,
+        DDPMScheduler,
+        EulerAncestralDiscreteScheduler,
+        StableDiffusionXLPipeline,
+    )
     from diffusers.models.attention_processor import AttnProcessor2_0
+
+    # Silence harmless >77 token warnings (we chunk up to 225 tokens cleanly in encode_prompt_batch)
+    logging.getLogger("transformers.tokenization_utils_base").setLevel(logging.ERROR)
+    try:
+        import transformers
+        transformers.utils.logging.set_verbosity_error()
+    except Exception:
+        pass
+
+    try:
+        from app.services.merge_catalog import classify_sdxl_key
+    except Exception:
+        def classify_sdxl_key(_k: str) -> str:  # type: ignore[misc]
+            return "OTHER"
 
     # ------------------------------------------------------------------
     # Graceful Stop Early signal + stop-flag handling
@@ -206,7 +424,21 @@ def run_training(cfg: dict[str, Any]) -> int:
     caption_dropout_rate = float(cfg.get("caption_dropout_rate", 0.05))
     min_snr_gamma = float(cfg.get("min_snr_gamma", 5.0))
     noise_offset = float(cfg.get("noise_offset", 0.0))
-    loss_type = str(cfg.get("loss_type", "mse")).lower()
+    training_goal = str(cfg.get("training_goal") or "person").strip().lower()
+    training_routine = str(cfg.get("training_routine") or "").strip().lower()
+    if training_routine not in _ROUTINE_BLOCK_MULTS:
+        training_routine = training_goal if training_goal in _ROUTINE_BLOCK_MULTS else "standard"
+    raw_loss_type = str(cfg.get("loss_type") or "").strip().lower()
+    loss_type = raw_loss_type if raw_loss_type in ("mse", "huber") else ("huber" if training_routine == "detail" else "mse")
+    if training_routine == "style":
+        noise_offset = max(noise_offset, 0.03)
+    sample_every = max(0, int(cfg.get("sample_every_n_epochs", 1)))
+    raw_sample_prompts = [str(p).strip() for p in (cfg.get("sample_prompts") or []) if str(p).strip()]
+    parsed_samples = [
+        _parse_sample_prompt(p, target_w, target_h, seed + i)
+        for i, p in enumerate(raw_sample_prompts)
+    ]
+    do_samples = sample_every > 0 and len(parsed_samples) > 0
     network_dim = int(cfg.get("network_dim", 32))
     network_alpha = int(cfg.get("network_alpha", 16))
     use_locon = bool(cfg.get("use_locon", False))
@@ -293,7 +525,7 @@ def run_training(cfg: dict[str, Any]) -> int:
 
     vae_fp = _file_fingerprint(vae_path) if vae_path else _file_fingerprint(ckpt_path)
     latent_key = hashlib.sha256(
-        f"latents_v1|{dataset_sha}|{vae_fp}|{target_w}x{target_h}|b={int(enable_bucket)}".encode("utf-8")
+        f"latents_v2|{dataset_sha}|{vae_fp}|{target_w}x{target_h}|b={int(enable_bucket)}".encode("utf-8")
     ).hexdigest()[:20]
     latent_cache_path = cache_root / f"latents_{latent_key}.pt"
 
@@ -342,15 +574,15 @@ def run_training(cfg: dict[str, Any]) -> int:
                             arr = np.asarray(im, dtype=np.float32) / 127.5 - 1.0
                             t = torch.from_numpy(arr).permute(2, 0, 1)
                             batch_tensors.append(t)
-                            meta_chunk.append((idx, oh, ow, top, left, bh, bw))
+                            meta_chunk.append((idx, rh, rw, top, left, bh, bw))
 
                     pixel_batch = torch.stack(batch_tensors, dim=0).to(device=device, dtype=torch.float32)
                     dist = vae.encode(pixel_batch).latent_dist
                     lat_batch = (dist.sample() * scaling_factor).to(dtype=torch.bfloat16).cpu()
-                    for b_i, (idx, oh, ow, top, left, bh_, bw_) in enumerate(meta_chunk):
+                    for b_i, (idx, rh_, rw_, top, left, bh_, bw_) in enumerate(meta_chunk):
                         latents_by_idx[idx] = {
                             "latent": lat_batch[b_i],
-                            "time_ids": torch.tensor([oh, ow, top, left, bh_, bw_], dtype=torch.bfloat16),
+                            "time_ids": torch.tensor([rh_, rw_, top, left, bh_, bw_], dtype=torch.bfloat16),
                             "bucket": (bw_, bh_),
                         }
                     done += len(chunk)
@@ -362,8 +594,15 @@ def run_training(cfg: dict[str, Any]) -> int:
         tmp_cache.replace(latent_cache_path)
         log_line(f"Saved latent cache to {latent_cache_path.name}")
 
-    # Completely unload VAE from GPU VRAM before Epoch 1!
-    del vae
+    # Offload VAE to CPU (0 MB GPU VRAM!) when per-epoch previews are enabled, else free completely
+    vae_scaling_factor = float(getattr(vae.config, "scaling_factor", 0.13025))
+    if do_samples:
+        vae.to(device="cpu")
+        vae.eval()
+        vae.requires_grad_(False)
+    else:
+        del vae
+        vae = None  # type: ignore[assignment]
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -385,7 +624,12 @@ def run_training(cfg: dict[str, Any]) -> int:
             def _encode_one(tok: Any, te: nn.Module, is_te2: bool) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
                 bos = tok.bos_token_id
                 eos = tok.eos_token_id
-                pad = eos if is_te2 else (tok.pad_token_id if tok.pad_token_id is not None else eos)
+                # CRITICAL SDXL/Pony rule: OpenCLIP ViT-bigG (tokenizer_2) MUST pad with 0, NOT eos!
+                # CLIP-L (tokenizer) pads with eos (49407).
+                if is_te2:
+                    pad = 0
+                else:
+                    pad = tok.pad_token_id if tok.pad_token_id is not None else eos
 
                 all_ids = [tok(p, add_special_tokens=False).input_ids for p in prompts]
                 n_chunks = 1
@@ -429,11 +673,12 @@ def run_training(cfg: dict[str, Any]) -> int:
     # so we get full caption regularization AND unload TEs to 0 MB VRAM!
     te_cache: Optional[list[list[tuple[torch.Tensor, torch.Tensor]]]] = None
     uncond_te_cache: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+    sample_te_cache: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
     if not train_te:
         n_variants = 4 if (shuffle_tags or tag_dropout_rate > 0.0) else 1
         te_key = hashlib.sha256(
-            f"te_v1|{dataset_sha}|{_file_fingerprint(ckpt_path)}|cs={clip_skip}|kt={keep_tokens}|"
+            f"te_v2|{dataset_sha}|{_file_fingerprint(ckpt_path)}|cs={clip_skip}|kt={keep_tokens}|"
             f"sh={int(shuffle_tags)}|td={tag_dropout_rate}|nv={n_variants}".encode("utf-8")
         ).hexdigest()[:20]
         te_cache_path = cache_root / f"te_{te_key}.pt"
@@ -481,6 +726,16 @@ def run_training(cfg: dict[str, Any]) -> int:
             torch.save({"variants": te_cache, "uncond": uncond_te_cache}, tmp_te)
             tmp_te.replace(te_cache_path)
             log_line(f"Saved Text-Encoder cache to {te_cache_path.name}")
+
+        # Pre-encode per-epoch sample prompts BEFORE deleting frozen TEs from VRAM!
+        sample_te_cache: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        if do_samples:
+            text_encoder.to(device=device, dtype=torch.bfloat16).eval().requires_grad_(False)
+            text_encoder_2.to(device=device, dtype=torch.bfloat16).eval().requires_grad_(False)
+            for sp in parsed_samples:
+                pos_e, pos_p = encode_prompt_batch([sp["prompt"]], text_encoder, text_encoder_2, no_grad=True)
+                neg_e, neg_p = encode_prompt_batch([sp["negative_prompt"]], text_encoder, text_encoder_2, no_grad=True)
+                sample_te_cache.append((pos_e.cpu(), pos_p.cpu(), neg_e.cpu(), neg_p.cpu()))
 
         # Completely delete frozen text encoders from VRAM before Epoch 1!
         del text_encoder, text_encoder_2
@@ -663,12 +918,44 @@ def run_training(cfg: dict[str, Any]) -> int:
     )
 
     # ------------------------------------------------------------------
-    # 6. Build Optimizer & LR Scheduler (Fused CUDA AdamW default on >=32 GB)
+    # 6. Build Block-Targeted Param Groups, Optimizer & Multi-Stage Scheduler
     # ------------------------------------------------------------------
     opt_choice = str(cfg.get("optimizer") or ("adamw_fused" if vram_total_gb >= 32.0 else "adamw8bit")).lower()
-    param_groups: list[dict[str, Any]] = [{"params": unet_params, "lr": unet_lr}]
-    if te_params and te_lr > 0.0:
-        param_groups.append({"params": te_params, "lr": te_lr})
+    block_mults = _ROUTINE_BLOCK_MULTS.get(training_routine, {})
+
+    # Group UNet LoRA params by (block_mult, is_polish_block) for fast fused CUDA AdamW
+    unet_group_buckets: dict[tuple[float, bool], list[nn.Parameter]] = defaultdict(list)
+    for mod in lora_modules:
+        kname = str(getattr(mod, "kohya_name", ""))
+        if not kname.startswith("lora_unet_"):
+            continue
+        blk = classify_sdxl_key(kname)
+        bmult = float(block_mults.get(blk, 1.0)) if block_mults else 1.0
+        is_polish = (training_routine == "person") and (blk in _PERSON_POLISH_BLOCKS)
+        unet_group_buckets[(round(bmult, 4), is_polish)].extend(
+            [mod.lora_down.weight, mod.lora_up.weight]  # type: ignore[attr-defined]
+        )
+
+    param_groups: list[dict[str, Any]] = []
+    group_kinds: list[str] = []  # "unet" | "unet_polish" | "te"
+    for (bmult, is_polish), plist in sorted(unet_group_buckets.items(), key=lambda kv: (-kv[0][0], kv[0][1])):
+        if not plist:
+            continue
+        param_groups.append({"params": plist, "lr": unet_lr * bmult})
+        group_kinds.append("unet_polish" if is_polish else "unet")
+
+    effective_te_lr = te_lr
+    if training_routine == "person" and te_params and te_lr > 0.0:
+        effective_te_lr = min(te_lr, unet_lr * 0.25)
+
+    if te_params and effective_te_lr > 0.0:
+        param_groups.append({"params": te_params, "lr": effective_te_lr})
+        group_kinds.append("te")
+
+    log_line(
+        f"Training routine: {training_routine} ({len(param_groups)} param group(s), "
+        f"loss={loss_type}, noise_offset={noise_offset}, te_lr={effective_te_lr:.2e})"
+    )
 
     def _build_optimizer(name: str) -> torch.optim.Optimizer:
         if name == "prodigy":
@@ -722,7 +1009,16 @@ def run_training(cfg: dict[str, Any]) -> int:
     total_steps = max(1, steps_per_epoch * epochs)
     warmup_steps = int(round(total_steps * (warmup_pct / 100.0)))
 
-    def _lr_lambda(current_step: int) -> float:
+    stage_state: dict[str, Any] = {
+        "name": "Training",
+        "freeze_te": False,
+        "polish_mult": 1.0,
+        "tag_dropout": tag_dropout_rate,
+        "caption_dropout": caption_dropout_rate,
+        "shuffle_tags": shuffle_tags,
+    }
+
+    def _base_lr_factor(current_step: int) -> float:
         if warmup_steps > 0 and current_step < warmup_steps:
             return float(current_step + 1) / float(max(1, warmup_steps))
         if lr_scheduler_name == "constant_with_warmup":
@@ -734,7 +1030,16 @@ def run_training(cfg: dict[str, Any]) -> int:
             return max(0.05, 0.5 * (1.0 + math.cos(math.pi * ((progress * cycles) % 1.0))))
         return max(0.05, 0.5 * (1.0 + math.cos(math.pi * progress)))
 
-    lr_scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
+    lr_lambdas = []
+    for gkind in group_kinds:
+        if gkind == "te":
+            lr_lambdas.append(lambda step: 0.0 if stage_state["freeze_te"] else _base_lr_factor(step))
+        elif gkind == "unet_polish":
+            lr_lambdas.append(lambda step: _base_lr_factor(step) * float(stage_state["polish_mult"]))
+        else:
+            lr_lambdas.append(_base_lr_factor)
+
+    lr_scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambdas)
 
     # ------------------------------------------------------------------
     # Optional Resume from Checkpoint
@@ -809,6 +1114,118 @@ def run_training(cfg: dict[str, Any]) -> int:
         )
         tmp_path.replace(state_path)
 
+    def render_epoch_samples(epoch_num: int) -> None:
+        if not do_samples or vae is None:
+            return
+        import numpy as np
+
+        sample_dir = output_dir / "sample"
+        sample_dir.mkdir(parents=True, exist_ok=True)
+        log_line(f"Rendering {len(parsed_samples)} per-epoch preview(s) for epoch {epoch_num}...")
+
+        was_unet_training = unet.training
+        unet.eval()
+        if text_encoder is not None:
+            text_encoder.eval()
+        if text_encoder_2 is not None:
+            text_encoder_2.eval()
+
+        vae_dtype = torch.float32 if vram_total_gb >= 16.0 else torch.bfloat16
+        try:
+            eval_sched = EulerAncestralDiscreteScheduler.from_config(noise_scheduler.config)
+            vae.to(device=device, dtype=vae_dtype)
+            vae.eval()
+
+            with torch.inference_mode():
+                for p_idx, sp in enumerate(parsed_samples):
+                    if should_stop():
+                        break
+                    sw, sh = int(sp["width"]), int(sp["height"])
+                    s_steps = int(sp["steps"])
+                    s_cfg = float(sp["cfg_scale"])
+                    s_seed = int(sp["seed"])
+
+                    if sample_te_cache and p_idx < len(sample_te_cache):
+                        pos_e, pos_p, neg_e, neg_p = sample_te_cache[p_idx]
+                        pos_e = pos_e.to(device=device, dtype=torch.bfloat16)
+                        pos_p = pos_p.to(device=device, dtype=torch.bfloat16)
+                        neg_e = neg_e.to(device=device, dtype=torch.bfloat16)
+                        neg_p = neg_p.to(device=device, dtype=torch.bfloat16)
+                    elif text_encoder is not None and text_encoder_2 is not None:
+                        pos_e, pos_p = encode_prompt_batch([sp["prompt"]], text_encoder, text_encoder_2, no_grad=True)
+                        neg_e, neg_p = encode_prompt_batch([sp["negative_prompt"]], text_encoder, text_encoder_2, no_grad=True)
+                        pos_e, pos_p = pos_e.to(torch.bfloat16), pos_p.to(torch.bfloat16)
+                        neg_e, neg_p = neg_e.to(torch.bfloat16), neg_p.to(torch.bfloat16)
+                    else:
+                        continue
+
+                    # Pad pos/neg prompt_embeds to same sequence length if needed
+                    if pos_e.shape[1] != neg_e.shape[1]:
+                        mseq = max(pos_e.shape[1], neg_e.shape[1])
+                        if pos_e.shape[1] < mseq:
+                            pos_e = F.pad(pos_e, (0, 0, 0, mseq - pos_e.shape[1]))
+                        if neg_e.shape[1] < mseq:
+                            neg_e = F.pad(neg_e, (0, 0, 0, mseq - neg_e.shape[1]))
+
+                    cond_embeds = torch.cat([neg_e, pos_e], dim=0)
+                    cond_pooled = torch.cat([neg_p, pos_p], dim=0)
+                    t_ids = torch.tensor([[sh, sw, 0, 0, sh, sw]], device=device, dtype=torch.bfloat16)
+                    cond_time_ids = torch.cat([t_ids, t_ids], dim=0)
+
+                    eval_sched.set_timesteps(s_steps, device=device)
+                    gen = torch.Generator(device=device).manual_seed(s_seed)
+                    lat = torch.randn(
+                        (1, unet.config.in_channels, sh // 8, sw // 8),
+                        generator=gen,
+                        device=device,
+                        dtype=torch.bfloat16,
+                    )
+                    lat = lat * eval_sched.init_noise_sigma
+
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        for t in eval_sched.timesteps:
+                            lat_in = eval_sched.scale_model_input(torch.cat([lat, lat], dim=0), t)
+                            noise_pred = unet(
+                                lat_in,
+                                t,
+                                encoder_hidden_states=cond_embeds,
+                                added_cond_kwargs={"text_embeds": cond_pooled, "time_ids": cond_time_ids},
+                            ).sample
+                            pred_uncond, pred_text = noise_pred.chunk(2)
+                            pred = pred_uncond + s_cfg * (pred_text - pred_uncond)
+                            lat = eval_sched.step(pred, t, lat).prev_sample
+
+                    dec = vae.decode((lat.to(vae_dtype) / vae_scaling_factor)).sample
+                    img_t = ((dec[0].float() / 2.0 + 0.5).clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
+                    arr = img_t.permute(1, 2, 0).cpu().numpy()
+                    out_name = f"{slug}_e{epoch_num:02d}_p{p_idx:02d}.png"
+                    out_path = sample_dir / out_name
+                    tmp_png = sample_dir / f".{out_name}.part"
+                    Image.fromarray(arr, mode="RGB").save(tmp_png, format="PNG")
+                    tmp_png.replace(out_path)
+                    emit_event(
+                        {
+                            "event": "sample_saved",
+                            "epoch": epoch_num,
+                            "filename": out_name,
+                            "prompt_index": p_idx,
+                        }
+                    )
+        except Exception as exc:
+            log_line(f"Per-epoch preview warning (non-fatal): {exc}")
+        finally:
+            try:
+                vae.to(device="cpu")
+            except Exception:
+                pass
+            torch.cuda.empty_cache()
+            if was_unet_training:
+                unet.train()
+            if text_encoder is not None and not stage_state["freeze_te"]:
+                text_encoder.train()
+            if text_encoder_2 is not None and not stage_state["freeze_te"]:
+                text_encoder_2.train()
+
     # ------------------------------------------------------------------
     # 7. High-Speed Training Loop (Zero Per-Step GPU Sync Stalls!)
     # ------------------------------------------------------------------
@@ -838,7 +1255,49 @@ def run_training(cfg: dict[str, Any]) -> int:
     )
 
     stopped_early = False
+    last_stage_name = ""
+    te_currently_frozen = not (train_te and bool(te_params))
+
     for epoch in range(start_epoch, epochs + 1):
+        ep_stage = _resolve_epoch_stage(
+            routine=training_routine,
+            epoch=epoch,
+            total_epochs=epochs,
+            base_tag_drop=tag_dropout_rate,
+            base_cap_drop=caption_dropout_rate,
+            base_shuffle=shuffle_tags,
+            has_te=bool(te_params),
+        )
+        stage_state.update(ep_stage)
+
+        # Apply TE freeze transition cleanly (zero TE backward pass = faster it/s!)
+        want_te_frozen = bool(ep_stage["freeze_te"]) or not bool(te_params)
+        if want_te_frozen != te_currently_frozen:
+            te_currently_frozen = want_te_frozen
+            for p in te_params:
+                p.requires_grad_(not te_currently_frozen)
+                if te_currently_frozen:
+                    p.grad = None
+            if text_encoder is not None:
+                text_encoder.eval() if te_currently_frozen else text_encoder.train()
+            if text_encoder_2 is not None:
+                text_encoder_2.eval() if te_currently_frozen else text_encoder_2.train()
+
+        active_trainable_params = unet_params if te_currently_frozen else all_trainable_params
+
+        if ep_stage["name"] != last_stage_name:
+            last_stage_name = ep_stage["name"]
+            log_line(
+                f"Epoch {epoch}/{epochs} -> {last_stage_name} "
+                f"(te_frozen={te_currently_frozen}, tag_drop={ep_stage['tag_dropout']:.2f}, "
+                f"cap_drop={ep_stage['caption_dropout']:.2f}, polish={ep_stage['polish_mult']:.2f}x)"
+            )
+            emit_event({"event": "stage", "epoch": epoch, "stage": last_stage_name, "te_frozen": te_currently_frozen})
+
+        cur_cap_drop = float(ep_stage["caption_dropout"])
+        cur_tag_drop = float(ep_stage["tag_dropout"])
+        cur_shuffle = bool(ep_stage["shuffle_tags"])
+
         batches = build_epoch_batches(epoch)
         for batch_idxs in batches:
             if should_stop():
@@ -861,7 +1320,7 @@ def run_training(cfg: dict[str, Any]) -> int:
                 pe_list = []
                 po_list = []
                 for idx in batch_idxs:
-                    if caption_dropout_rate > 0.0 and cap_rng.random() < caption_dropout_rate:
+                    if cur_cap_drop > 0.0 and cap_rng.random() < cur_cap_drop:
                         pe, po = uncond_te_cache
                     else:
                         vlist = te_cache[idx]
@@ -881,20 +1340,20 @@ def run_training(cfg: dict[str, Any]) -> int:
                     prompt_embeds = prompt_embeds.to(device, non_blocking=True)
                     pooled_embeds = pooled_embeds.to(device, non_blocking=True)
             else:
-                # Live TE training forward pass
+                # Live TE forward pass (switches to no_grad=True automatically when Stage 2+ freezes TE!)
                 prompts = [
                     augment_caption(
                         raw_items[i]["caption"],
                         keep_tokens=keep_tokens,
-                        shuffle_tags=shuffle_tags,
-                        tag_dropout_rate=tag_dropout_rate,
-                        caption_dropout_rate=caption_dropout_rate,
+                        shuffle_tags=cur_shuffle,
+                        tag_dropout_rate=cur_tag_drop,
+                        caption_dropout_rate=cur_cap_drop,
                         rng=cap_rng,
                     )
                     for i in batch_idxs
                 ]
                 prompt_embeds, pooled_embeds = encode_prompt_batch(
-                    prompts, text_encoder, text_encoder_2, no_grad=False  # type: ignore[arg-type]
+                    prompts, text_encoder, text_encoder_2, no_grad=te_currently_frozen  # type: ignore[arg-type]
                 )
 
             # Sample noise & timesteps directly on GPU
@@ -903,7 +1362,22 @@ def run_training(cfg: dict[str, Any]) -> int:
                 noise = noise + noise_offset * torch.randn(
                     (bsz, latents.shape[1], 1, 1), device=device, dtype=latents.dtype
                 )
-            timesteps = torch.randint(0, num_train_timesteps, (bsz,), device=device, dtype=torch.long)
+            if training_routine == "detail":
+                # 80% low/mid noise [0, 550] for fine skin/eye texture, 20% full range for stability
+                hi_detail = min(550, num_train_timesteps)
+                t_biased = torch.randint(0, hi_detail, (bsz,), device=device, dtype=torch.long)
+                t_full = torch.randint(0, num_train_timesteps, (bsz,), device=device, dtype=torch.long)
+                mask = torch.rand((bsz,), device=device) < 0.80
+                timesteps = torch.where(mask, t_biased, t_full)
+            elif training_routine == "pose":
+                # 80% mid/high noise [350, 999] for pose & composition structure, 20% full range
+                lo_pose = min(350, max(0, num_train_timesteps - 1))
+                t_biased = torch.randint(lo_pose, num_train_timesteps, (bsz,), device=device, dtype=torch.long)
+                t_full = torch.randint(0, num_train_timesteps, (bsz,), device=device, dtype=torch.long)
+                mask = torch.rand((bsz,), device=device) < 0.80
+                timesteps = torch.where(mask, t_biased, t_full)
+            else:
+                timesteps = torch.randint(0, num_train_timesteps, (bsz,), device=device, dtype=torch.long)
 
             # Fast GPU-only add_noise using precomputed alphas_cumprod
             alpha_t = alphas_cumprod[timesteps].view(bsz, 1, 1, 1)
@@ -948,7 +1422,7 @@ def run_training(cfg: dict[str, Any]) -> int:
                 loss = per_sample.mean()
 
             loss.backward()
-            grad_norm_t = torch.nn.utils.clip_grad_norm_(all_trainable_params, max_norm=1.0)
+            grad_norm_t = torch.nn.utils.clip_grad_norm_(active_trainable_params, max_norm=1.0)
             optimizer.step()
             lr_scheduler.step()
 
@@ -984,12 +1458,12 @@ def run_training(cfg: dict[str, Any]) -> int:
                         "total_steps": total_steps,
                         "epoch": epoch,
                         "total_epochs": epochs,
-                        "stage": "Training",
+                        "stage": stage_state["name"],
                         "loss": round(avg_loss, 5),
                         "ema_loss": round(ema_loss, 5),
                         "grad_norm": round(grad_norm, 4),
                         "unet_lr": cur_lrs[0] if cur_lrs else unet_lr,
-                        "te_lr": cur_lrs[1] if len(cur_lrs) > 1 else 0.0,
+                        "te_lr": cur_lrs[-1] if (group_kinds and group_kinds[-1] == "te" and len(cur_lrs) == len(group_kinds)) else 0.0,
                         "vram_gb": round(vram_gb, 2),
                         "step_ms": round(step_ms, 1),
                         "steps_per_sec": round(steps_per_sec, 2),
@@ -1015,6 +1489,9 @@ def run_training(cfg: dict[str, Any]) -> int:
                     "size_mb": size_mb,
                 }
             )
+
+        if do_samples and (epoch % sample_every == 0 or epoch == epochs):
+            render_epoch_samples(epoch)
 
     if stopped_early:
         partial_name = f"{slug}-step{global_step:05d}.safetensors"

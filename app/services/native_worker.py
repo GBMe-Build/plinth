@@ -185,13 +185,17 @@ def _latent_to_preview_b64(latents: Any, arch: str = "sdxl") -> Optional[str]:
         rgb = np.einsum("chw,cd->hwc", lat, factors) + bias
         rgb = np.clip((rgb + 1.0) * 127.5, 0, 255).astype(np.uint8)
         img = Image.fromarray(rgb, mode="RGB")
-        # Scale up to ~256px max dimension for crisp preview
-        img.thumbnail((256, 256), Image.Resampling.BILINEAR)
-        if max(img.size) < 160:
-            scale = 192 / max(1, max(img.size))
-            img = img.resize((int(img.width * scale), int(img.height * scale)), Image.Resampling.BILINEAR)
+        # Scale to ~384px max dimension for crisp live preview in the main output box
+        max_dim = max(1, max(img.size))
+        target_dim = 384
+        if max_dim != target_dim:
+            scale = target_dim / max_dim
+            img = img.resize(
+                (max(1, int(round(img.width * scale))), max(1, int(round(img.height * scale)))),
+                Image.Resampling.BILINEAR,
+            )
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=68)
+        img.save(buf, format="JPEG", quality=72)
         return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
     except Exception:
         return None
@@ -427,25 +431,56 @@ class NativeWorker:
         except OSError:
             pass
 
+    @staticmethod
+    def _release_cuda_memory(full: bool = False) -> None:
+        if full:
+            gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                if full:
+                    torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                if full:
+                    torch.cuda.ipc_collect()
+        except Exception:
+            pass
+
     def _unload(self) -> None:
-        self.pipe = None
-        self.img2img_pipe = None
+        # Explicitly detach any loaded LoRA / PEFT adapters before dropping pipeline refs
+        if self.pipe is not None and self.loaded_loras:
+            try:
+                if hasattr(self.pipe, "delete_adapters"):
+                    self.pipe.delete_adapters(list(self.loaded_loras.keys()))
+            except Exception:
+                pass
+            try:
+                self.pipe.unload_lora_weights()
+            except Exception:
+                pass
+        # Break any shared component / scheduler / compel references
+        if self.compel_instance is not None:
+            self.compel_instance = None
+        self.compel_cache_key = None
+        if self.img2img_pipe is not None:
+            try:
+                self.img2img_pipe.components.clear()
+            except Exception:
+                pass
+            self.img2img_pipe = None
+        if self.pipe is not None:
+            try:
+                self.pipe.components.clear()
+            except Exception:
+                pass
+            self.pipe = None
         self.loaded_checkpoint = None
         self.loaded_vae = None
         self.loaded_modules = []
         self.loaded_loras = {}
         self.active_lora_signature = ""
-        self.compel_cache_key = None
-        self.compel_instance = None
-        gc.collect()
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-                torch.cuda.ipc_collect()
-        except Exception:
-            pass
+        self._release_cuda_memory(full=True)
 
     def _ensure_loaded(
         self,
@@ -576,25 +611,30 @@ class NativeWorker:
         if sig == self.active_lora_signature:
             return
 
+        def _clear_active_loras() -> None:
+            if not self.loaded_loras:
+                return
+            try:
+                if hasattr(self.pipe, "delete_adapters"):
+                    self.pipe.delete_adapters(list(self.loaded_loras.keys()))
+            except Exception:
+                pass
+            try:
+                self.pipe.unload_lora_weights()
+            except Exception:
+                pass
+            self.loaded_loras = {}
+            self._release_cuda_memory(full=True)
+
         if not resolved:
-            if self.loaded_loras:
-                try:
-                    self.pipe.unload_lora_weights()
-                except Exception:
-                    pass
-                self.loaded_loras = {}
+            _clear_active_loras()
             self.active_lora_signature = sig
             return
 
         # Check if same files are already loaded and only weights changed (instant set_adapters!)
         desired_paths = {a: p for a, p, _ in resolved}
         if desired_paths != self.loaded_loras:
-            if self.loaded_loras:
-                try:
-                    self.pipe.unload_lora_weights()
-                except Exception:
-                    pass
-                self.loaded_loras = {}
+            _clear_active_loras()
             for adapter_name, fpath, _ in resolved:
                 self.pipe.load_lora_weights(
                     str(Path(fpath).parent),
@@ -602,6 +642,7 @@ class NativeWorker:
                     adapter_name=adapter_name,
                 )
                 self.loaded_loras[adapter_name] = fpath
+            self._release_cuda_memory(full=False)
 
         names = [a for a, _, _ in resolved]
         weights = [w for _, _, w in resolved]
@@ -631,30 +672,33 @@ class NativeWorker:
                     )
                 self.compel_cache_key = cache_key
 
+            import torch
+
             pos_c = to_compel_prompt(prompt)
             neg_c = to_compel_prompt(negative_prompt) if negative_prompt else ""
-            if self.arch == "sdxl":
-                pos_embeds, pos_pooled = self.compel_instance(pos_c)
-                neg_embeds, neg_pooled = self.compel_instance(neg_c)
-                pos_embeds, neg_embeds = self.compel_instance.pad_conditioning_tensors_to_same_length(
-                    [pos_embeds, neg_embeds]
-                )
-                return {
-                    "prompt_embeds": pos_embeds,
-                    "pooled_prompt_embeds": pos_pooled,
-                    "negative_prompt_embeds": neg_embeds,
-                    "negative_pooled_prompt_embeds": neg_pooled,
-                }
-            else:
-                pos_embeds = self.compel_instance(pos_c)
-                neg_embeds = self.compel_instance(neg_c)
-                pos_embeds, neg_embeds = self.compel_instance.pad_conditioning_tensors_to_same_length(
-                    [pos_embeds, neg_embeds]
-                )
-                return {
-                    "prompt_embeds": pos_embeds,
-                    "negative_prompt_embeds": neg_embeds,
-                }
+            with torch.inference_mode():
+                if self.arch == "sdxl":
+                    pos_embeds, pos_pooled = self.compel_instance(pos_c)
+                    neg_embeds, neg_pooled = self.compel_instance(neg_c)
+                    pos_embeds, neg_embeds = self.compel_instance.pad_conditioning_tensors_to_same_length(
+                        [pos_embeds, neg_embeds]
+                    )
+                    return {
+                        "prompt_embeds": pos_embeds.detach(),
+                        "pooled_prompt_embeds": pos_pooled.detach(),
+                        "negative_prompt_embeds": neg_embeds.detach(),
+                        "negative_pooled_prompt_embeds": neg_pooled.detach(),
+                    }
+                else:
+                    pos_embeds = self.compel_instance(pos_c)
+                    neg_embeds = self.compel_instance(neg_c)
+                    pos_embeds, neg_embeds = self.compel_instance.pad_conditioning_tensors_to_same_length(
+                        [pos_embeds, neg_embeds]
+                    )
+                    return {
+                        "prompt_embeds": pos_embeds.detach(),
+                        "negative_prompt_embeds": neg_embeds.detach(),
+                    }
         except Exception:
             # Built-in fallback: strip weight syntax cleanly into chunked prompt string + pass clip_skip
             chunks = parse_weighted_prompt(prompt)
@@ -673,7 +717,7 @@ class NativeWorker:
             step_num = step_index + 1
             pct = min(99.0, base_pct + (step_num / max(1, total_steps)) * span_pct)
             preview = None
-            if step_num == 1 or step_num % 4 == 0 or step_num == total_steps:
+            if step_num == 1 or step_num % 2 == 0 or step_num == total_steps:
                 latents = callback_kwargs.get("latents")
                 if latents is not None:
                     preview = _latent_to_preview_b64(latents, self.arch)
@@ -729,6 +773,7 @@ class NativeWorker:
                 "guidance_scale": float(cfg_scale),
                 "generator": gen,
                 "callback_on_step_end": cb,
+                "callback_on_step_end_tensor_inputs": ["latents"],
             }
             if self.arch == "sdxl":
                 kwargs["original_size"] = (crop_size, crop_size)
@@ -785,136 +830,151 @@ class NativeWorker:
         face_padding = int(req.get("face_padding", 48))
         face_max_faces = int(req.get("face_max_faces", 3))
 
-        cond_kwargs = self._encode_prompts(clean_prompt, req.get("negative_prompt", ""), clip_skip)
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        upscaler_dirs = [Path(p) for p in (req.get("upscaler_dirs") or [])]
-        use_latent_hr = enable_hr and is_latent_upscaler(hr_upscaler)
+        cond_kwargs: dict[str, Any] = {}
+        base_out: Any = None
+        hr_input: Any = None
+        try:
+            cond_kwargs = self._encode_prompts(clean_prompt, req.get("negative_prompt", ""), clip_skip)
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            upscaler_dirs = [Path(p) for p in (req.get("upscaler_dirs") or [])]
+            use_latent_hr = enable_hr and is_latent_upscaler(hr_upscaler)
 
-        images_b64: list[str] = []
-        all_seeds: list[int] = []
-        infotexts: list[str] = []
-        notes: list[str] = []
+            images_b64: list[str] = []
+            all_seeds: list[int] = []
+            infotexts: list[str] = []
+            notes: list[str] = []
 
-        for idx in range(n_iter):
-            if self._is_cancelled():
-                raise GenerationCancelled("Generation cancelled by user.")
-            used_seed = base_seed + idx
-            all_seeds.append(used_seed)
-            gen = torch.Generator(device=device).manual_seed(used_seed)
-
-            base_span = 55.0 if enable_hr else (80.0 if enable_fd else 95.0)
-            cb = self._make_step_callback(steps, "base", 5.0, base_span)
-            pipe_kwargs: dict[str, Any] = {
-                **cond_kwargs,
-                "width": width,
-                "height": height,
-                "num_inference_steps": steps,
-                "guidance_scale": cfg_scale,
-                "generator": gen,
-                "callback_on_step_end": cb,
-            }
-            if self.arch == "sdxl":
-                pipe_kwargs["original_size"] = (width, height)
-                pipe_kwargs["target_size"] = (width, height)
-                pipe_kwargs["crops_coords_top_left"] = (0, 0)
-            if use_latent_hr:
-                pipe_kwargs["output_type"] = "latent"
-
-            with torch.inference_mode():
-                base_out = self.pipe(**pipe_kwargs).images
-
-            final_w, final_h = width, height
-            if enable_hr:
+            for idx in range(n_iter):
                 if self._is_cancelled():
                     raise GenerationCancelled("Generation cancelled by user.")
-                target_w = round_to_8(width * hr_scale)
-                target_h = round_to_8(height * hr_scale)
-                final_w, final_h = target_w, target_h
-                if use_latent_hr:
-                    import torch.nn.functional as F
+                used_seed = base_seed + idx
+                all_seeds.append(used_seed)
+                gen = torch.Generator(device=device).manual_seed(used_seed)
 
-                    lat_h = max(8, target_h // 8)
-                    lat_w = max(8, target_w // 8)
-                    if "nearest" in hr_upscaler.lower():
-                        hr_input = F.interpolate(base_out, size=(lat_h, lat_w), mode="nearest")
-                    else:
-                        hr_input = F.interpolate(base_out, size=(lat_h, lat_w), mode="bicubic", antialias=True)
-                else:
-                    hr_input = _upscale_image(base_out[0], hr_upscaler, target_w, target_h, upscaler_dirs)
-
-                gen_hr = torch.Generator(device=device).manual_seed(used_seed)
-                hr_cb = self._make_step_callback(hr_actual_steps, "hires", 60.0, 25.0 if enable_fd else 38.0)
-                hr_kwargs: dict[str, Any] = {
+                base_span = 55.0 if enable_hr else (80.0 if enable_fd else 95.0)
+                cb = self._make_step_callback(steps, "base", 5.0, base_span)
+                pipe_kwargs: dict[str, Any] = {
                     **cond_kwargs,
-                    "image": hr_input,
-                    "strength": denoising,
-                    "num_inference_steps": hr_diff_steps,
-                    "guidance_scale": hr_cfg,
-                    "generator": gen_hr,
-                    "callback_on_step_end": hr_cb,
+                    "width": width,
+                    "height": height,
+                    "num_inference_steps": steps,
+                    "guidance_scale": cfg_scale,
+                    "generator": gen,
+                    "callback_on_step_end": cb,
+                    "callback_on_step_end_tensor_inputs": ["latents"],
                 }
                 if self.arch == "sdxl":
-                    hr_kwargs["original_size"] = (target_w, target_h)
-                    hr_kwargs["target_size"] = (target_w, target_h)
-                    hr_kwargs["crops_coords_top_left"] = (0, 0)
-                with torch.inference_mode():
-                    img = self.img2img_pipe(**hr_kwargs).images[0]
-            else:
-                img = base_out[0]
+                    pipe_kwargs["original_size"] = (width, height)
+                    pipe_kwargs["target_size"] = (width, height)
+                    pipe_kwargs["crops_coords_top_left"] = (0, 0)
+                if use_latent_hr:
+                    pipe_kwargs["output_type"] = "latent"
 
-            if enable_fd:
-                img, fd_note = self._run_face_detailer(
-                    img,
-                    cond_kwargs=cond_kwargs,
-                    seed=used_seed,
+                with torch.inference_mode():
+                    base_out = self.pipe(**pipe_kwargs).images
+
+                final_w, final_h = width, height
+                if enable_hr:
+                    if self._is_cancelled():
+                        raise GenerationCancelled("Generation cancelled by user.")
+                    target_w = round_to_8(width * hr_scale)
+                    target_h = round_to_8(height * hr_scale)
+                    final_w, final_h = target_w, target_h
+                    if use_latent_hr:
+                        import torch.nn.functional as F
+
+                        lat_h = max(8, target_h // 8)
+                        lat_w = max(8, target_w // 8)
+                        if "nearest" in hr_upscaler.lower():
+                            hr_input = F.interpolate(base_out, size=(lat_h, lat_w), mode="nearest")
+                        else:
+                            hr_input = F.interpolate(base_out, size=(lat_h, lat_w), mode="bicubic", antialias=True)
+                    else:
+                        hr_input = _upscale_image(base_out[0], hr_upscaler, target_w, target_h, upscaler_dirs)
+
+                    gen_hr = torch.Generator(device=device).manual_seed(used_seed)
+                    hr_cb = self._make_step_callback(hr_actual_steps, "hires", 60.0, 25.0 if enable_fd else 38.0)
+                    hr_kwargs: dict[str, Any] = {
+                        **cond_kwargs,
+                        "image": hr_input,
+                        "strength": denoising,
+                        "num_inference_steps": hr_diff_steps,
+                        "guidance_scale": hr_cfg,
+                        "generator": gen_hr,
+                        "callback_on_step_end": hr_cb,
+                        "callback_on_step_end_tensor_inputs": ["latents"],
+                    }
+                    if self.arch == "sdxl":
+                        hr_kwargs["original_size"] = (target_w, target_h)
+                        hr_kwargs["target_size"] = (target_w, target_h)
+                        hr_kwargs["crops_coords_top_left"] = (0, 0)
+                    with torch.inference_mode():
+                        img = self.img2img_pipe(**hr_kwargs).images[0]
+                    base_out = None
+                    hr_input = None
+                    hr_kwargs.clear()
+                    self._release_cuda_memory(full=False)
+                else:
+                    img = base_out[0]
+
+                if enable_fd:
+                    img, fd_note = self._run_face_detailer(
+                        img,
+                        cond_kwargs=cond_kwargs,
+                        seed=used_seed,
+                        cfg_scale=cfg_scale,
+                        face_denoise=face_denoise,
+                        face_steps=face_steps,
+                        face_padding=face_padding,
+                        face_max_faces=face_max_faces,
+                    )
+                    if fd_note:
+                        notes.append(fd_note)
+
+                params_text = build_a1111_parameters(
+                    prompt=clean_prompt,
+                    negative_prompt=req.get("negative_prompt", ""),
+                    steps=steps,
+                    sampler=sampler_name,
+                    scheduler=scheduler_name,
                     cfg_scale=cfg_scale,
+                    seed=used_seed,
+                    width=final_w,
+                    height=final_h,
+                    model=Path(ckpt_path).stem,
+                    clip_skip=clip_skip,
+                    vae=Path(vae_path).name if vae_path else "",
+                    text_encoders=[Path(m).name for m in module_paths if m != vae_path],
+                    enable_hr=enable_hr,
+                    hr_scale=hr_scale,
+                    hr_steps=hr_steps_raw,
+                    hr_upscaler=hr_upscaler,
+                    hr_cfg=hr_cfg_raw if hr_cfg_raw > 0 else None,
+                    denoising_strength=denoising,
+                    enable_face_detailer=enable_fd,
                     face_denoise=face_denoise,
                     face_steps=face_steps,
-                    face_padding=face_padding,
-                    face_max_faces=face_max_faces,
+                    loras=resolved_loras,
+                    engine="Plinth Native",
                 )
-                if fd_note:
-                    notes.append(fd_note)
+                png_bytes = embed_png_parameters(img, params_text)
+                images_b64.append(base64.b64encode(png_bytes).decode("ascii"))
+                infotexts.append(params_text)
 
-            params_text = build_a1111_parameters(
-                prompt=clean_prompt,
-                negative_prompt=req.get("negative_prompt", ""),
-                steps=steps,
-                sampler=sampler_name,
-                scheduler=scheduler_name,
-                cfg_scale=cfg_scale,
-                seed=used_seed,
-                width=final_w,
-                height=final_h,
-                model=Path(ckpt_path).stem,
-                clip_skip=clip_skip,
-                vae=Path(vae_path).name if vae_path else "",
-                text_encoders=[Path(m).name for m in module_paths if m != vae_path],
-                enable_hr=enable_hr,
-                hr_scale=hr_scale,
-                hr_steps=hr_steps_raw,
-                hr_upscaler=hr_upscaler,
-                hr_cfg=hr_cfg_raw if hr_cfg_raw > 0 else None,
-                denoising_strength=denoising,
-                enable_face_detailer=enable_fd,
-                face_denoise=face_denoise,
-                face_steps=face_steps,
-                loras=resolved_loras,
-                engine="Plinth Native",
-            )
-            png_bytes = embed_png_parameters(img, params_text)
-            images_b64.append(base64.b64encode(png_bytes).decode("ascii"))
-            infotexts.append(params_text)
-
-        return {
-            "images": images_b64,
-            "all_seeds": all_seeds,
-            "seed": all_seeds[0] if all_seeds else base_seed,
-            "infotexts": infotexts,
-            "notes": notes,
-            "checkpoint": Path(ckpt_path).name,
-            "arch": self.arch,
-        }
+            return {
+                "images": images_b64,
+                "all_seeds": all_seeds,
+                "seed": all_seeds[0] if all_seeds else base_seed,
+                "infotexts": infotexts,
+                "notes": notes,
+                "checkpoint": Path(ckpt_path).name,
+                "arch": self.arch,
+            }
+        finally:
+            cond_kwargs.clear()
+            base_out = None
+            hr_input = None
+            self._release_cuda_memory(full=False)
 
     def handle_hires_fix(self, req: dict[str, Any]) -> dict[str, Any]:
         import torch
@@ -961,27 +1021,34 @@ class NativeWorker:
         up_img = _upscale_image(src_img, upscaler, target_w, target_h, upscaler_dirs)
         if self._is_cancelled():
             raise GenerationCancelled("Generation cancelled by user.")
-        cond_kwargs = self._encode_prompts(clean_prompt, req.get("negative_prompt", ""), clip_skip)
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        gen = torch.Generator(device=device).manual_seed(used_seed)
-        cb = self._make_step_callback(hr_actual_steps, "hires", 5.0, 92.0)
+        cond_kwargs: dict[str, Any] = {}
+        hr_kwargs: dict[str, Any] = {}
+        try:
+            cond_kwargs = self._encode_prompts(clean_prompt, req.get("negative_prompt", ""), clip_skip)
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            gen = torch.Generator(device=device).manual_seed(used_seed)
+            cb = self._make_step_callback(hr_actual_steps, "hires", 5.0, 92.0)
 
-        hr_kwargs: dict[str, Any] = {
-            **cond_kwargs,
-            "image": up_img,
-            "strength": denoising,
-            "num_inference_steps": hr_diff_steps,
-            "guidance_scale": hr_cfg,
-            "generator": gen,
-            "callback_on_step_end": cb,
-        }
-        if self.arch == "sdxl":
-            hr_kwargs["original_size"] = (target_w, target_h)
-            hr_kwargs["target_size"] = (target_w, target_h)
-            hr_kwargs["crops_coords_top_left"] = (0, 0)
+            hr_kwargs: dict[str, Any] = {
+                **cond_kwargs,
+                "image": up_img,
+                "strength": denoising,
+                "num_inference_steps": hr_diff_steps,
+                "guidance_scale": hr_cfg,
+                "generator": gen,
+                "callback_on_step_end": cb,
+            }
+            if self.arch == "sdxl":
+                hr_kwargs["original_size"] = (target_w, target_h)
+                hr_kwargs["target_size"] = (target_w, target_h)
+                hr_kwargs["crops_coords_top_left"] = (0, 0)
 
-        with torch.inference_mode():
-            out_img = self.img2img_pipe(**hr_kwargs).images[0]
+            with torch.inference_mode():
+                out_img = self.img2img_pipe(**hr_kwargs).images[0]
+        finally:
+            cond_kwargs.clear()
+            hr_kwargs.clear()
+            self._release_cuda_memory(full=False)
 
         params_text = build_a1111_parameters(
             prompt=clean_prompt,

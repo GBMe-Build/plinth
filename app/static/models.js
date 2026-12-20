@@ -715,7 +715,16 @@
         (job.total_bytes ? " / " + formatBytes(job.total_bytes) : "") +
         " (" + Math.round(Number(job.percent) || 0) + "%)";
       stats.appendChild(dlPart);
-      if (job.speed_mbps > 0 && st === "downloading") {
+      if (job.download_engine) {
+        const engPill = document.createElement("span");
+        const eng = String(job.download_engine);
+        const engLabel = eng === "aria2c" ? "aria2c · 16x" : eng === "parallel_8" ? "8-thread" : "1-stream";
+        const engTone = eng === "aria2c" ? "emerald" : eng === "parallel_8" ? "cobalt" : "amber";
+        engPill.className = "badge " + engTone;
+        engPill.textContent = engLabel + (job.speed_mbps > 0 && st === "downloading" ? " · " + Number(job.speed_mbps).toFixed(1) + " MB/s" : "");
+        if (job.fallback_reason) engPill.title = job.fallback_reason;
+        stats.appendChild(engPill);
+      } else if (job.speed_mbps > 0 && st === "downloading") {
         const sp = document.createElement("span");
         sp.textContent = Number(job.speed_mbps).toFixed(1) + " MB/s";
         stats.appendChild(sp);
