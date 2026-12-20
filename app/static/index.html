@@ -85,8 +85,7 @@
     <section id="view-generate" class="mode-view active">
       <div class="page-head">
         <div>
-          <h1>Generate Studio</h1>
-          <p class="muted">Powered by Plinth Native — test checkpoints, stack LoRAs, apply Hires Fix &amp; Face Detailer, and evaluate epochs side by side.</p>
+          <h1 title="Powered by Plinth Native — test checkpoints, stack LoRAs, apply Hires Fix &amp; Face Detailer, and evaluate epochs side by side.">Generate Studio</h1>
         </div>
         <div class="row-actions gen-engine-controls">
           <span id="nativeStatusBadge" class="badge cobalt">Plinth Native · Ready</span>
@@ -160,7 +159,7 @@
               <div id="genActiveLoras" class="lora-chips-list"></div>
             </div>
 
-            <div class="form-row-2" style="margin-top: 12px;">
+            <div class="form-row-2" style="margin-top: 8px; align-items: end;">
               <label class="field compact">
                 <span>VAE <span class="muted">(Primary)</span></span>
                 <select id="genVaeSelect">
@@ -168,51 +167,46 @@
                   <option value="None">None</option>
                 </select>
               </label>
-              <label class="field compact">
-                <span>CLIP Skip</span>
-                <select id="genClipSkipSelect">
-                  <option value="auto">Auto</option>
-                  <option value="1">1</option>
-                  <option value="2" selected>2</option>
-                </select>
-              </label>
-            </div>
-            <div class="field" style="margin-top: 10px;">
-              <span>VAE / Text Encoder Overrides <span class="muted">(multi-select: VAE, CLIP-L, CLIP-G)</span></span>
-              <div class="lora-picker-row">
-                <select id="genExtraModuleSelect">
-                  <option value="">Attach an external VAE or Text Encoder…</option>
-                </select>
-                <button type="button" class="btn secondary sm" id="genAddModuleBtn">+ Attach</button>
+              <div class="field compact">
+                <details class="collapsible-overrides" id="genOverridesDetails">
+                  <summary>
+                    <span>Overrides <span class="muted">(VAE / TE)</span></span>
+                    <span id="genOverridesCountBadge" class="badge cobalt hidden">0</span>
+                  </summary>
+                  <div class="collapsible-overrides-body">
+                    <div class="lora-picker-row">
+                      <select id="genExtraModuleSelect">
+                        <option value="">Attach external VAE or Text Encoder…</option>
+                      </select>
+                      <button type="button" class="btn secondary sm" id="genAddModuleBtn">+ Attach</button>
+                    </div>
+                    <div id="genActiveModules" class="lora-chips-list"></div>
+                  </div>
+                </details>
               </div>
-              <div id="genActiveModules" class="lora-chips-list"></div>
             </div>
           </div>
 
           <div class="card" id="genPromptCard">
-            <div class="card-head-row">
-              <h2 class="card-title">Prompts</h2>
-              <span class="muted small">Ctrl/Cmd+Enter: Generate · Ctrl/Cmd+↑/↓: Weight ±0.1</span>
-            </div>
-
-            <label class="field" style="margin-top: 8px;">
-              <span>Prompt</span>
-              <textarea id="genPrompt" rows="4" placeholder="Describe your image… Highlight text and press Ctrl/Cmd + ↑ or ↓ to adjust weight."></textarea>
-            </label>
-
-            <label class="field" style="margin-top: 12px;">
-              <span>Negative Prompt</span>
-              <textarea id="genNegPrompt" rows="2" placeholder="lowres, blurry, bad anatomy, watermark…"></textarea>
-            </label>
-
-            <div class="field compact seed-field prompt-seed-row" style="margin-top: 12px;">
-              <label for="genSeed">Seed <span class="muted">(-1 = random each time)</span></label>
-              <div class="seed-input-wrap">
+            <div class="card-head-row prompt-head-row">
+              <h2 class="card-title" title="Ctrl/Cmd+Enter: Generate · Ctrl/Cmd+↑/↓: Weight ±0.1">Prompts</h2>
+              <div class="seed-inline-wrap">
+                <label for="genSeed" class="muted small">Seed</label>
                 <input type="number" id="genSeed" value="-1" step="1" inputmode="numeric" title="Seed (-1 = random each time)" />
                 <button type="button" class="btn ghost sm icon-only seed-btn" id="genRandomSeedBtn" title="Random seed: sets Seed to -1 (new random seed every Generate)" aria-label="Random seed (-1)">🎲</button>
                 <button type="button" class="btn ghost sm icon-only seed-btn" id="genReuseSeedBtn" title="Reuse the seed of the last generated image" aria-label="Reuse last generated seed">♻</button>
               </div>
             </div>
+
+            <label class="field" style="margin-top: 6px;">
+              <span>Prompt</span>
+              <textarea id="genPrompt" rows="3" placeholder="Describe your image… Ctrl/Cmd+Enter to generate, Ctrl/Cmd+↑/↓ for weight ±0.1."></textarea>
+            </label>
+
+            <label class="field" style="margin-top: 8px;">
+              <span>Negative Prompt</span>
+              <textarea id="genNegPrompt" rows="2" placeholder="lowres, blurry, bad anatomy, watermark…"></textarea>
+            </label>
           </div>
 
           <div class="card">
@@ -259,25 +253,28 @@
               </div>
             </div>
 
-            <div class="form-row-3" style="margin-top: 12px;">
+            <div class="form-row-4 gen-sampling-4" style="margin-top: 10px;">
               <label class="field compact">
                 <span>Steps</span>
                 <input type="number" id="genSteps" value="28" min="1" max="150" />
               </label>
               <label class="field compact">
-                <span>CFG Scale</span>
+                <span>CFG</span>
                 <input type="number" id="genCfg" value="6.5" step="0.5" min="1" max="30" />
               </label>
               <label class="field compact">
                 <span>Batch</span>
                 <input type="number" id="genBatchCount" value="1" min="1" max="8" />
               </label>
-            </div>
-
-            <div class="form-row-2" style="margin-top: 10px;">
-              <label class="field compact">
-                <span>Clip Skip <span class="muted">(2 = Pony / SDXL)</span></span>
-                <input type="number" id="genClipSkip" value="2" min="1" max="4" step="1" />
+              <label class="field compact" title="2 = standard SDXL / Pony penultimate layer; Auto matches 2 on SDXL">
+                <span>CLIP Skip</span>
+                <select id="genClipSkip">
+                  <option value="auto">Auto</option>
+                  <option value="1">1</option>
+                  <option value="2" selected>2</option>
+                  <option value="3">3</option>
+                  <option value="4">4</option>
+                </select>
               </label>
             </div>
 
@@ -300,7 +297,7 @@
             </div>
 
             <div id="genHrFields" class="hr-fields">
-              <div class="form-row-2" style="margin-top: 10px;">
+              <div class="form-row-3" style="margin-top: 8px;">
                 <label class="field compact">
                   <span>Upscaler</span>
                   <select id="genHrUpscaler">
@@ -313,23 +310,21 @@
                   </select>
                 </label>
                 <label class="field compact">
-                  <span>Upscale Factor</span>
+                  <span>Scale</span>
                   <input type="number" id="genHrScale" value="2" step="0.1" min="1.0" max="4.0" />
                 </label>
-              </div>
-              <div class="form-row-2" style="margin-top: 8px;">
                 <label class="field compact">
                   <span>Hires Steps</span>
                   <input type="number" id="genHrSteps" value="10" min="0" max="100" />
                 </label>
+              </div>
+              <div class="form-row-2" style="margin-top: 8px;">
                 <label class="field compact">
                   <span>Denoising Strength</span>
                   <input type="number" id="genHrDenoising" value="0.25" step="0.05" min="0.05" max="1.0" />
                 </label>
-              </div>
-              <div class="form-row-2" style="margin-top: 8px;">
                 <label class="field compact">
-                  <span>Hires CFG <span class="muted">(blank = same as CFG)</span></span>
+                  <span>Hires CFG <span class="muted">(blank = base)</span></span>
                   <input type="number" id="genHrCfg" value="3" placeholder="Same as CFG" step="0.5" min="0" max="30" title="CFG scale for the Hires Fix second pass. Leave blank or 0 to use the base CFG Scale." />
                 </label>
               </div>
@@ -502,7 +497,6 @@
             <select id="persGalleryEngineFilter">
               <option value="all">All Engines</option>
               <option value="native">Plinth Native</option>
-              <option value="forge">Legacy Forge</option>
             </select>
           </div>
 
@@ -522,8 +516,7 @@
     <section id="step-1" class="step-panel active">
       <div class="page-head">
         <div>
-          <h1>Project Setup &amp; Base Model</h1>
-          <p class="muted">Configure what you are training, pick your SDXL or Pony checkpoint, and keep your Civitai key strictly in session memory.</p>
+          <h1 title="Configure what you are training, pick your SDXL or Pony checkpoint, and keep your Civitai key strictly in session memory.">Project Setup &amp; Base Model</h1>
         </div>
       </div>
 
@@ -555,44 +548,29 @@
           </div>
 
           <div class="card">
-            <h2 class="card-title">What Are You Training?</h2>
-            <p class="muted small" style="margin-bottom: 14px;">Your Training Goal automatically tailors caption tag stripping, recommended photo counts, and Plinth learning rates.</p>
+            <h2 class="card-title" title="Your Training Goal automatically tailors caption tag stripping, recommended photo counts, and Plinth learning rates.">Training Goal</h2>
 
-            <div class="goal-grid" id="goalGrid">
+            <div class="goal-grid goal-chips-row" id="goalGrid" style="margin-top: 8px;">
               <button type="button" class="goal-card active" data-goal="person">
-                <div class="goal-head">
-                  <strong>Person / Character</strong>
-                  <span class="badge emerald">20–40 photos</span>
-                </div>
-                <p>Strips hair, eye &amp; skin tags so your trigger learns the person's identity across any outfit or scene.</p>
+                <strong>Person</strong>
+                <span class="badge emerald">20–40</span>
               </button>
-
               <button type="button" class="goal-card" data-goal="detail">
-                <div class="goal-head">
-                  <strong>Detail / Feature</strong>
-                  <span class="badge cobalt">30–60 photos</span>
-                </div>
-                <p>Skin pores, eyes, or anatomy. Uses gentler LR + LoCon conv layers so the texture generalizes to anyone.</p>
+                <strong>Detail</strong>
+                <span class="badge cobalt">30–60</span>
               </button>
-
               <button type="button" class="goal-card" data-goal="style">
-                <div class="goal-head">
-                  <strong>Style / Lighting</strong>
-                  <span class="badge slate">40–80+ photos</span>
-                </div>
-                <p>Strips lighting, lens &amp; mood words so your trigger absorbs the visual aesthetic cleanly.</p>
+                <strong>Style</strong>
+                <span class="badge slate">40–80+</span>
               </button>
-
               <button type="button" class="goal-card" data-goal="pose">
-                <div class="goal-head">
-                  <strong>Pose / Concept</strong>
-                  <span class="badge slate">20–40 photos</span>
-                </div>
-                <p>Strips posture &amp; angle terms so your trigger captures the pose across different people.</p>
+                <strong>Pose</strong>
+                <span class="badge slate">20–40</span>
               </button>
             </div>
+            <small class="hint" id="goalSelectedHint">Person / Character (20–40 photos): Strips hair, eye &amp; skin tags so your trigger learns the person's identity across any outfit or scene.</small>
 
-            <label class="field" style="margin-top: 14px;">
+            <label class="field" style="margin-top: 10px;">
               <span>Optional Focus Note <span class="muted">(plain English)</span></span>
               <input type="text" id="focusNote" placeholder="e.g. realistic skin pores and natural window lighting" />
             </label>
@@ -601,54 +579,62 @@
 
         <!-- Right: Session Civitai Key, Base Model, VAE -->
         <div class="stack">
-          <div class="card">
-            <div class="card-head-row">
-              <h2 class="card-title">Session Civitai API Key</h2>
+          <div class="card compact-key-card" title="Held strictly in RAM for this pod session. Never saved to disk, TOML configs, logs, or GitHub.">
+            <div class="inline-form compact-key-row">
+              <span class="card-title" style="white-space:nowrap;">Civitai Key</span>
               <span id="civitaiKeyBadge" class="badge slate">Not set</span>
-            </div>
-            <p class="muted small">Held strictly in RAM for this pod session. Never saved to disk, TOML configs, logs, or GitHub.</p>
-            <div class="inline-form" style="margin-top: 10px;">
-              <input type="password" id="civitaiApiKey" placeholder="Paste Civitai API key for this session" autocomplete="off" />
-              <button type="button" class="btn secondary" id="saveKeyBtn">Use Key</button>
-              <button type="button" class="btn ghost" id="clearKeyBtn">Clear</button>
+              <input type="password" id="civitaiApiKey" placeholder="Session Civitai API key (RAM only)" autocomplete="off" />
+              <button type="button" class="btn secondary sm" id="saveKeyBtn">Use</button>
+              <button type="button" class="btn ghost sm" id="clearKeyBtn">Clear</button>
             </div>
           </div>
 
           <div class="card">
             <div class="card-head-row">
               <h2 class="card-title">Base Model Checkpoint</h2>
-              <span class="badge cobalt">RealTastic Pro v2.0 Default</span>
+              <button type="button" class="btn ghost sm" id="refreshModelsBtn">Refresh Local</button>
             </div>
 
-            <div class="form-row-2" style="margin-top: 10px;">
-              <label class="field">
-                <span>Civitai Version ID</span>
-                <input type="text" id="civitaiVersionId" value="3522815" />
+            <div class="form-row-2" style="margin-top: 6px;">
+              <label class="field compact">
+                <span>Local Checkpoint</span>
+                <select id="localCheckpointSelect"></select>
               </label>
-              <label class="field">
-                <span>Filename</span>
-                <input type="text" id="civitaiFilename" value="RealTastic_Pro_V2.safetensors" />
+              <label class="field compact">
+                <span>Checkpoint Path</span>
+                <input type="text" id="baseModelPath" placeholder="/workspace/models/checkpoints/RealTastic_Pro_V2.safetensors" />
               </label>
             </div>
 
-            <div class="row-actions" style="margin-top: 10px;">
-              <button type="button" class="btn primary" id="downloadCheckpointBtn">Download Base Model</button>
-              <button type="button" class="btn ghost" id="refreshModelsBtn">Refresh Local</button>
-            </div>
+            <details class="collapsible-overrides" id="step1CivitaiDownloadDetails" style="margin-top: 10px;">
+              <summary>
+                <span>Download Base Model from Civitai</span>
+                <span class="badge cobalt">RealTastic Pro v2.0</span>
+              </summary>
+              <div class="collapsible-overrides-body">
+                <div class="form-row-2">
+                  <label class="field compact">
+                    <span>Civitai Version ID</span>
+                    <input type="text" id="civitaiVersionId" value="3522815" />
+                  </label>
+                  <label class="field compact">
+                    <span>Filename</span>
+                    <input type="text" id="civitaiFilename" value="RealTastic_Pro_V2.safetensors" />
+                  </label>
+                </div>
+                <div class="row-actions" style="margin-top: 8px;">
+                  <button type="button" class="btn primary sm" id="downloadCheckpointBtn">Download Base Model</button>
+                </div>
+              </div>
+            </details>
 
-            <div id="checkpointProgressWrap" class="progress-wrap hidden">
+            <div id="checkpointProgressWrap" class="progress-wrap hidden" style="margin-top: 8px;">
               <div class="progress-meta">
                 <span id="checkpointProgressText">Downloading…</span>
                 <span id="checkpointProgressPct">0%</span>
               </div>
               <div class="progress-track"><div class="progress-fill" id="checkpointProgressBar"></div></div>
             </div>
-
-            <label class="field" style="margin-top: 14px;">
-              <span>Active Checkpoint Path <span class="muted">(/workspace/models/checkpoints)</span></span>
-              <select id="localCheckpointSelect"></select>
-              <input type="text" id="baseModelPath" placeholder="/workspace/models/checkpoints/RealTastic_Pro_V2.safetensors" style="margin-top: 6px;" />
-            </label>
           </div>
 
           <div class="card">
@@ -693,8 +679,7 @@
     <section id="step-2" class="step-panel">
       <div class="page-head">
         <div>
-          <h1>Upload &amp; Crop Dataset</h1>
-          <p class="muted">Crop photos to exact SDXL dimensions before JoyCaption runs, so captions only describe what's inside the frame.</p>
+          <h1 title="Crop photos to exact SDXL dimensions before JoyCaption runs, so captions only describe what's inside the frame.">Upload &amp; Crop Dataset</h1>
         </div>
         <div class="row-actions">
           <button type="button" class="btn secondary" id="openPodDatasetsBtn" title="Clone or import a dataset snapshot saved on this pod">Load from Pod</button>
@@ -708,31 +693,36 @@
       </div>
 
       <!-- Tailored Dataset Guide & Live Readiness Meter -->
-      <div class="card guide-card" id="datasetGuideCard">
+      <div class="card guide-card guide-strip" id="datasetGuideCard">
         <div class="guide-top">
-          <div>
-            <div class="guide-label-row">
-              <span class="badge cobalt" id="guideGoalBadge">Person / Character</span>
-              <strong id="readinessHeadline">Upload 20–40 photos for the sweet spot</strong>
+          <div class="guide-label-row">
+            <span class="badge cobalt" id="guideGoalBadge">Person / Character</span>
+            <strong id="readinessHeadline">Upload 20–40 photos for the sweet spot</strong>
+          </div>
+          <div class="guide-strip-right">
+            <div class="meter-box">
+              <div class="meter-meta">
+                <span>Readiness</span>
+                <strong id="photoCountStat">0 photos</strong>
+              </div>
+              <div class="progress-track"><div class="progress-fill emerald" id="readinessMeterBar"></div></div>
             </div>
-            <p class="muted small" id="readinessAdjustment" style="margin-top: 4px;">Add photos below to calculate repeats, steps, and learning rates automatically.</p>
-          </div>
-          <div class="meter-box">
-            <div class="meter-meta">
-              <span>Dataset Readiness</span>
-              <strong id="photoCountStat">0 photos</strong>
-            </div>
-            <div class="progress-track"><div class="progress-fill emerald" id="readinessMeterBar"></div></div>
-          </div>
-        </div>
-        <div class="guide-tradeoffs">
-          <div class="tradeoff">
-            <span class="tradeoff-tag amber">Fewer photos</span>
-            <span id="guideFewerNote"></span>
-          </div>
-          <div class="tradeoff">
-            <span class="tradeoff-tag emerald">More photos</span>
-            <span id="guideMoreNote"></span>
+            <details class="guide-tips-details">
+              <summary class="btn ghost sm">Guide ▾</summary>
+              <div class="guide-tips-body">
+                <p class="muted small" id="readinessAdjustment">Add photos below to calculate repeats, steps, and learning rates automatically.</p>
+                <div class="guide-tradeoffs" style="margin-top: 6px;">
+                  <div class="tradeoff">
+                    <span class="tradeoff-tag amber">Fewer photos</span>
+                    <span id="guideFewerNote"></span>
+                  </div>
+                  <div class="tradeoff">
+                    <span class="tradeoff-tag emerald">More photos</span>
+                    <span id="guideMoreNote"></span>
+                  </div>
+                </div>
+              </div>
+            </details>
           </div>
         </div>
       </div>
@@ -756,16 +746,12 @@
             <button type="button" class="chip" data-w="1024" data-h="1024">1024 × 1024 Square</button>
             <button type="button" class="chip" data-w="1152" data-h="832">1152 × 832 Landscape</button>
           </div>
-          <button type="button" class="btn secondary sm" id="autoMatchOrientationsBtn" title="Match each photo's crop to its natural landscape (1152×832) or portrait (832×1152) orientation">Auto-Match Orientations</button>
-          <span id="snapNotice" class="badge amber hidden">Snapped to multiple of 64</span>
-        </div>
-
-        <div class="crop-options-row">
-          <label class="checkbox-label">
+          <button type="button" class="btn secondary sm" id="autoMatchOrientationsBtn" title="Match each photo's crop to its natural landscape (1152×832) or portrait (832×1152) orientation">Auto-Match</button>
+          <label class="checkbox-label" title="Saves full-resolution cropped images &amp; Dataset ZIP; Plinth handles bucket resizing during training.">
             <input type="checkbox" id="keepFullResToggle" />
-            <span>Keep full resolution (crop to aspect ratio only)</span>
+            <span>Keep full res</span>
           </label>
-          <span class="muted small">Saves full-resolution cropped images &amp; Dataset ZIP; Plinth handles bucket resizing during training.</span>
+          <span id="snapNotice" class="badge amber hidden">Snapped to multiple of 64</span>
         </div>
 
         <div id="applyCropsProgressWrap" class="progress-wrap hidden">
@@ -776,11 +762,11 @@
           <div class="progress-track lg"><div class="progress-fill" id="applyCropsProgressBar"></div></div>
         </div>
 
-        <div id="dropZone" class="dropzone">
+        <div id="dropZone" class="dropzone slim">
           <input type="file" id="photoUploadInput" multiple accept="image/*" hidden />
-          <div class="dropzone-inner">
-            <strong>Drop photos here</strong> or <button type="button" class="link-btn" id="browsePhotosBtn">browse files</button>
-            <span class="muted small">Automatic blur, low-resolution, and near-duplicate checks run on upload.</span>
+          <div class="dropzone-inner slim-row">
+            <span><strong>Drop photos here</strong> or <button type="button" class="link-btn" id="browsePhotosBtn">browse files</button></span>
+            <span class="muted small">Auto blur, low-res &amp; duplicate checks run on upload</span>
           </div>
         </div>
         <div id="photoUploadProgressWrap" class="progress-wrap upload-progress hidden" role="status" aria-live="polite">
@@ -861,54 +847,54 @@
     <section id="step-3" class="step-panel">
       <div class="page-head">
         <div>
-          <h1>Local JoyCaption &amp; Caption Review</h1>
-          <p class="muted">Runs JoyCaption Beta One locally in an isolated GPU subprocess—100% of VRAM is freed automatically before Plinth trains.</p>
+          <h1 title="Runs JoyCaption Beta One locally in an isolated GPU subprocess—100% of VRAM is freed automatically before Plinth trains.">Local JoyCaption &amp; Caption Review</h1>
         </div>
         <div class="row-actions">
           <button type="button" class="btn primary" id="continueToTrainBtn">Continue to Train &amp; Test →</button>
         </div>
       </div>
 
-      <!-- JoyCaption Controls -->
+      <!-- JoyCaption & Bulk Caption Controls -->
       <div class="card">
-        <div class="caption-toolbar">
-          <div class="row-actions">
-            <button type="button" class="btn primary" id="runJoyCaptionBtn">Run Local JoyCaption Beta One</button>
-            <label class="checkbox-label">
-              <input type="checkbox" id="stripGoalTagsToggle" checked />
-              <span>Goal-aware tag stripping</span>
-            </label>
-            <label class="checkbox-label" id="tagsOnlyToggleWrap" title="When checked, captions use only the trigger, Pony tags, and booru tags — the plain-English JoyCaption description is left out.">
-              <input type="checkbox" id="tagsOnlyCaptionsToggle" />
-              <span>Tags only <span class="muted">(skip plain-English description)</span></span>
-            </label>
-            <label class="checkbox-label" id="ponyScoreToggleWrap">
-              <input type="checkbox" id="ponyScoreTagsToggle" />
-              <span>Add Pony score tags <span class="muted">(off by default)</span></span>
-            </label>
+        <div class="caption-bulk-combined">
+          <div class="caption-toolbar">
+            <div class="row-actions">
+              <button type="button" class="btn primary sm" id="runJoyCaptionBtn">Run Local JoyCaption</button>
+              <label class="checkbox-label">
+                <input type="checkbox" id="stripGoalTagsToggle" checked />
+                <span>Strip goal tags</span>
+              </label>
+              <label class="checkbox-label" id="tagsOnlyToggleWrap" title="When checked, captions use only the trigger, Pony tags, and booru tags — the plain-English JoyCaption description is left out.">
+                <input type="checkbox" id="tagsOnlyCaptionsToggle" />
+                <span>Tags only</span>
+              </label>
+              <label class="checkbox-label" id="ponyScoreToggleWrap" title="Add Pony score tags (off by default)">
+                <input type="checkbox" id="ponyScoreTagsToggle" />
+                <span>Pony score tags</span>
+              </label>
+            </div>
+            <span id="captionStatusText" class="muted small">Ready to caption cropped images</span>
           </div>
-          <span id="captionStatusText" class="muted small">Ready to caption cropped images</span>
+
+          <div class="bulk-bar">
+            <select id="bulkActionSelect">
+              <option value="remove_tag">Remove tag everywhere</option>
+              <option value="prepend_tag">Prepend tag to all</option>
+              <option value="append_tag">Append tag to all</option>
+              <option value="find_replace">Find &amp; replace text</option>
+            </select>
+            <input type="text" id="bulkValueInput" placeholder="Tag or text (e.g. blurry)" />
+            <input type="text" id="bulkReplaceInput" class="hidden" placeholder="Replace with…" />
+            <button type="button" class="btn secondary sm" id="applyBulkCaptionBtn">Apply to All</button>
+          </div>
         </div>
 
-        <div id="captionProgressWrap" class="progress-wrap hidden">
+        <div id="captionProgressWrap" class="progress-wrap hidden" style="margin-top: 8px;">
           <div class="progress-meta">
             <span id="captionProgressMsg">Loading JoyCaption…</span>
             <span id="captionProgressPct">0%</span>
           </div>
           <div class="progress-track"><div class="progress-fill" id="captionProgressBar"></div></div>
-        </div>
-
-        <!-- Bulk Caption Tools -->
-        <div class="bulk-bar">
-          <select id="bulkActionSelect">
-            <option value="remove_tag">Remove tag everywhere</option>
-            <option value="prepend_tag">Prepend tag to all</option>
-            <option value="append_tag">Append tag to all</option>
-            <option value="find_replace">Find &amp; replace text</option>
-          </select>
-          <input type="text" id="bulkValueInput" placeholder="Tag or text (e.g. blurry)" />
-          <input type="text" id="bulkReplaceInput" class="hidden" placeholder="Replace with…" />
-          <button type="button" class="btn secondary sm" id="applyBulkCaptionBtn">Apply to All</button>
         </div>
       </div>
 
@@ -968,18 +954,21 @@
     <!-- STEP 4: TRAIN, TEST & DOWNLOAD                                   -->
     <!-- ================================================================ -->
     <section id="step-4" class="step-panel">
-      <div class="page-head">
+      <div class="page-head step4-head">
         <div>
-          <h1>Train, Evaluate &amp; Download</h1>
-          <p class="muted">Every saved epoch drops straight into Plinth Native's LoRA library—compare epochs in Generate or Eval Lab and stop early once it's nailed.</p>
+          <h1 title="Every saved epoch drops straight into Plinth Native's LoRA library—compare epochs in Generate and stop early once it's nailed.">Train, Evaluate &amp; Download</h1>
         </div>
         <div class="row-actions">
-          <button type="button" class="btn secondary" id="openPodDatasetsStep4Btn" title="Load or clone a saved dataset snapshot from this pod">Load from Pod</button>
-          <button type="button" class="btn secondary" id="saveToPodStep4Btn" title="Save this dataset snapshot directly on the pod for instant A/B runs">Save to Pod</button>
-          <a id="downloadDatasetZipBtn" href="#" download class="btn secondary">Download Dataset + Captions ZIP</a>
+          <button type="button" class="btn primary" id="startTrainingBtn">Start Training</button>
+          <button type="button" class="btn danger hidden" id="stopTrainingBtn">Stop Training (Keep Epochs)</button>
+          <button type="button" class="btn secondary sm" id="openPodDatasetsStep4Btn" title="Load or clone a saved dataset snapshot from this pod">Load from Pod</button>
+          <button type="button" class="btn secondary sm" id="saveToPodStep4Btn" title="Save this dataset snapshot directly on the pod for instant A/B runs">Save to Pod</button>
+          <a id="downloadDatasetZipBtn" href="#" download class="btn secondary sm">Download ZIP</a>
         </div>
       </div>
 
+      <!-- Top Row: Training Plan + Live Progress side-by-side -->
+      <div class="step4-top-grid">
       <!-- Auto-Scaled Training Plan -->
       <div class="card">
         <div class="card-head-row">
@@ -1072,41 +1061,19 @@
         </div>
       </div>
 
-      <!-- Editable Sample Prompts -->
-      <div class="card" style="margin-top: 16px;">
+      <!-- Live Training Progress -->
+      <div class="card step4-progress-card">
         <div class="card-head-row">
-          <div>
-            <h2 class="card-title">Per-Epoch Preview Prompts</h2>
-            <p class="muted small">Plinth Native renders one preview image per prompt after every epoch (Euler a) so you can watch likeness &amp; detail evolve live.</p>
-          </div>
-          <div class="row-actions">
-            <button type="button" class="btn ghost sm" id="resetSuggestedPromptsBtn" title="Reload Plinth's suggested preview prompts for this project's goal and model">Reset Suggested</button>
-            <button type="button" class="btn ghost sm" id="savePromptsBtn">Save Prompts</button>
-          </div>
-        </div>
-        <div id="samplePromptCards" class="sample-prompt-cards" aria-live="polite"></div>
-        <div class="sample-prompt-footer">
-          <button type="button" class="btn secondary sm" id="addSamplePromptBtn">+ Add Sample Prompt</button>
-          <span class="muted small" id="samplePromptCount"></span>
-        </div>
-      </div>
-
-      <!-- Launch & Live Progress -->
-      <div class="card" style="margin-top: 16px;">
-        <div class="train-action-bar">
-          <div class="row-actions">
-            <button type="button" class="btn primary lg" id="startTrainingBtn">Start Training</button>
-            <button type="button" class="btn danger lg hidden" id="stopTrainingBtn">Stop Training (Keep Saved Epochs)</button>
-          </div>
+          <h2 class="card-title">Live Progress</h2>
           <div class="train-metrics">
             <span class="badge emerald" id="trainEngineBadge">Plinth Native</span>
             <span class="badge cobalt hidden" id="trainStageBadge"></span>
             <span class="badge slate" id="trainStatusBadge">Idle</span>
-            <span class="muted small" id="trainMetricsText">Step 0 / 0 · Epoch 0 / 0</span>
           </div>
         </div>
+        <div class="muted small" id="trainMetricsText" style="margin-bottom: 6px;">Step 0 / 0 · Epoch 0 / 0</div>
 
-        <div class="progress-wrap" style="margin-top: 14px;">
+        <div class="progress-wrap">
           <div class="progress-track lg"><div class="progress-fill" id="trainProgressBar"></div></div>
         </div>
         <div id="trainSparklineWrap" class="train-sparkline-wrap hidden">
@@ -1116,8 +1083,25 @@
           </div>
           <svg id="trainLossSparkline" class="train-loss-sparkline" viewBox="0 0 360 64" preserveAspectRatio="none" aria-label="Training loss sparkline"></svg>
         </div>
-        <div id="trainErrorAlert" class="alert amber hidden" style="margin-top: 12px;"></div>
+        <div id="trainErrorAlert" class="alert amber hidden" style="margin-top: 10px;"></div>
       </div>
+      </div>
+
+      <!-- Editable Sample Prompts (Collapsible 2–3 Column Grid) -->
+      <details class="card step4-prompts-details" id="samplePromptsDetails" style="margin-top: 12px;">
+        <summary class="step4-prompts-summary">
+          <div class="row-actions">
+            <h2 class="card-title" style="margin: 0;" title="Plinth Native renders one preview image per prompt after every epoch (Euler a) so you can watch likeness &amp; detail evolve live.">Per-Epoch Preview Prompts</h2>
+            <span class="muted small" id="samplePromptCount"></span>
+          </div>
+          <div class="row-actions">
+            <button type="button" class="btn ghost sm" id="resetSuggestedPromptsBtn" title="Reload Plinth's suggested preview prompts for this project's goal and model">Reset Suggested</button>
+            <button type="button" class="btn ghost sm" id="savePromptsBtn">Save Prompts</button>
+            <button type="button" class="btn secondary sm" id="addSamplePromptBtn">+ Add Prompt</button>
+          </div>
+        </summary>
+        <div id="samplePromptCards" class="sample-prompt-cards" aria-live="polite" style="margin-top: 10px;"></div>
+      </details>
 
       <!-- Saved Epochs & Live Sample Previews -->
       <div class="grid-2-equal" style="margin-top: 16px;">
@@ -1125,7 +1109,7 @@
           <div class="card-head-row">
             <h2 class="card-title">Saved LoRA Epochs</h2>
             <div class="row-actions">
-              <button type="button" class="btn secondary sm hidden" id="openEvalLabFromEpochsBtn">Open in Eval Lab (Epoch × Weight Grid) →</button>
+              <button type="button" class="btn secondary sm hidden" id="openEvalLabFromEpochsBtn">Open Epoch × Weight Grid →</button>
               <span class="badge emerald">Ready in Plinth Native</span>
             </div>
           </div>
@@ -1166,8 +1150,7 @@
     <section id="view-png-info" class="mode-view">
       <div class="page-head">
         <div>
-          <h1>PNG Info Inspector</h1>
-          <p class="muted">Drop any Forge Neo / A1111 PNG to inspect its prompt, LoRAs, sampler, scheduler, seed, and Hires Fix settings — works even if Forge Neo is offline.</p>
+          <h1 title="Drop any Plinth / A1111 PNG to inspect its prompt, LoRAs, sampler, scheduler, seed, and Hires Fix settings.">PNG Info Inspector</h1>
         </div>
         <div class="row-actions">
           <button type="button" class="btn primary" id="pngInfoSendToGenBtn" disabled>Send to Generate →</button>
@@ -1175,11 +1158,11 @@
       </div>
 
       <div class="card">
-        <div id="pngInfoDropZone" class="dropzone">
+        <div id="pngInfoDropZone" class="dropzone slim">
           <input type="file" id="pngInfoFileInput" accept="image/png,image/jpeg,image/webp" hidden />
-          <div class="dropzone-inner">
-            <strong>Drop a PNG image here</strong> or <button type="button" class="link-btn" id="pngInfoBrowseBtn">choose a file</button>
-            <span class="muted small">Extracts A1111 / Forge Neo generation parameters locally via Pillow (with Forge API fallback).</span>
+          <div class="dropzone-inner slim-row">
+            <span><strong>Drop a PNG image here</strong> or <button type="button" class="link-btn" id="pngInfoBrowseBtn">choose a file</button></span>
+            <span class="muted small">Extracts A1111 / Plinth generation parameters locally via Pillow</span>
           </div>
         </div>
       </div>
@@ -1206,7 +1189,6 @@
           <div class="card">
             <div class="card-head-row">
               <h2 class="card-title">Parsed Generation Settings</h2>
-              <button type="button" class="btn primary sm" id="pngInfoSendToGenBtn2">Send to Generate →</button>
             </div>
             <div id="pngInfoParsedFields" class="png-parsed-fields"></div>
           </div>
@@ -1228,8 +1210,7 @@
     <section id="view-merge" class="mode-view">
       <div class="page-head">
         <div>
-          <h1>Merge &amp; LoRA Tools</h1>
-          <p class="muted">Clean-room streaming checkpoint merger, LoRA bake-in, LoRA merge/extract, active-model assembly, and safetensors inspector — zero VRAM overhead.</p>
+          <h1 title="Clean-room streaming checkpoint merger, LoRA bake-in, LoRA merge/extract, active-model assembly, and safetensors inspector — zero VRAM overhead.">Merge &amp; LoRA Tools</h1>
         </div>
         <div class="row-actions">
           <button type="button" class="btn secondary sm" id="mergeRefreshModelsBtn">Refresh Models</button>
@@ -1300,25 +1281,30 @@
             </div>
 
             <div class="card">
-              <h2 class="card-title">Merge Method &amp; Plain-English Guide</h2>
-              <label class="field" style="margin-top:8px;">
+              <h2 class="card-title">Merge Method</h2>
+              <label class="field" style="margin-top:6px;">
                 <span>Method</span>
                 <select id="mergeMethodSelect"></select>
               </label>
 
-              <!-- Plain-English Method Explanation Card -->
-              <div id="mergeMethodCard" class="method-card" style="margin-top:10px;">
-                <div class="method-card-head">
-                  <strong id="methodCardName">Weighted Sum</strong>
+              <!-- Plain-English Method Explanation (Collapsed by default) -->
+              <details class="collapsible-overrides" id="mergeMethodGuideDetails" style="margin-top:8px;">
+                <summary>
+                  <span>About this method</span>
                   <code id="methodCardFormula" class="formula-pill">(1 − α)·A + α·B</code>
+                </summary>
+                <div id="mergeMethodCard" class="method-card" style="margin-top:6px;">
+                  <div class="method-card-head">
+                    <strong id="methodCardName">Weighted Sum</strong>
+                  </div>
+                  <p id="methodCardTagline" class="method-tagline"></p>
+                  <p id="methodCardPlain" class="muted small" style="margin-top:6px;"></p>
+                  <div class="method-when" style="margin-top:8px;">
+                    <span class="badge cobalt">When to use</span>
+                    <span id="methodCardWhen" class="small"></span>
+                  </div>
                 </div>
-                <p id="methodCardTagline" class="method-tagline"></p>
-                <p id="methodCardPlain" class="muted small" style="margin-top:6px;"></p>
-                <div class="method-when" style="margin-top:8px;">
-                  <span class="badge cobalt">When to use</span>
-                  <span id="methodCardWhen" class="small"></span>
-                </div>
-              </div>
+              </details>
 
               <div class="field" style="margin-top:14px;">
                 <div class="slider-label-row">
@@ -1389,27 +1375,23 @@
             </div>
           </div>
 
-          <!-- Right Column: Shared Slider Widget + Presets -->
+          <!-- Right Column: Shared Slider Widget + Inline Presets Header -->
           <div class="stack">
-            <div class="card">
-              <div class="card-head-row">
-                <h2 class="card-title">Presets</h2>
-              </div>
-              <div class="lora-picker-row" style="margin-top:8px;">
-                <select id="mergePresetSelect">
-                  <option value="">— Select a saved preset —</option>
-                </select>
-                <button type="button" class="btn secondary sm" id="mergeLoadPresetBtn">Load</button>
-                <button type="button" class="btn ghost sm" id="mergeDeletePresetBtn">Delete</button>
-              </div>
-              <div class="lora-picker-row" style="margin-top:8px;">
-                <input type="text" id="mergePresetNameInput" placeholder="Preset name (e.g. Realism Face Blend)…" />
-                <button type="button" class="btn secondary sm" id="mergeSavePresetBtn">Save Preset</button>
-              </div>
-            </div>
-
             <div class="card" id="ckptSliderCard">
-              <div id="ckptSliderHost"></div>
+              <div class="merge-presets-bar">
+                <div class="lora-picker-row">
+                  <select id="mergePresetSelect">
+                    <option value="">— Saved preset —</option>
+                  </select>
+                  <button type="button" class="btn secondary sm" id="mergeLoadPresetBtn">Load</button>
+                  <button type="button" class="btn ghost sm" id="mergeDeletePresetBtn">Delete</button>
+                </div>
+                <div class="lora-picker-row">
+                  <input type="text" id="mergePresetNameInput" placeholder="Save preset as…" />
+                  <button type="button" class="btn secondary sm" id="mergeSavePresetBtn">Save</button>
+                </div>
+              </div>
+              <div id="ckptSliderHost" style="margin-top:10px;"></div>
             </div>
           </div>
         </div>
@@ -1478,7 +1460,7 @@
 
       <!-- SUB-TAB 3: LORA MERGE -->
       <div id="merge-panel-lora-merge" class="merge-panel">
-        <div class="card" style="max-width:760px;">
+        <div class="card merge-wide-card">
           <h2 class="card-title">Merge Two LoRAs (LoRA + LoRA)</h2>
           <p class="muted small" style="margin-top:4px;">Combines two LoRAs by exact rank concatenation so both styles/subjects remain crisp without SVD loss.</p>
           <div class="form-row-2" style="margin-top:12px;">
@@ -1523,7 +1505,7 @@
 
       <!-- SUB-TAB 4: LORA EXTRACT -->
       <div id="merge-panel-extract" class="merge-panel">
-        <div class="card" style="max-width:760px;">
+        <div class="card merge-wide-card">
           <h2 class="card-title">Extract LoRA (Fine-tuned − Base → LoRA)</h2>
           <p class="muted small" style="margin-top:4px;">Uses truncated SVD to extract the difference between a fine-tuned checkpoint and its base into a reusable standard-format LoRA.</p>
           <div class="form-row-2" style="margin-top:12px;">
@@ -1576,7 +1558,7 @@
 
       <!-- SUB-TAB 5: SAVE CURRENT ACTIVE MODEL -->
       <div id="merge-panel-save-active" class="merge-panel">
-        <div class="card" style="max-width:860px;">
+        <div class="card merge-wide-card">
           <div class="card-head-row">
             <div>
               <h2 class="card-title">Save Current Active Model</h2>
@@ -1585,8 +1567,8 @@
             <button type="button" class="btn secondary sm" id="saveActiveRefreshBtn">Read Active Model</button>
           </div>
 
-          <div id="saveActiveDetectedBanner" class="alert slate" style="margin-top:10px;">
-            Checking active model in Generate / Forge Neo…
+          <div id="saveActiveDetectedBanner" class="alert slate" style="margin-top:8px;">
+            Checking active model in Generate…
           </div>
 
           <label class="field" style="margin-top:12px;">
@@ -1659,8 +1641,7 @@
     <section id="view-models" class="mode-view">
       <div class="page-head models-page-head">
         <div>
-          <h1>Models</h1>
-          <p class="muted">Browse and download checkpoints, LoRAs, VAEs, and text encoders from CivitAI, or manage your local model library.</p>
+          <h1 title="Browse and download checkpoints, LoRAs, VAEs, and text encoders from CivitAI, or manage your local model library.">Models</h1>
         </div>
         <div class="models-head-actions">
           <div class="api-key-popover-wrap">
@@ -1705,50 +1686,43 @@
       <!-- SUB-TAB 1: BROWSE CIVITAI -->
       <div id="models-panel-browse" class="models-panel active">
         <div class="card models-toolbar-card">
-          <form id="civitaiSearchForm" class="civitai-search-row">
-            <input
-              type="text"
-              id="civitaiSearchInput"
-              placeholder="Search CivitAI models, or paste a CivitAI URL / Model ID…"
-              autocomplete="off"
-            />
-            <button type="submit" id="civitaiSearchBtn" class="btn primary">Search</button>
-          </form>
+          <div class="civitai-unified-bar">
+            <form id="civitaiSearchForm" class="civitai-search-row">
+              <input
+                type="text"
+                id="civitaiSearchInput"
+                placeholder="Search CivitAI models, or paste URL / ID…"
+                autocomplete="off"
+              />
+              <button type="submit" id="civitaiSearchBtn" class="btn primary sm">Search</button>
+            </form>
 
-          <div class="civitai-filters-row">
-            <label class="field compact">
-              <span>Type</span>
-              <select id="civitaiTypeFilter">
+            <div class="civitai-filters-row">
+              <select id="civitaiTypeFilter" aria-label="Model Type" title="Model Type">
                 <option value="">All Types</option>
                 <option value="Checkpoint">Checkpoint</option>
                 <option value="LORA">LoRA</option>
                 <option value="VAE">VAE</option>
                 <option value="TextualInversion">Embedding (TI)</option>
               </select>
-            </label>
-            <label class="field compact">
-              <span>Base Model</span>
-              <select id="civitaiBaseFilter">
-                <option value="">All Base Models</option>
+              <select id="civitaiBaseFilter" aria-label="Base Model" title="Base Model">
+                <option value="">All Bases</option>
                 <option value="SDXL 1.0">SDXL 1.0</option>
                 <option value="Pony">Pony</option>
                 <option value="Illustrious">Illustrious</option>
                 <option value="SD 1.5">SD 1.5</option>
                 <option value="Flux.1 D">Flux.1 D</option>
               </select>
-            </label>
-            <label class="field compact">
-              <span>Sort</span>
-              <select id="civitaiSortFilter">
+              <select id="civitaiSortFilter" aria-label="Sort Order" title="Sort Order">
                 <option value="Most Downloaded">Most Downloaded</option>
                 <option value="Highest Rated">Highest Rated</option>
                 <option value="Newest">Newest</option>
               </select>
-            </label>
-            <label class="civitai-nsfw-toggle" title="Include NSFW results (thumbnails stay softly blurred until hovered)">
-              <input type="checkbox" id="civitaiNsfwToggle" />
-              <span>Include NSFW</span>
-            </label>
+              <label class="civitai-nsfw-toggle" title="Include NSFW results (thumbnails stay softly blurred until hovered)">
+                <input type="checkbox" id="civitaiNsfwToggle" />
+                <span>NSFW</span>
+              </label>
+            </div>
           </div>
         </div>
 

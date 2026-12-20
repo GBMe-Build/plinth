@@ -547,7 +547,7 @@
 
   async function refreshActiveModel() {
     const banner = $("saveActiveDetectedBanner");
-    if (banner) banner.textContent = "Checking active model in Generate / Forge Neo…";
+    if (banner) banner.textContent = "Checking active model in Generate…";
     try {
       const res = await mergeApi("/api/merge/active-model");
       if (res.has_active_model && res.checkpoint_path) {
@@ -572,7 +572,7 @@
         if (banner) {
           banner.className = "alert amber";
           banner.textContent =
-            "No active model detected from Forge Neo — you can still pick a base checkpoint and VAE / Text Encoder overrides manually below.";
+            "No active model detected from Generate — you can still pick a base checkpoint and VAE / Text Encoder overrides manually below.";
         }
       }
     } catch (err) {

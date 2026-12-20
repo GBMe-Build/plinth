@@ -170,7 +170,7 @@ body {
   max-width: none;
   width: 100%;
   margin: 0;
-  padding: 20px 20px 64px;
+  padding: 12px 18px 48px;
 }
 
 .step-panel { display: none; }
@@ -183,16 +183,16 @@ body {
 
 .page-head {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 20px;
+  gap: 12px;
+  margin-bottom: 12px;
 }
 
 .page-head h1 {
-  font-size: 24px;
+  font-size: 19px;
   font-weight: 700;
-  letter-spacing: -0.025em;
+  letter-spacing: -0.02em;
 }
 
 .muted { color: var(--muted); }
@@ -205,12 +205,12 @@ body {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 20px;
+  padding: 14px;
   box-shadow: var(--shadow);
 }
 
 .card-title {
-  font-size: 15px;
+  font-size: 14.5px;
   font-weight: 700;
   letter-spacing: -0.01em;
 }
@@ -219,14 +219,14 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 10px;
+  gap: 10px;
+  margin-bottom: 6px;
 }
 
-.stack { display: flex; flex-direction: column; gap: 16px; }
-.grid-2-wide { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 20px; align-items: start; }
-.grid-2-equal { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
-.workspace-split { display: grid; grid-template-columns: 1fr 1.1fr; gap: 20px; align-items: start; margin-top: 16px; }
+.stack { display: flex; flex-direction: column; gap: 12px; }
+.grid-2-wide { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 12px; align-items: start; }
+.grid-2-equal { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: start; }
+.workspace-split { display: grid; grid-template-columns: 1fr 1.1fr; gap: 12px; align-items: start; margin-top: 12px; }
 
 /* Forms */
 .field { display: flex; flex-direction: column; gap: 5px; font-size: 13px; }
@@ -235,7 +235,7 @@ body {
 
 input[type="text"], input[type="password"], input[type="number"], select, textarea {
   width: 100%;
-  padding: 9px 12px;
+  padding: 7px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--surface);
@@ -2627,4 +2627,226 @@ body.lightbox-open { overflow: hidden; }
 .sample-card img,
 .gen-card-img-wrap img {
   cursor: zoom-in;
+}
+
+
+/* ========================================================================
+   UI CONSOLIDATION PASS — COMPACT DENSITY & TAB LAYOUTS
+   ======================================================================== */
+
+/* Collapsible Overrides / Accordions */
+.collapsible-overrides {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+.collapsible-overrides > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.collapsible-overrides > summary::-webkit-details-marker { display: none; }
+.collapsible-overrides > summary::after {
+  content: "▾";
+  color: var(--muted);
+  font-size: 12px;
+  margin-left: auto;
+  transition: transform 0.15s ease;
+}
+.collapsible-overrides[open] > summary::after { transform: rotate(180deg); }
+.collapsible-overrides-body {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--border);
+}
+
+/* Generate Prompts inline Seed */
+.prompt-head-row { flex-wrap: wrap; gap: 8px; }
+.seed-inline-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.seed-inline-wrap input[type="number"] {
+  width: 112px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+}
+
+/* Generate 4-across Sampling row */
+.gen-sampling-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+@media (max-width: 640px) {
+  .gen-sampling-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* Trainer Step 1: 4 compact goal chips + inline Civitai key */
+.goal-grid.goal-chips-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.goal-grid.goal-chips-row .goal-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 8px 10px;
+  text-align: left;
+}
+.goal-grid.goal-chips-row .goal-card strong {
+  font-size: 13px;
+}
+@media (max-width: 720px) {
+  .goal-grid.goal-chips-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+.compact-key-card { padding: 10px 14px; }
+.compact-key-row {
+  align-items: center;
+  flex-wrap: wrap;
+}
+.compact-key-row input {
+  flex: 1;
+  min-width: 140px;
+}
+
+/* Trainer Step 2: Slim Readiness Strip & Slim Dropzone */
+.guide-card.guide-strip {
+  padding: 10px 14px;
+  margin-bottom: 10px;
+}
+.guide-strip .guide-top {
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.guide-strip-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.guide-strip .meter-box {
+  min-width: 165px;
+}
+.guide-tips-details { position: relative; }
+.guide-tips-details > summary { list-style: none; cursor: pointer; }
+.guide-tips-details > summary::-webkit-details-marker { display: none; }
+.guide-tips-body {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  width: 100%;
+}
+
+.dropzone.slim {
+  padding: 10px 14px;
+}
+.dropzone-inner.slim-row {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+}
+
+/* Trainer Step 3: Combined JoyCaption + Bulk toolbar */
+.caption-bulk-combined {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.caption-bulk-combined .caption-toolbar {
+  flex: 1 1 420px;
+  gap: 8px;
+}
+.caption-bulk-combined .bulk-bar {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+  flex: 1 1 360px;
+}
+
+/* Trainer Step 4: Side-by-side Plan + Progress & Collapsible 2-3 col Preview Prompts */
+.step4-top-grid {
+  display: grid;
+  grid-template-columns: 1.25fr 0.75fr;
+  gap: 12px;
+  align-items: start;
+}
+@media (max-width: 1024px) {
+  .step4-top-grid { grid-template-columns: 1fr; }
+}
+.step4-prompts-details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  cursor: pointer;
+  list-style: none;
+}
+.step4-prompts-details > summary::-webkit-details-marker { display: none; }
+.step4-prompts-details > summary .card-title::before {
+  content: "▸ ";
+  color: var(--muted);
+}
+.step4-prompts-details[open] > summary .card-title::before {
+  content: "▾ ";
+}
+.sample-prompt-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 10px;
+}
+
+/* Merge: Presets bar inside Slider Card + Wider LoRA/Extract/Save cards */
+.merge-presets-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+@media (max-width: 900px) {
+  .merge-presets-bar { grid-template-columns: 1fr; }
+}
+.merge-wide-card {
+  max-width: 1120px;
+  width: 100%;
+}
+
+/* Models: Single-row CivitAI Search + Filters */
+.civitai-unified-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.civitai-unified-bar .civitai-search-row {
+  flex: 1 1 300px;
+  margin-bottom: 0;
+}
+.civitai-unified-bar .civitai-filters-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 0;
+}
+.civitai-unified-bar .civitai-filters-row select {
+  width: auto;
+  min-width: 116px;
 }
