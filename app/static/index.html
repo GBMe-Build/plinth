@@ -557,7 +557,7 @@
 
           <div class="card">
             <h2 class="card-title">What Are You Training?</h2>
-            <p class="muted small" style="margin-bottom: 14px;">Your Training Goal automatically tailors caption tag stripping, recommended photo counts, and Kohya learning rates.</p>
+            <p class="muted small" style="margin-bottom: 14px;">Your Training Goal automatically tailors caption tag stripping, recommended photo counts, and Plinth learning rates.</p>
 
             <div class="goal-grid" id="goalGrid">
               <button type="button" class="goal-card active" data-goal="person">
@@ -766,7 +766,7 @@
             <input type="checkbox" id="keepFullResToggle" />
             <span>Keep full resolution (crop to aspect ratio only)</span>
           </label>
-          <span class="muted small">Saves full-resolution cropped images &amp; Dataset ZIP; Kohya handles bucket resizing during training.</span>
+          <span class="muted small">Saves full-resolution cropped images &amp; Dataset ZIP; Plinth handles bucket resizing during training.</span>
         </div>
 
         <div id="applyCropsProgressWrap" class="progress-wrap hidden">
@@ -863,7 +863,7 @@
       <div class="page-head">
         <div>
           <h1>Local JoyCaption &amp; Caption Review</h1>
-          <p class="muted">Runs JoyCaption Beta One locally in an isolated GPU subprocess—100% of VRAM is freed automatically before Kohya trains.</p>
+          <p class="muted">Runs JoyCaption Beta One locally in an isolated GPU subprocess—100% of VRAM is freed automatically before Plinth trains.</p>
         </div>
         <div class="row-actions">
           <button type="button" class="btn primary" id="continueToTrainBtn">Continue to Train &amp; Test →</button>
@@ -955,7 +955,7 @@
             </div>
 
             <label class="field" style="margin-top: 12px;">
-              <span>Final .txt Caption Written for Kohya</span>
+              <span>Final .txt Caption Written for Plinth</span>
               <textarea id="captionRawInput" rows="4"></textarea>
             </label>
           </div>
@@ -1425,7 +1425,7 @@
                 <h2 class="card-title">Bake LoRA into Checkpoint</h2>
                 <span id="bakeArchBadge" class="badge slate">Select Checkpoint</span>
               </div>
-              <p class="muted small" style="margin-top:4px;">Supports standard Kohya/PEFT LoRA, DoRA, and LoKr files with full Easy or 20-block + Text Encoder slider control.</p>
+              <p class="muted small" style="margin-top:4px;">Supports standard Plinth/PEFT LoRA, DoRA, and LoKr files with full Easy or 20-block + Text Encoder slider control.</p>
               <label class="field" style="margin-top:10px;">
                 <span>Target Checkpoint</span>
                 <select id="bakeCheckpointSelect"></select>
@@ -1526,7 +1526,7 @@
       <div id="merge-panel-extract" class="merge-panel">
         <div class="card" style="max-width:760px;">
           <h2 class="card-title">Extract LoRA (Fine-tuned − Base → LoRA)</h2>
-          <p class="muted small" style="margin-top:4px;">Uses truncated SVD to extract the difference between a fine-tuned checkpoint and its base into a reusable Kohya-format LoRA.</p>
+          <p class="muted small" style="margin-top:4px;">Uses truncated SVD to extract the difference between a fine-tuned checkpoint and its base into a reusable standard-format LoRA.</p>
           <div class="form-row-2" style="margin-top:12px;">
             <label class="field">
               <span>Fine-tuned Checkpoint</span>
@@ -1635,7 +1635,7 @@
       <div id="merge-panel-inspect" class="merge-panel">
         <div class="card">
           <h2 class="card-title">Safetensors Model Inspector</h2>
-          <p class="muted small" style="margin-top:4px;">Reads headers instantly without loading weights — view architecture, dtype breakdown, trigger words, Kohya training stats, and merge recipes.</p>
+          <p class="muted small" style="margin-top:4px;">Reads headers instantly without loading weights — view architecture, dtype breakdown, trigger words, training stats, and merge recipes.</p>
           <div class="lora-picker-row" style="margin-top:12px;">
             <select id="inspectModelSelect"></select>
             <button type="button" class="btn primary sm" id="inspectRunBtn">Inspect</button>
