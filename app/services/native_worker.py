@@ -381,28 +381,42 @@ def _upscale_image(
             break
 
     if model_path is not None:
+        model_desc: Any = None
+        tensor: Any = None
+        out: Any = None
+        torch_mod: Any = None
         try:
             import numpy as np
             import spandrel
             import torch
 
+            torch_mod = torch
             device = "cuda" if torch.cuda.is_available() else "cpu"
             model_desc = spandrel.ModelLoader().load_from_file(str(model_path))
             model_desc.to(device).eval()
             arr = np.array(img.convert("RGB")).astype(np.float32) / 255.0
             tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device)
-            with torch.no_grad():
+            with torch.inference_mode():
                 out = model_desc(tensor).clamp(0, 1)
             out_np = (out.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255.0).round().astype(np.uint8)
             up_img = Image.fromarray(out_np, mode="RGB")
-            del model_desc, tensor, out
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
             if up_img.size != (target_w, target_h):
                 up_img = up_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
             return up_img
         except Exception as exc:
             print(f"[native_worker] spandrel upscale fallback to Lanczos: {exc}", file=sys.stderr)
+        finally:
+            try:
+                if model_desc is not None and hasattr(model_desc, "to"):
+                    model_desc.to("cpu")
+            except Exception:
+                pass
+            del model_desc, tensor, out
+            if torch_mod is not None and torch_mod.cuda.is_available():
+                try:
+                    torch_mod.cuda.empty_cache()
+                except Exception:
+                    pass
 
     return img.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
@@ -436,6 +450,7 @@ class NativeWorker:
     def _release_cuda_memory(full: bool = False) -> None:
         if full:
             gc.collect()
+            gc.collect()
         try:
             import torch
 
@@ -448,39 +463,82 @@ class NativeWorker:
         except Exception:
             pass
 
+    def _restore_vae_dtype(self) -> None:
+        """Ensure an interrupted/OOM force_upcast decode never leaves the VAE stuck in fp32."""
+        if self.pipe is None:
+            return
+        vae = getattr(self.pipe, "vae", None)
+        if vae is None:
+            return
+        try:
+            import torch
+
+            vae_cfg = getattr(vae, "config", None)
+            if getattr(vae_cfg, "force_upcast", False) and getattr(vae, "dtype", None) == torch.float32:
+                vae.to(dtype=torch.float16)
+        except Exception:
+            pass
+
     def _unload(self) -> None:
         # Explicitly detach any loaded LoRA / PEFT adapters before dropping pipeline refs
-        if self.pipe is not None and self.loaded_loras:
-            try:
-                if hasattr(self.pipe, "delete_adapters"):
-                    self.pipe.delete_adapters(list(self.loaded_loras.keys()))
-            except Exception:
-                pass
-            try:
-                self.pipe.unload_lora_weights()
-            except Exception:
-                pass
-        # Break any shared component / scheduler / compel references
-        if self.compel_instance is not None:
-            self.compel_instance = None
-        self.compel_cache_key = None
-        if self.img2img_pipe is not None:
-            try:
-                self.img2img_pipe.components.clear()
-            except Exception:
-                pass
-            self.img2img_pipe = None
         if self.pipe is not None:
+            if self.loaded_loras:
+                try:
+                    if hasattr(self.pipe, "delete_adapters"):
+                        self.pipe.delete_adapters(list(self.loaded_loras.keys()))
+                except Exception:
+                    pass
             try:
-                self.pipe.components.clear()
+                if hasattr(self.pipe, "unload_lora_weights"):
+                    self.pipe.unload_lora_weights()
             except Exception:
                 pass
-            self.pipe = None
+        self.loaded_loras = {}
+        self.active_lora_signature = ""
+
+        # Break compel references BEFORE moving/tearing down the pipeline
+        self.compel_instance = None
+        self.compel_cache_key = ""
+
+        old_pipe = self.pipe
+        old_img2img = self.img2img_pipe
+        self.img2img_pipe = None
+        self.pipe = None
+
+        # Vacate VRAM immediately by moving the shared pipeline components to CPU
+        if old_pipe is not None:
+            try:
+                old_pipe.to("cpu")
+            except Exception:
+                pass
+
+        # Break reference cycles across pipeline component attributes (Diffusers .components returns a fresh dict)
+        component_attrs = (
+            "unet",
+            "vae",
+            "text_encoder",
+            "text_encoder_2",
+            "tokenizer",
+            "tokenizer_2",
+            "scheduler",
+            "feature_extractor",
+            "safety_checker",
+            "image_encoder",
+        )
+        for p in (old_img2img, old_pipe):
+            if p is None:
+                continue
+            for attr in component_attrs:
+                if hasattr(p, attr):
+                    try:
+                        setattr(p, attr, None)
+                    except Exception:
+                        pass
+
+        del old_img2img, old_pipe
         self.loaded_checkpoint = None
         self.loaded_vae = None
         self.loaded_modules = []
-        self.loaded_loras = {}
-        self.active_lora_signature = ""
         self._release_cuda_memory(full=True)
 
     def _ensure_loaded(
@@ -517,85 +575,99 @@ class NativeWorker:
 
         emit({"type": "progress", "phase": "loading", "current_step": 0, "total_steps": 1, "percent": 5, "message": f"Loading {Path(norm_ckpt).name}…"})
 
-        pipe_cls = StableDiffusionXLPipeline if arch == "sdxl" else StableDiffusionPipeline
-        pipe = pipe_cls.from_single_file(
-            norm_ckpt,
-            torch_dtype=dtype,
-            use_safetensors=norm_ckpt.lower().endswith(".safetensors"),
-        )
+        pipe: Any = None
+        img2img_pipe: Any = None
+        try:
+            pipe_cls = StableDiffusionXLPipeline if arch == "sdxl" else StableDiffusionPipeline
+            pipe = pipe_cls.from_single_file(
+                norm_ckpt,
+                torch_dtype=dtype,
+                use_safetensors=norm_ckpt.lower().endswith(".safetensors"),
+            )
 
-        # Apply external VAE or Text Encoder overrides
-        vae_override_path = norm_vae
-        te_overrides: list[tuple[str, str]] = []
-        for mp in norm_mods:
-            try:
-                from app.services.safetensors_io import detect_module_role
+            # Apply external VAE or Text Encoder overrides
+            vae_override_path = norm_vae
+            te_overrides: list[tuple[str, str]] = []
+            for mp in norm_mods:
+                try:
+                    from app.services.safetensors_io import detect_module_role
 
-                role_info = detect_module_role(Path(mp))
-                role = role_info.get("role", "unknown")
-            except Exception:
-                role = "vae" if "vae" in Path(mp).name.lower() else "unknown"
-            if role == "vae" and not vae_override_path:
-                vae_override_path = mp
-            elif role in ("te1", "te2"):
-                te_overrides.append((mp, role))
+                    role_info = detect_module_role(Path(mp))
+                    role = role_info.get("role", "unknown")
+                except Exception:
+                    role = "vae" if "vae" in Path(mp).name.lower() else "unknown"
+                if role == "vae" and not vae_override_path:
+                    vae_override_path = mp
+                elif role in ("te1", "te2"):
+                    te_overrides.append((mp, role))
 
-        if vae_override_path and Path(vae_override_path).is_file():
-            try:
-                vae = AutoencoderKL.from_single_file(vae_override_path, torch_dtype=dtype)
-                pipe.vae = vae
-            except Exception as exc:
-                print(f"[native_worker] External VAE load warning: {exc}", file=sys.stderr)
+            if vae_override_path and Path(vae_override_path).is_file():
+                try:
+                    vae = AutoencoderKL.from_single_file(vae_override_path, torch_dtype=dtype)
+                    pipe.vae = vae
+                    del vae
+                except Exception as exc:
+                    print(f"[native_worker] External VAE load warning: {exc}", file=sys.stderr)
 
-        total_vram_bytes = 0
-        if device == "cuda":
-            try:
-                torch.backends.cuda.matmul.allow_tf32 = True
-                torch.backends.cudnn.allow_tf32 = True
-            except Exception:
-                pass
-            try:
-                total_vram_bytes = int(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory)
-            except Exception:
-                total_vram_bytes = 0
+            total_vram_bytes = 0
+            if device == "cuda":
+                try:
+                    torch.backends.cuda.matmul.allow_tf32 = True
+                    torch.backends.cudnn.allow_tf32 = True
+                except Exception:
+                    pass
+                try:
+                    total_vram_bytes = int(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory)
+                except Exception:
+                    total_vram_bytes = 0
 
-        pipe.to(device)
-        if should_enable_vae_tiling(total_vram_bytes):
-            if hasattr(pipe, "enable_vae_slicing"):
-                pipe.enable_vae_slicing()
-            if hasattr(pipe, "enable_vae_tiling"):
-                pipe.enable_vae_tiling()
-        else:
-            if hasattr(pipe, "disable_vae_tiling"):
-                pipe.disable_vae_tiling()
-            if hasattr(pipe, "disable_vae_slicing"):
-                pipe.disable_vae_slicing()
+            pipe.to(device)
+            if should_enable_vae_tiling(total_vram_bytes):
+                if hasattr(pipe, "enable_vae_slicing"):
+                    pipe.enable_vae_slicing()
+                if hasattr(pipe, "enable_vae_tiling"):
+                    pipe.enable_vae_tiling()
+            else:
+                if hasattr(pipe, "disable_vae_tiling"):
+                    pipe.disable_vae_tiling()
+                if hasattr(pipe, "disable_vae_slicing"):
+                    pipe.disable_vae_slicing()
 
-        if should_upcast_vae(total_vram_bytes, arch):
-            vae_cfg = getattr(getattr(pipe, "vae", None), "config", None)
-            if vae_cfg is not None and hasattr(vae_cfg, "force_upcast"):
-                vae_cfg.force_upcast = True
+            if should_upcast_vae(total_vram_bytes, arch):
+                vae_cfg = getattr(getattr(pipe, "vae", None), "config", None)
+                if vae_cfg is not None and hasattr(vae_cfg, "force_upcast"):
+                    vae_cfg.force_upcast = True
 
-        for te_path, role in te_overrides:
-            try:
-                _apply_text_encoder_override(pipe, te_path, role, device, dtype)
-            except Exception as exc:
-                print(f"[native_worker] External TE ({role}) load warning: {exc}", file=sys.stderr)
+            for te_path, role in te_overrides:
+                try:
+                    _apply_text_encoder_override(pipe, te_path, role, device, dtype)
+                except Exception as exc:
+                    print(f"[native_worker] External TE ({role}) load warning: {exc}", file=sys.stderr)
 
-        # Share components cleanly with img2img pipeline (zero extra VRAM!)
-        img2img_cls = StableDiffusionXLImg2ImgPipeline if arch == "sdxl" else StableDiffusionImg2ImgPipeline
-        img2img_pipe = img2img_cls(**pipe.components)
+            # Share components cleanly with img2img pipeline (zero extra VRAM!)
+            img2img_cls = StableDiffusionXLImg2ImgPipeline if arch == "sdxl" else StableDiffusionImg2ImgPipeline
+            img2img_pipe = img2img_cls(**pipe.components)
 
-        self.pipe = pipe
-        self.img2img_pipe = img2img_pipe
-        self.arch = arch
-        self.loaded_checkpoint = norm_ckpt
-        self.loaded_vae = norm_vae
-        self.loaded_modules = norm_mods
-        self.loaded_loras = {}
-        self.active_lora_signature = ""
-        self.compel_cache_key = None
-        self.compel_instance = None
+            self.pipe = pipe
+            self.img2img_pipe = img2img_pipe
+            self.arch = arch
+            self.loaded_checkpoint = norm_ckpt
+            self.loaded_vae = norm_vae
+            self.loaded_modules = norm_mods
+            self.loaded_loras = {}
+            self.active_lora_signature = ""
+            self.compel_cache_key = ""
+            self.compel_instance = None
+            del pipe, img2img_pipe
+        except Exception:
+            if pipe is not None:
+                try:
+                    pipe.to("cpu")
+                except Exception:
+                    pass
+            del pipe, img2img_pipe
+            self._unload()
+            raise
 
     def _sync_loras(self, loras: list[dict[str, Any]]) -> None:
         """Hot-swap LoRA adapters on the pinned pipeline without reloading the base checkpoint."""
@@ -872,6 +944,7 @@ class NativeWorker:
         cond_kwargs: dict[str, Any] = {}
         base_out: Any = None
         hr_input: Any = None
+        img: Any = None
         try:
             cond_kwargs = self._encode_prompts(clean_prompt, req.get("negative_prompt", ""), clip_skip)
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -999,6 +1072,9 @@ class NativeWorker:
                 png_bytes = embed_png_parameters(img, params_text)
                 images_b64.append(base64.b64encode(png_bytes).decode("ascii"))
                 infotexts.append(params_text)
+                base_out = None
+                hr_input = None
+                img = None
 
             return {
                 "images": images_b64,
@@ -1013,7 +1089,9 @@ class NativeWorker:
             cond_kwargs.clear()
             base_out = None
             hr_input = None
-            self._release_cuda_memory(full=False)
+            img = None
+            self._restore_vae_dtype()
+            self._release_cuda_memory(full=True)
 
     def handle_hires_fix(self, req: dict[str, Any]) -> dict[str, Any]:
         import torch
@@ -1042,8 +1120,14 @@ class NativeWorker:
         src_img = Image.open(io.BytesIO(base64.b64decode(raw_b64))).convert("RGB")
 
         hr_scale = float(req.get("hr_scale", 1.5))
-        target_w = round_to_8(src_img.width * hr_scale)
-        target_h = round_to_8(src_img.height * hr_scale)
+        req_tw = int(req.get("target_width") or 0)
+        req_th = int(req.get("target_height") or 0)
+        if req_tw > 0 and req_th > 0:
+            target_w = round_to_8(min(3072, max(64, req_tw)))
+            target_h = round_to_8(min(3072, max(64, req_th)))
+        else:
+            target_w = round_to_8(min(3072, src_img.width * hr_scale))
+            target_h = round_to_8(min(3072, src_img.height * hr_scale))
         upscaler = str(req.get("hr_upscaler") or "Latent")
         upscaler_dirs = [Path(p) for p in (req.get("upscaler_dirs") or [])]
 
@@ -1057,18 +1141,21 @@ class NativeWorker:
         clip_skip = int(req.get("clip_skip", 2))
         used_seed = resolve_seed(req.get("seed", -1))
 
-        up_img = _upscale_image(src_img, upscaler, target_w, target_h, upscaler_dirs)
-        if self._is_cancelled():
-            raise GenerationCancelled("Generation cancelled by user.")
+        up_img: Any = None
+        out_img: Any = None
         cond_kwargs: dict[str, Any] = {}
         hr_kwargs: dict[str, Any] = {}
         try:
+            up_img = _upscale_image(src_img, upscaler, target_w, target_h, upscaler_dirs)
+            src_img = None
+            if self._is_cancelled():
+                raise GenerationCancelled("Generation cancelled by user.")
             cond_kwargs = self._encode_prompts(clean_prompt, req.get("negative_prompt", ""), clip_skip)
             device = "cuda" if torch.cuda.is_available() else "cpu"
             gen = torch.Generator(device=device).manual_seed(used_seed)
             cb = self._make_step_callback(hr_actual_steps, "hires", 5.0, 92.0)
 
-            hr_kwargs: dict[str, Any] = {
+            hr_kwargs = {
                 **cond_kwargs,
                 "image": up_img,
                 "strength": denoising,
@@ -1084,35 +1171,39 @@ class NativeWorker:
 
             with torch.inference_mode():
                 out_img = self.img2img_pipe(**hr_kwargs).images[0]
+
+            params_text = build_a1111_parameters(
+                prompt=clean_prompt,
+                negative_prompt=req.get("negative_prompt", ""),
+                steps=base_steps,
+                sampler=sampler_name,
+                scheduler=scheduler_name,
+                cfg_scale=cfg_scale,
+                seed=used_seed,
+                width=target_w,
+                height=target_h,
+                model=Path(ckpt_path).stem,
+                clip_skip=clip_skip,
+                vae=Path(vae_path).name if vae_path else "",
+                text_encoders=[Path(m).name for m in module_paths if m != vae_path],
+                enable_hr=True,
+                hr_scale=hr_scale,
+                hr_steps=hr_steps_raw,
+                hr_upscaler=upscaler,
+                hr_cfg=hr_cfg_raw if hr_cfg_raw > 0 else None,
+                denoising_strength=denoising,
+                loras=resolved_loras,
+                engine="Plinth Native",
+            )
+            png_bytes = embed_png_parameters(out_img, params_text)
         finally:
             cond_kwargs.clear()
             hr_kwargs.clear()
-            self._release_cuda_memory(full=False)
-
-        params_text = build_a1111_parameters(
-            prompt=clean_prompt,
-            negative_prompt=req.get("negative_prompt", ""),
-            steps=base_steps,
-            sampler=sampler_name,
-            scheduler=scheduler_name,
-            cfg_scale=cfg_scale,
-            seed=used_seed,
-            width=target_w,
-            height=target_h,
-            model=Path(ckpt_path).stem,
-            clip_skip=clip_skip,
-            vae=Path(vae_path).name if vae_path else "",
-            text_encoders=[Path(m).name for m in module_paths if m != vae_path],
-            enable_hr=True,
-            hr_scale=hr_scale,
-            hr_steps=hr_steps_raw,
-            hr_upscaler=upscaler,
-            hr_cfg=hr_cfg_raw if hr_cfg_raw > 0 else None,
-            denoising_strength=denoising,
-            loras=resolved_loras,
-            engine="Plinth Native",
-        )
-        png_bytes = embed_png_parameters(out_img, params_text)
+            src_img = None
+            up_img = None
+            out_img = None
+            self._restore_vae_dtype()
+            self._release_cuda_memory(full=True)
         return {
             "images": [base64.b64encode(png_bytes).decode("ascii")],
             "all_seeds": [used_seed],
@@ -1185,18 +1276,23 @@ class NativeWorker:
                 else:
                     emit({"type": "response", "id": req_id, "ok": False, "error": f"Unknown command: {cmd}"})
             except GenerationCancelled as exc:
+                err_msg = str(exc)
+                exc.__traceback__ = None
                 self._clear_cancel()
-                try:
-                    import torch
-
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                except Exception:
-                    pass
-                emit({"type": "response", "id": req_id, "ok": False, "cancelled": True, "error": str(exc)})
+                self._restore_vae_dtype()
+                self._release_cuda_memory(full=True)
+                emit({"type": "response", "id": req_id, "ok": False, "cancelled": True, "error": err_msg})
             except Exception as exc:
+                err_msg = f"{exc}"
                 tb = traceback.format_exc(limit=8)
-                emit({"type": "response", "id": req_id, "ok": False, "error": f"{exc}", "traceback": tb})
+                exc.__traceback__ = None
+                is_oom = "out of memory" in err_msg.lower()
+                if cmd == "load" and is_oom:
+                    self._unload()
+                else:
+                    self._restore_vae_dtype()
+                    self._release_cuda_memory(full=True)
+                emit({"type": "response", "id": req_id, "ok": False, "error": err_msg, "traceback": tb})
 
 
 def main() -> None:

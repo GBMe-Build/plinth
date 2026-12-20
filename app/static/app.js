@@ -508,11 +508,20 @@ function setModelFamily(val) {
   $("ponyScoreToggleWrap").classList.toggle("hidden", val !== "pony");
 }
 
+const GOAL_HINTS = {
+  person: "Person / Character (20–40 photos): Strips hair, eye & skin tags so your trigger learns the person's identity across any outfit or scene.",
+  detail: "Detail / Feature (30–60 photos): Skin pores, eyes, or anatomy. Uses gentler LR + LoCon conv layers so the texture generalizes to anyone.",
+  style: "Style / Lighting (40–80+ photos): Strips lighting, lens & mood words so your trigger absorbs the visual aesthetic cleanly.",
+  pose: "Pose / Concept (20–40 photos): Strips posture & angle terms so your trigger captures the pose across different people.",
+};
+
 function setTrainingGoal(val) {
   state.trainingGoal = val;
   document.querySelectorAll("#goalGrid .goal-card").forEach((c) => {
     c.classList.toggle("active", c.dataset.goal === val);
   });
+  const hint = $("goalSelectedHint");
+  if (hint) hint.textContent = GOAL_HINTS[val] || GOAL_HINTS.person;
 }
 
 function setVaeMode(val) {
@@ -2965,7 +2974,7 @@ function readGeneratePayload(overrides = {}) {
     payload.distilled_cfg_scale = numberOr($("genDistilledCfg").value, 3.5);
   }
   const overrideSettings = {};
-  const clipSkip = $("genClipSkipSelect") ? $("genClipSkipSelect").value : "auto";
+  const clipSkip = $("genClipSkip") ? $("genClipSkip").value : "2";
   if (clipSkip && clipSkip !== "auto") overrideSettings.CLIP_stop_at_last_layers = Number(clipSkip);
   const vae = $("genVaeSelect") ? $("genVaeSelect").value : "Automatic";
   if (vae && vae !== "Automatic") overrideSettings.sd_vae = vae;
@@ -3102,9 +3111,8 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
       ? state.genExtraModules.map((m) => m.filename || m.name).filter(Boolean)
       : [];
     payload.loras = Array.isArray(state.genLoras) ? state.genLoras.map(loraPayloadEntry) : [];
-    const csSel = $("genClipSkipSelect") ? $("genClipSkipSelect").value : "";
-    const csNum = $("genClipSkip") ? Number($("genClipSkip").value || 2) : 2;
-    payload.clip_skip = (csSel && csSel !== "auto") ? Number(csSel) : csNum;
+    const csRaw = $("genClipSkip") ? $("genClipSkip").value : "2";
+    payload.clip_skip = (csRaw && csRaw !== "auto") ? (Number(csRaw) || 2) : 2;
     payload.enable_face_detailer = Boolean($("genEnableFaceDetailer") && $("genEnableFaceDetailer").checked);
     payload.face_denoise = $("genFaceDenoise") ? Number($("genFaceDenoise").value || 0.4) : 0.4;
     payload.face_steps = $("genFaceSteps") ? Number($("genFaceSteps").value || 16) : 16;
@@ -3149,9 +3157,12 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
       state.genGallery = [{
         id: "gen_" + Date.now() + "_" + lastIdx,
         dataUrl: meta.url || dataUrl,
+        origDataUrl: !isHires ? (meta.url || dataUrl) : null,
         filename: meta.filename || clientFallbackFilename(usedSeed, isHires),
         width: meta.width || null,
         height: meta.height || null,
+        origWidth: Number(payload.width) || meta.width || null,
+        origHeight: Number(payload.height) || meta.height || null,
         seed: usedSeed,
         isHires,
         params: { ...payload, seed: usedSeed, n_iter: 1 },
@@ -3364,20 +3375,34 @@ async function applyHiresFixToGalleryItem(item) {
   let hrCfg = readHrCfgInput();
   if (!(hrCfg > 0) && item.params && numberOr(item.params.hr_cfg, 0) > 0) hrCfg = Number(item.params.hr_cfg);
 
-  let srcW = item.width;
-  let srcH = item.height;
-  if (!srcW || !srcH) {
-    const dims = await readImageDimensions(item.dataUrl);
+  if (!item.isHires && !item.origDataUrl) {
+    item.origDataUrl = item.dataUrl;
+  }
+  const sourceUrl = item.origDataUrl || item.dataUrl;
+  let baseW = item.origWidth || (item.params && item.params.width) || item.width;
+  let baseH = item.origHeight || (item.params && item.params.height) || item.height;
+  if (!baseW || !baseH) {
+    const dims = await readImageDimensions(sourceUrl);
     if (dims) {
-      srcW = dims.width;
-      srcH = dims.height;
-    } else {
-      srcW = item.params.width;
-      srcH = item.params.height;
+      baseW = dims.width;
+      baseH = dims.height;
     }
   }
-  const targetW = roundTo8(srcW * scale);
-  const targetH = roundTo8(srcH * scale);
+  if (baseW && baseH) {
+    item.origWidth = baseW;
+    item.origHeight = baseH;
+  }
+  const srcW = baseW;
+  const srcH = baseH;
+  let targetW = roundTo8(baseW * scale);
+  let targetH = roundTo8(baseH * scale);
+  const MAX_HR_EDGE = 3072;
+  if (targetW > MAX_HR_EDGE || targetH > MAX_HR_EDGE) {
+    const ratio = Math.min(MAX_HR_EDGE / targetW, MAX_HR_EDGE / targetH);
+    targetW = roundTo8(targetW * ratio);
+    targetH = roundTo8(targetH * ratio);
+    showToast("Clamped Hires Fix target to " + targetW + "×" + targetH + " to stay within safe VRAM limits.", 4500);
+  }
 
   item.hiresBusy = true;
   item.hiresProgress = 0;
@@ -3399,7 +3424,8 @@ async function applyHiresFixToGalleryItem(item) {
 
   const isNativeHr = state.activeEngine === "native";
   try {
-    const imageData = await imageSrcToDataUrl(item.dataUrl);
+    const imageData = await imageSrcToDataUrl(sourceUrl);
+    const hrClipRaw = $("genClipSkip") ? $("genClipSkip").value : "2";
     const hrBody = isNativeHr
       ? {
           image_b64: imageData,
@@ -3413,9 +3439,11 @@ async function applyHiresFixToGalleryItem(item) {
           scheduler: (item.params && item.params.scheduler) || ($("genSchedulerSelect") ? $("genSchedulerSelect").value : "Automatic"),
           steps: (item.params && item.params.steps) || Number($("genSteps") ? $("genSteps").value : 28),
           cfg_scale: (item.params && item.params.cfg_scale) || Number($("genCfg") ? $("genCfg").value : 6.5),
-          clip_skip: $("genClipSkip") ? Number($("genClipSkip").value || 2) : 2,
+          clip_skip: (hrClipRaw && hrClipRaw !== "auto") ? (Number(hrClipRaw) || 2) : 2,
           width: srcW,
           height: srcH,
+          target_width: targetW,
+          target_height: targetH,
           seed: item.seed,
           hr_scale: scale,
           hr_second_pass_steps: hrSteps,
@@ -3557,12 +3585,11 @@ async function inspectPngInfoFile(file) {
 function renderPngInfoResult(res) {
   $("pngInfoResultWrap").classList.remove("hidden");
   const badge = $("pngInfoSourceBadge");
-  badge.textContent = res.source === "forge" ? "Forge Neo API" : "Local Pillow";
+  badge.textContent = "Local Pillow";
   $("pngInfoRaw").textContent = res.raw_parameters || "No A1111/Forge generation parameters found in this image.";
 
   const hasMeta = Boolean(res.has_metadata && res.parsed);
   $("pngInfoSendToGenBtn").disabled = !hasMeta;
-  if ($("pngInfoSendToGenBtn2")) $("pngInfoSendToGenBtn2").disabled = !hasMeta;
 
   const container = $("pngInfoParsedFields");
   container.innerHTML = "";
@@ -3767,8 +3794,8 @@ async function sendPngInfoToGenerate() {
   }
 
   // CLIP skip
-  if (p.clip_skip != null && $("genClipSkipSelect")) {
-    ensureSelectOption($("genClipSkipSelect"), String(p.clip_skip));
+  if (p.clip_skip != null && $("genClipSkip")) {
+    ensureSelectOption($("genClipSkip"), String(p.clip_skip));
     applied.push("CLIP skip " + p.clip_skip);
   }
 
@@ -3800,16 +3827,10 @@ async function sendPngInfoToGenerate() {
     applied.push("seed " + p.seed);
   }
 
-  // Hires Fix — check the box and make sure the settings are visible
+  // Hires Fix — sync checkbox and show/hide settings body
   const hrOn = Boolean(p.enable_hr);
   $("genEnableHr").checked = hrOn;
-  const hrFields = $("genHrFields");
-  if (hrFields) {
-    hrFields.classList.remove("hidden");
-    hrFields.classList.toggle("disabled-panel", !hrOn);
-    const details = hrFields.closest("details");
-    if (details && hrOn) details.open = true;
-  }
+  syncGenHiresVisibility();
   if (hrOn) {
     selectOptionCaseInsensitive($("genHrUpscaler"), p.hr_upscaler || "None");
     if (p.hr_scale != null) $("genHrScale").value = String(p.hr_scale);
@@ -4078,8 +4099,21 @@ function wirePlinthEvents() {
       }
     };
   }
+  if ($("genEnableHr")) {
+    $("genEnableHr").onchange = syncGenHiresVisibility;
+    syncGenHiresVisibility();
+  }
+  ["resetSuggestedPromptsBtn", "savePromptsBtn", "addSamplePromptBtn"].forEach((btnId) => {
+    const el = $(btnId);
+    if (!el) return;
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (btnId === "addSamplePromptBtn" && $("samplePromptsDetails")) {
+        $("samplePromptsDetails").open = true;
+      }
+    });
+  });
   if ($("pngInfoSendToGenBtn")) $("pngInfoSendToGenBtn").onclick = sendPngInfoToGenerate;
-  if ($("pngInfoSendToGenBtn2")) $("pngInfoSendToGenBtn2").onclick = sendPngInfoToGenerate;
   if ($("pngInfoCopyRawBtn")) {
     $("pngInfoCopyRawBtn").onclick = async () => {
       try {
@@ -4129,7 +4163,7 @@ function applyModelPreset(presetId, announce = true) {
   $("genHeight").value = String(preset.height);
   $("genCfg").value = String(preset.cfg);
   $("genSteps").value = String(preset.steps);
-  $("genClipSkipSelect").value = preset.clipSkip;
+  if ($("genClipSkip")) ensureSelectOption($("genClipSkip"), preset.clipSkip);
   ensureSelectOption($("genSamplerSelect"), preset.sampler);
   ensureSelectOption($("genSchedulerSelect"), preset.scheduler);
   const distilledWrap = $("genDistilledCfgWrap");
@@ -4145,11 +4179,25 @@ function applyModelPreset(presetId, announce = true) {
   if (announce) showToast(preset.label + " preset applied — you can still tweak any field.");
 }
 
+function syncGenHiresVisibility() {
+  const hrFields = $("genHrFields");
+  const hrCheck = $("genEnableHr");
+  if (!hrFields || !hrCheck) return;
+  hrFields.classList.toggle("hidden", !hrCheck.checked);
+  hrFields.classList.remove("disabled-panel");
+}
+
 function renderGenActiveModules() {
   const host = $("genActiveModules");
+  const countBadge = $("genOverridesCountBadge");
+  const mods = state.genExtraModules || [];
+  if (countBadge) {
+    countBadge.textContent = String(mods.length);
+    countBadge.classList.toggle("hidden", mods.length === 0);
+  }
   if (!host) return;
   host.innerHTML = "";
-  (state.genExtraModules || []).forEach((m, idx) => {
+  mods.forEach((m, idx) => {
     const chip = document.createElement("div");
     chip.className = "lora-chip";
     const badge = document.createElement("span");
@@ -4598,7 +4646,7 @@ function applyRecipeToGenerate(recipe) {
   }
   if ($("genSteps") && recipe.steps) $("genSteps").value = String(recipe.steps);
   if ($("genCfg") && recipe.cfg_scale) $("genCfg").value = String(recipe.cfg_scale);
-  if ($("genClipSkip") && recipe.clip_skip) $("genClipSkip").value = String(recipe.clip_skip);
+  if ($("genClipSkip") && recipe.clip_skip != null) ensureSelectOption($("genClipSkip"), String(recipe.clip_skip));
   if ($("genWidth") && recipe.width) $("genWidth").value = String(recipe.width);
   if ($("genHeight") && recipe.height) $("genHeight").value = String(recipe.height);
 
@@ -4628,6 +4676,7 @@ function applyRecipeToGenerate(recipe) {
   }
   if ($("genEnableHr") && recipe.enable_hr !== undefined) {
     $("genEnableHr").checked = Boolean(recipe.enable_hr);
+    syncGenHiresVisibility();
   }
   if ($("genHrScale") && recipe.hr_scale) $("genHrScale").value = String(recipe.hr_scale);
   if ($("genHrUpscaler") && recipe.hr_upscaler) {

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 
@@ -114,6 +115,8 @@ class NativeEngineManager:
             "message": "",
         }
         self._last_error: Optional[str] = None
+        self._stderr_tail: deque[str] = deque(maxlen=200)
+        self._stderr_thread: Optional[threading.Thread] = None
 
     # ------------------------------------------------------------------
     # Engine Selection Persistence (default: "forge" until verified)
@@ -157,6 +160,7 @@ class NativeEngineManager:
         py_parts = [p for p in [extras_dir, repo_root, env.get("PYTHONPATH", "")] if p]
         env["PYTHONPATH"] = os.pathsep.join(py_parts)
         env["PYTHONUNBUFFERED"] = "1"
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
         if self._worker_cmd_override:
             cmd = [*self._worker_cmd_override, "--cancel-flag", self._cancel_flag_path]
@@ -170,6 +174,41 @@ class NativeEngineManager:
         py = find_native_python()
         worker_script = str(Path(__file__).resolve().parent / "native_worker.py")
         return [py, "-u", worker_script, "--cancel-flag", self._cancel_flag_path], env
+
+    def _start_stderr_drain(self, proc: subprocess.Popen[str]) -> None:
+        stream = proc.stderr
+        if stream is None:
+            return
+        self._stderr_tail.clear()
+
+        def _drain() -> None:
+            try:
+                for raw_line in stream:
+                    line = raw_line.rstrip("\r\n")
+                    if line:
+                        self._stderr_tail.append(line)
+                        try:
+                            print(line if line.startswith("[native_worker]") else f"[native_worker] {line}", file=sys.stderr, flush=True)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_drain, name="plinth-native-worker-stderr", daemon=True)
+        t.start()
+        self._stderr_thread = t
+
+    def _get_stderr_tail_text(self, max_chars: int = 1000) -> str:
+        t = self._stderr_thread
+        if t is not None and t.is_alive():
+            try:
+                t.join(timeout=0.25)
+            except Exception:
+                pass
+        if not self._stderr_tail:
+            return ""
+        text = "\n".join(list(self._stderr_tail))
+        return text[-max_chars:] if len(text) > max_chars else text
 
     def _ensure_worker_started_locked(self) -> subprocess.Popen[str]:
         if self._proc is not None and self._proc.poll() is None:
@@ -186,13 +225,12 @@ class NativeEngineManager:
             env=env,
             start_new_session=True,
         )
+        self._start_stderr_drain(self._proc)
         # Wait for initial {"type": "ready"} handshake
         assert self._proc.stdout is not None
         ready_line = self._proc.stdout.readline()
         if not ready_line:
-            err = ""
-            if self._proc.stderr:
-                err = self._proc.stderr.read()[:1000]
+            err = self._get_stderr_tail_text(1000)
             self._proc = None
             self._state = "stopped"
             raise RuntimeError(f"Native worker failed to start: {err or 'no output'}")
@@ -221,12 +259,7 @@ class NativeEngineManager:
             while True:
                 line = proc.stdout.readline()
                 if not line:
-                    stderr_tail = ""
-                    if proc.stderr:
-                        try:
-                            stderr_tail = proc.stderr.read()[-1000:]
-                        except Exception:
-                            pass
+                    stderr_tail = self._get_stderr_tail_text(1000)
                     with self._lock:
                         self._proc = None
                         self._state = "stopped"
