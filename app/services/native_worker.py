@@ -723,15 +723,30 @@ class NativeWorker:
                         "prompt_embeds": pos_embeds.detach(),
                         "negative_prompt_embeds": neg_embeds.detach(),
                     }
-        except Exception:
+        except Exception as exc:
             # Built-in fallback: strip weight syntax cleanly into chunked prompt string + pass clip_skip
+            print(
+                f"[native_worker] Compel unavailable/failed ({exc}); using Diffusers prompt encoder.",
+                file=sys.stderr,
+            )
             chunks = parse_weighted_prompt(prompt)
             flat_pos = ", ".join("".join(t for t, _ in c).strip() for c in chunks if c)
             neg_chunks = parse_weighted_prompt(negative_prompt) if negative_prompt else []
             flat_neg = ", ".join("".join(t for t, _ in c).strip() for c in neg_chunks if c)
             out: dict[str, Any] = {"prompt": flat_pos, "negative_prompt": flat_neg}
-            if clip_skip and int(clip_skip) > 1:
-                out["clip_skip"] = int(clip_skip)
+            # Map A1111/Forge-style CLIP Skip to Diffusers' clip_skip argument.
+            # SDXL: Diffusers already uses hidden_states[-2] (A1111 CLIP Skip 2) when clip_skip is None,
+            #       and indexes hidden_states[-(clip_skip + 2)] otherwise -> pass clip_skip - 2 only above 2.
+            # SD1.5: Diffusers indexes hidden_states[-(clip_skip + 1)] -> pass clip_skip - 1 above 1.
+            try:
+                cs = int(clip_skip) if clip_skip else 0
+            except (TypeError, ValueError):
+                cs = 0
+            if self.arch == "sdxl":
+                if cs > 2:
+                    out["clip_skip"] = cs - 2
+            elif cs > 1:
+                out["clip_skip"] = cs - 1
             return out
 
     def _make_step_callback(self, total_steps: int, phase: str, base_pct: float, span_pct: float):
@@ -888,8 +903,8 @@ class NativeWorker:
                     "callback_on_step_end_tensor_inputs": ["latents"],
                 }
                 if self.arch == "sdxl":
-                    pipe_kwargs["original_size"] = (width, height)
-                    pipe_kwargs["target_size"] = (width, height)
+                    pipe_kwargs["original_size"] = (height, width)
+                    pipe_kwargs["target_size"] = (height, width)
                     pipe_kwargs["crops_coords_top_left"] = (0, 0)
                 if use_latent_hr:
                     pipe_kwargs["output_type"] = "latent"
@@ -929,8 +944,8 @@ class NativeWorker:
                         "callback_on_step_end_tensor_inputs": ["latents"],
                     }
                     if self.arch == "sdxl":
-                        hr_kwargs["original_size"] = (target_w, target_h)
-                        hr_kwargs["target_size"] = (target_w, target_h)
+                        hr_kwargs["original_size"] = (target_h, target_w)
+                        hr_kwargs["target_size"] = (target_h, target_w)
                         hr_kwargs["crops_coords_top_left"] = (0, 0)
                     with torch.inference_mode():
                         img = self.img2img_pipe(**hr_kwargs).images[0]
@@ -1063,8 +1078,8 @@ class NativeWorker:
                 "callback_on_step_end": cb,
             }
             if self.arch == "sdxl":
-                hr_kwargs["original_size"] = (target_w, target_h)
-                hr_kwargs["target_size"] = (target_w, target_h)
+                hr_kwargs["original_size"] = (target_h, target_w)
+                hr_kwargs["target_size"] = (target_h, target_w)
                 hr_kwargs["crops_coords_top_left"] = (0, 0)
 
             with torch.inference_mode():
