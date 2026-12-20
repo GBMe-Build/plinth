@@ -17,6 +17,8 @@ mkdir -p \
   /workspace/plinth/presets \
   /workspace/plinth/gallery \
   /workspace/plinth/native_extras \
+  /workspace/plinth/datasets \
+  /workspace/plinth/train_cache \
   "$LOG_DIR"
 
 echo "[Plinth] Ensuring uv is available..."

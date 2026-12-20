@@ -698,6 +698,8 @@
           <p class="muted">Crop photos to exact SDXL dimensions before JoyCaption runs, so captions only describe what's inside the frame.</p>
         </div>
         <div class="row-actions">
+          <button type="button" class="btn secondary" id="openPodDatasetsBtn" title="Clone or import a dataset snapshot saved on this pod">Load from Pod</button>
+          <button type="button" class="btn secondary" id="saveToPodStep2Btn" title="Save this cropped dataset &amp; captions directly to /workspace/plinth/datasets/ for instant A/B runs">Save to Pod</button>
           <label class="btn secondary file-btn">
             Import Dataset ZIP
             <input type="file" id="zipImportInput" accept=".zip" hidden />
@@ -968,12 +970,27 @@
     <section id="step-4" class="step-panel">
       <div class="page-head">
         <div>
-          <h1>Train, Test in Forge Neo &amp; Download</h1>
-          <p class="muted">Every saved epoch drops straight into Forge Neo's LoRA folder—compare epochs live and stop early once it's nailed.</p>
+          <h1>Train, Evaluate &amp; Download</h1>
+          <p class="muted">Every saved epoch drops straight into Plinth Native's LoRA library—compare epochs in Generate or Eval Lab and stop early once it's nailed.</p>
         </div>
         <div class="row-actions">
-          <a id="openForgeBtn" href="#" target="_blank" rel="noopener" class="btn secondary">Open Forge Neo ↗</a>
-          <a id="downloadDatasetZipBtn" href="#" class="btn secondary">Download Dataset + Captions ZIP</a>
+          <button type="button" class="btn secondary" id="openPodDatasetsStep4Btn" title="Load or clone a saved dataset snapshot from this pod">Load from Pod</button>
+          <button type="button" class="btn secondary" id="saveToPodStep4Btn" title="Save this dataset snapshot directly on the pod for instant A/B runs">Save to Pod</button>
+          <a id="downloadDatasetZipBtn" href="#" download class="btn secondary">Download Dataset + Captions ZIP</a>
+        </div>
+      </div>
+
+      <!-- Training Engine Toggle (Kohya | Plinth Native) -->
+      <div class="card" style="margin-bottom: 16px;">
+        <div class="card-head-row">
+          <div>
+            <h2 class="card-title">Training Engine</h2>
+            <p class="muted small" id="trainEngineHint">Side-by-side A/B mode: switch between Kohya sd-scripts and Plinth Native (TF32 + Fused SDPA + GPU-resident latent cache).</p>
+          </div>
+          <div class="segmented" id="trainEngineGroup" role="group" aria-label="Training Engine">
+            <button type="button" class="seg-btn active" data-engine="kohya">Kohya</button>
+            <button type="button" class="seg-btn" data-engine="native">Plinth Native</button>
+          </div>
         </div>
       </div>
 
@@ -981,7 +998,7 @@
       <div class="card">
         <div class="card-head-row">
           <div>
-            <h2 class="card-title">Auto-Scaled Kohya Training Plan</h2>
+            <h2 class="card-title" id="trainPlanTitle">Auto-Scaled Training Plan</h2>
             <p class="summary-highlight" id="planSummaryText">Configure project and upload photos to calculate training math.</p>
           </div>
           <button type="button" class="btn ghost sm" id="toggleAdvancedBtn">Advanced Settings ▾</button>
@@ -1001,6 +1018,53 @@
             <label class="field compact"><span>Text Encoder LR</span><input type="number" id="advTeLr" step="0.00001" /></label>
             <label class="field compact"><span>Network Dim</span><input type="number" id="advDim" step="4" min="4" max="256" /></label>
             <label class="field compact"><span>Network Alpha</span><input type="number" id="advAlpha" step="4" min="1" max="256" /></label>
+          </div>
+          <div id="nativeAdvancedRow" class="form-row-4 hidden" style="margin-top: 12px;">
+            <label class="field compact">
+              <span>Optimizer</span>
+              <select id="advOptimizer">
+                <option value="">Auto (Fused AdamW ≥32GB)</option>
+                <option value="adamw_fused">AdamW (Fused CUDA)</option>
+                <option value="adamw8bit">AdamW8bit (bitsandbytes)</option>
+                <option value="adafactor">Adafactor</option>
+                <option value="prodigy">Prodigy</option>
+              </select>
+            </label>
+            <label class="field compact">
+              <span>LR Scheduler</span>
+              <select id="advLrScheduler">
+                <option value="cosine">Cosine</option>
+                <option value="cosine_with_restarts">Cosine w/ Restarts</option>
+                <option value="constant_with_warmup">Constant + Warmup</option>
+              </select>
+            </label>
+            <label class="field compact">
+              <span>Loss Function</span>
+              <select id="advLossType">
+                <option value="mse">MSE</option>
+                <option value="huber">Huber (Smooth)</option>
+              </select>
+            </label>
+            <label class="field compact">
+              <span>Grad Checkpointing</span>
+              <select id="advGradCkpt">
+                <option value="auto">Auto (Off ≥32GB L40S)</option>
+                <option value="off">Off (Fastest)</option>
+                <option value="on">On (Lowest VRAM)</option>
+              </select>
+            </label>
+            <label class="field compact">
+              <span>Tag Dropout (0–0.9)</span>
+              <input type="number" id="advTagDropout" min="0" max="0.9" step="0.05" value="0" />
+            </label>
+            <label class="field compact">
+              <span>Noise Offset</span>
+              <input type="number" id="advNoiseOffset" min="0" max="0.5" step="0.01" value="0" />
+            </label>
+            <label class="checkbox-label" style="align-self: end; padding-bottom: 6px;">
+              <input type="checkbox" id="advShuffleTags" checked />
+              <span>Shuffle Tags</span>
+            </label>
           </div>
           <div class="row-actions" style="margin-top: 12px;">
             <label class="checkbox-label"><input type="checkbox" id="advLocon" /><span>Enable LoCon Conv Layers</span></label>
@@ -1037,6 +1101,7 @@
             <button type="button" class="btn danger lg hidden" id="stopTrainingBtn">Stop Training (Keep Saved Epochs)</button>
           </div>
           <div class="train-metrics">
+            <span class="badge slate" id="trainEngineBadge">Kohya</span>
             <span class="badge slate" id="trainStatusBadge">Idle</span>
             <span class="muted small" id="trainMetricsText">Step 0 / 0 · Epoch 0 / 0</span>
           </div>
@@ -1053,7 +1118,7 @@
         <div class="card">
           <div class="card-head-row">
             <h2 class="card-title">Saved LoRA Epochs</h2>
-            <span class="badge emerald">Auto-linked to Forge Neo</span>
+            <span class="badge emerald">Ready in Plinth Native</span>
           </div>
           <div id="epochsList" class="epochs-list">
             <div class="empty-state">Finished epoch .safetensors files will appear here as soon as Epoch 1 completes.</div>
@@ -1071,7 +1136,7 @@
       <!-- Collapsed Raw Training Log Drawer -->
       <details class="card log-drawer" id="logDrawer" style="margin-top: 16px;">
         <summary class="log-drawer-summary">
-          <span>Raw Kohya Training Log <span class="muted small">(collapsed by default)</span></span>
+          <span>Raw Training Log <span class="muted small">(collapsed by default)</span></span>
         </summary>
         <div class="log-toolbar">
           <span id="logAutoFollowStatus" class="badge emerald">Auto-following</span>
@@ -1869,5 +1934,21 @@
   <script src="/static/merge.js"></script>
   <script src="/static/models.js"></script>
   <script src="/static/native.js"></script>
+
+  <!-- Pod Dataset Snapshots Modal -->
+  <div id="podDatasetsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Pod Dataset Snapshots">
+    <div class="modal-card" style="max-width: 720px; width: 92vw;">
+      <div class="card-head-row" style="margin-bottom: 12px;">
+        <div>
+          <h2 class="card-title">Saved Pod Dataset Snapshots</h2>
+          <p class="muted small">Stored locally in <code>/workspace/plinth/datasets/</code> — clone bit-for-bit identical copies in &lt;1 second for A/B runs.</p>
+        </div>
+        <button type="button" class="btn ghost sm" id="closePodDatasetsModalBtn">✕ Close</button>
+      </div>
+      <div id="podDatasetsList" class="pod-datasets-list">
+        <div class="empty-state">Loading pod snapshots…</div>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

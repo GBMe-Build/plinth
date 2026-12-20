@@ -58,9 +58,11 @@
     const defaultVal = options.defaultVal ?? 0.5;
     const title = options.title || "Block & Text Encoder Weights";
 
+    const isBakeWidget = idPrefix === "bake";
     const widgetState = {
       mode: "easy", // "easy" | "blocks" | "global"
       isSd15: false,
+      activeGoalPreset: null,
       easyWeights: {},
       blockWeights: {},
       teWeight: defaultVal,
@@ -118,11 +120,60 @@
         easyGroups.forEach((g) => { widgetState.easyWeights[g.id] = defaultVal; });
         blocks.forEach((b) => { widgetState.blockWeights[b.id] = defaultVal; });
         widgetState.teWeight = defaultVal;
+        widgetState.activeGoalPreset = null;
         render();
       };
       controls.appendChild(resetBtn);
       head.appendChild(controls);
       hostEl.appendChild(head);
+
+      // Built-in Goal Preset pill bar (SDXL / Pony only)
+      const goalPresets = (mergeState.catalog && mergeState.catalog.goal_presets) || [];
+      if (!widgetState.isSd15 && goalPresets.length) {
+        const presetBar = document.createElement("div");
+        presetBar.className = "goal-preset-bar";
+        presetBar.id = idPrefix + "GoalPresetBar";
+        const barLabel = document.createElement("span");
+        barLabel.className = "muted small goal-preset-label";
+        barLabel.textContent = "Goal Presets:";
+        presetBar.appendChild(barLabel);
+
+        const pillsWrap = document.createElement("div");
+        pillsWrap.className = "goal-preset-pills";
+        goalPresets.forEach((gp) => {
+          const pill = document.createElement("button");
+          pill.type = "button";
+          pill.className = "chip goal-preset-pill" + (widgetState.activeGoalPreset === gp.id ? " active" : "");
+          pill.dataset.goalPreset = gp.id;
+          pill.textContent = gp.label;
+          pill.title = gp.description || "";
+          pill.onclick = () => {
+            const ew = (isBakeWidget && gp.bake_easy_weights) ? gp.bake_easy_weights : gp.easy_weights;
+            const bw = (isBakeWidget && gp.bake_block_weights) ? gp.bake_block_weights : gp.block_weights;
+            const te = (isBakeWidget && gp.bake_text_encoder_weight !== undefined)
+              ? gp.bake_text_encoder_weight
+              : gp.text_encoder_weight;
+            if (ew) Object.assign(widgetState.easyWeights, ew);
+            if (bw) Object.assign(widgetState.blockWeights, bw);
+            if (te !== undefined && te !== null) widgetState.teWeight = Number(te);
+            widgetState.activeGoalPreset = gp.id;
+            if (widgetState.mode === "global") widgetState.mode = "blocks";
+            render();
+            toast("Applied goal preset: " + gp.label + " (editable)");
+          };
+          pillsWrap.appendChild(pill);
+        });
+        presetBar.appendChild(pillsWrap);
+
+        const activeObj = goalPresets.find((x) => x.id === widgetState.activeGoalPreset);
+        if (activeObj && activeObj.description) {
+          const descEl = document.createElement("div");
+          descEl.className = "muted small goal-preset-desc";
+          descEl.textContent = activeObj.description;
+          presetBar.appendChild(descEl);
+        }
+        hostEl.appendChild(presetBar);
+      }
 
       // SD 1.5 auto-hide notice
       if (widgetState.isSd15) {
@@ -157,6 +208,10 @@
       teInput.oninput = () => {
         widgetState.teWeight = Number(teInput.value);
         teValEl.textContent = widgetState.teWeight.toFixed(2);
+        if (widgetState.activeGoalPreset) {
+          widgetState.activeGoalPreset = null;
+          hostEl.querySelectorAll(".goal-preset-pill.active").forEach((el) => el.classList.remove("active"));
+        }
       };
       teBox.appendChild(teHead);
       teBox.appendChild(teInput);
@@ -205,6 +260,10 @@
             const v = Number(slider.value);
             widgetState.easyWeights[g.id] = v;
             valSpan.textContent = v.toFixed(2);
+            if (widgetState.activeGoalPreset) {
+              widgetState.activeGoalPreset = null;
+              hostEl.querySelectorAll(".goal-preset-pill.active").forEach((el) => el.classList.remove("active"));
+            }
             // Keep 20-block values synced so switching Easy -> 20 Blocks preserves adjustments
             (g.blocks || []).forEach((bid) => {
               widgetState.blockWeights[bid] = v;
@@ -244,6 +303,10 @@
             const v = Number(slider.value);
             widgetState.blockWeights[b.id] = v;
             valSpan.textContent = v.toFixed(2);
+            if (widgetState.activeGoalPreset) {
+              widgetState.activeGoalPreset = null;
+              hostEl.querySelectorAll(".goal-preset-pill.active").forEach((el) => el.classList.remove("active"));
+            }
           };
 
           cell.appendChild(bhead);

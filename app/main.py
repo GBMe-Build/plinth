@@ -16,7 +16,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import Body, FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Response, UploadFile
+from starlette.background import BackgroundTask
 from fastapi.responses import FileResponse, HTMLResponse, Response as StarletteResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -43,7 +44,10 @@ from app.models import (
     GenerateCaptionsRequest,
     ProjectSetupRequest,
     SamplePromptsRequest,
+    ClonePodDatasetRequest,
+    SavePodDatasetRequest,
     StartTrainingRequest,
+    TrainingEngineRequest,
     TrainingOverrides,
 )
 from app.services.captions import (
@@ -66,7 +70,10 @@ from app.services.imaging import (
     apply_crop_and_save,
     auto_match_image_orientations,
     export_dataset_zip,
+    export_dataset_zip_to_file,
     import_dataset_zip,
+    import_dataset_zip_file,
+    peek_dataset_zip_metadata,
     snap_to_64,
 )
 from app.services.png_info import (
@@ -74,6 +81,14 @@ from app.services.png_info import (
     parse_a1111_parameters,
 )
 from app.services.trainer import detect_kohya_environment, training_runner
+from app.services.native_trainer import native_trainer
+from app.services.pod_datasets import (
+    clone_pod_snapshot_to_project,
+    delete_pod_snapshot,
+    import_pod_snapshot_into_project,
+    list_pod_snapshots,
+    save_project_to_pod,
+)
 from app.routes_merge import record_generate_active_state, router as merge_router
 from app.routes_models import router as models_router
 from app.routes_native import router as native_router
@@ -102,7 +117,7 @@ app.include_router(merge_router)
 app.include_router(models_router)
 app.include_router(native_router)
 
-gpu_coordinator.register_live_checker("training", lambda: bool(training_runner.list_active()))
+gpu_coordinator.register_live_checker("training", lambda: bool(training_runner.list_active() or native_trainer.list_active()))
 gpu_coordinator.register_live_checker(
     "captioning",
     lambda: any(
@@ -681,40 +696,109 @@ def api_save_single_crop(slug: str, image_id: str, spec: CropSpec) -> dict[str, 
     return {"ok": True, "image": img, "images": images}
 
 
+def _unlink_silent(path_str: str) -> None:
+    try:
+        os.unlink(path_str)
+    except OSError:
+        pass
+
+
 @app.get("/api/projects/{slug}/dataset.zip")
-def api_export_dataset_zip(slug: str) -> Response:
+def api_export_dataset_zip(slug: str) -> FileResponse:
     project = _require_project(slug)
     subset_dir_str = project.get("cropped_dir")
     if not subset_dir_str or not Path(subset_dir_str).exists():
         raise HTTPException(status_code=400, detail="Apply crops first before downloading the dataset ZIP.")
-    zip_bytes = export_dataset_zip(project, Path(subset_dir_str))
-    return Response(
-        content=zip_bytes,
+    try:
+        tmp_path, _manifest = export_dataset_zip_to_file(project, Path(subset_dir_str))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return FileResponse(
+        path=tmp_path,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{slug}_dataset.zip"'},
+        filename=f"{slug}_dataset.zip",
+        background=BackgroundTask(_unlink_silent, str(tmp_path)),
     )
 
 
 @app.post("/api/projects/{slug}/import-zip")
-async def api_import_dataset_zip(slug: str, file: UploadFile = File(...)) -> dict[str, Any]:
+async def api_import_dataset_zip(
+    slug: str,
+    file: UploadFile = File(...),
+    apply_project_settings: bool = Form(default=True),
+) -> dict[str, Any]:
+    import tempfile as _tempfile
+
     project = _require_project(slug)
     dirs = project_store.ensure_project_dirs(slug)
-    zip_bytes = await file.read()
 
-    gpu = detect_gpu()
-    prelim_plan = calculate_training_plan(project=project, image_count=20, gpu_info=gpu)
-    subset_dir = project_store.get_cropped_subset_dir(
-        slug, int(prelim_plan["repeats"]), project.get("trigger_word", "ohwx")
-    )
+    fd, tmp_name = _tempfile.mkstemp(prefix="plinth_upload_", suffix=".zip")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
 
     try:
-        result = import_dataset_zip(zip_bytes, dirs["raw"], subset_dir)
+        with tmp_path.open("wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+
+        meta = peek_dataset_zip_metadata(tmp_path)
+        settings = meta.get("project_settings") or {}
+        existing_images = list(project.get("images", []))
+
+        if apply_project_settings and settings:
+            for k in (
+                "trigger_word",
+                "model_family",
+                "training_goal",
+                "focus_note",
+                "target_width",
+                "target_height",
+                "use_pony_score_tags",
+                "tags_only_captions",
+                "keep_full_resolution",
+                "training_overrides",
+                "sample_prompts",
+                "vae_mode",
+                "vae_path",
+                "training_engine",
+            ):
+                if k in settings and settings[k] is not None:
+                    project[k] = settings[k]
+
+        existing_cropped = project.get("cropped_dir")
+        if existing_images and existing_cropped and Path(existing_cropped).exists():
+            subset_dir = Path(existing_cropped)
+        else:
+            img_count = max(1, int(meta.get("image_count") or 1))
+            gpu = detect_gpu()
+            prelim_plan = calculate_training_plan(
+                project=project,
+                image_count=img_count,
+                gpu_info=gpu,
+                overrides=project.get("training_overrides"),
+            )
+            subset_dir = project_store.get_cropped_subset_dir(
+                slug, int(prelim_plan["repeats"]), project.get("trigger_word", "ohwx")
+            )
+
+        existing_names = {
+            str(im.get("cropped_filename") or im.get("raw_filename") or "")
+            for im in existing_images
+        }
+        result = import_dataset_zip_file(tmp_path, dirs["raw"], subset_dir, existing_filenames=existing_names)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid Dataset ZIP: {exc}") from exc
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
-    images = list(project.get("images", [])) + result["images"]
+    images = existing_images + result["images"]
     project["images"] = images
     project["cropped_dir"] = str(subset_dir)
+    if not existing_images:
+        project["dataset_sha256"] = result.get("dataset_sha256", "")
     project["mixed_orientations"] = _has_mixed_orientations(images)
     project = project_store.save_project(slug, project)
 
@@ -723,9 +807,88 @@ async def api_import_dataset_zip(slug: str, file: UploadFile = File(...)) -> dic
         "ok": True,
         "imported_count": result["imported_count"],
         "captions_count": result["captions_count"],
+        "dataset_sha256": result.get("dataset_sha256", ""),
+        "verified": result.get("verified"),
+        "project": project,
         "images": images,
         "readiness": readiness,
     }
+
+
+# ---------------------------------------------------------------------------
+# Local Pod Dataset Snapshots (/workspace/plinth/datasets/)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/pod-datasets")
+@app.get("/api/datasets/pod")
+def api_list_pod_datasets() -> dict[str, Any]:
+    return {"ok": True, "snapshots": list_pod_snapshots()}
+
+
+@app.post("/api/projects/{slug}/save-to-pod")
+@app.post("/api/projects/{slug}/export-pod")
+def api_save_project_to_pod(slug: str, body: Optional[SavePodDatasetRequest] = None) -> dict[str, Any]:
+    project = _require_project(slug)
+    subset_dir_str = project.get("cropped_dir")
+    if not subset_dir_str or not Path(subset_dir_str).exists():
+        raise HTTPException(status_code=400, detail="Apply crops first before saving to pod.")
+    req = body or SavePodDatasetRequest()
+    try:
+        snap = save_project_to_pod(
+            project=project,
+            subset_dir=Path(subset_dir_str),
+            snapshot_name=req.snapshot_name,
+            overwrite=req.overwrite,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "snapshot": snap}
+
+
+@app.post("/api/pod-datasets/{snapshot_slug}/clone")
+@app.post("/api/datasets/pod/{snapshot_slug}/clone-project")
+def api_clone_pod_dataset(snapshot_slug: str, body: Optional[ClonePodDatasetRequest] = None) -> dict[str, Any]:
+    req = body or ClonePodDatasetRequest()
+    try:
+        return clone_pod_snapshot_to_project(
+            snapshot_slug=snapshot_slug,
+            new_project_name=req.project_name,
+            training_engine=req.training_engine,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/projects/{slug}/import-pod/{snapshot_slug}")
+def api_import_pod_dataset(
+    slug: str,
+    snapshot_slug: str,
+    apply_project_settings: bool = Query(default=True),
+) -> dict[str, Any]:
+    project = _require_project(slug)
+    try:
+        return import_pod_snapshot_into_project(
+            snapshot_slug=snapshot_slug,
+            project=project,
+            apply_project_settings=apply_project_settings,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/pod-datasets/{snapshot_slug}")
+@app.delete("/api/datasets/pod/{snapshot_slug}")
+def api_delete_pod_dataset(snapshot_slug: str) -> dict[str, Any]:
+    try:
+        return delete_pod_snapshot(snapshot_slug)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1022,20 +1185,45 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
     )
     training_toml_path.write_text(training_toml, encoding="utf-8")
 
-    gpu_coordinator.acquire_for_heavy_task("training", detail=slug)
-    try:
-        status = training_runner.start_training(
-            slug=slug,
-            training_toml_path=training_toml_path,
-            plan=plan,
-            dry_run=body.dry_run,
-            startup_messages=startup_messages,
+    selected_engine = body.training_engine or project.get("training_engine") or "kohya"
+    if project.get("training_engine") != selected_engine:
+        project["training_engine"] = selected_engine
+        project_store.save_project(slug, project)
+
+    # Single-GPU safety: never run Kohya and Plinth Native simultaneously
+    if training_runner.list_active() or native_trainer.list_active():
+        raise HTTPException(
+            status_code=409,
+            detail="Another training run is already active on the GPU. Stop it or wait for it to finish first.",
         )
+
+    gpu_coordinator.acquire_for_heavy_task("training", detail=f"{slug} ({selected_engine})")
+    try:
+        if selected_engine == "native":
+            status = native_trainer.start_training(
+                slug=slug,
+                project=project,
+                subset_dir=Path(subset_dir_str),
+                plan=plan,
+                overrides=override_dict,
+                dry_run=body.dry_run,
+                startup_messages=startup_messages,
+            )
+        else:
+            status = training_runner.start_training(
+                slug=slug,
+                training_toml_path=training_toml_path,
+                plan=plan,
+                dry_run=body.dry_run,
+                startup_messages=startup_messages,
+            )
     except RuntimeError as exc:
+        gpu_coordinator.release_heavy_task("training")
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return {
         "ok": True,
+        "engine": selected_engine,
         "status": status,
         "plan": plan,
         "config_files": {
@@ -1046,10 +1234,25 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
     }
 
 
+@app.put("/api/projects/{slug}/training/engine")
+def api_set_training_engine(slug: str, body: TrainingEngineRequest) -> dict[str, Any]:
+    project = _require_project(slug)
+    project["training_engine"] = body.training_engine
+    project = project_store.save_project(slug, project)
+    return {"ok": True, "training_engine": project["training_engine"]}
+
+
 @app.post("/api/projects/{slug}/training/stop")
 def api_stop_training(slug: str) -> dict[str, Any]:
-    _require_project(slug)
-    status = training_runner.stop_training(slug)
+    project = _require_project(slug)
+    if any(a["slug"] == slug for a in native_trainer.list_active()):
+        status = native_trainer.stop_training(slug)
+    elif any(a["slug"] == slug for a in training_runner.list_active()):
+        status = training_runner.stop_training(slug)
+    elif project.get("training_engine") == "native":
+        status = native_trainer.stop_training(slug)
+    else:
+        status = training_runner.stop_training(slug)
     gpu_coordinator.release_heavy_task("training")
     return {"ok": True, "status": status}
 
@@ -1057,7 +1260,7 @@ def api_stop_training(slug: str) -> dict[str, Any]:
 @app.get("/api/training/active")
 def api_active_training() -> dict[str, Any]:
     """List training runs that are currently running/stopping so the UI can reattach after reload."""
-    active = training_runner.list_active()
+    active = training_runner.list_active() + native_trainer.list_active()
     for item in active:
         project = project_store.load_project(item["slug"]) or {}
         item["name"] = project.get("name") or item["slug"]
@@ -1066,8 +1269,18 @@ def api_active_training() -> dict[str, Any]:
 
 @app.get("/api/projects/{slug}/training/status")
 def api_training_status(slug: str) -> dict[str, Any]:
-    _require_project(slug)
-    return training_runner.get_status(slug)
+    project = _require_project(slug)
+    if any(a["slug"] == slug for a in native_trainer.list_active()):
+        return native_trainer.get_status(slug)
+    if any(a["slug"] == slug for a in training_runner.list_active()):
+        return training_runner.get_status(slug)
+    if project.get("training_engine") == "native" or native_trainer.has_state(slug):
+        st = native_trainer.get_status(slug)
+        if project.get("training_engine") == "native" or st.get("status") != "idle":
+            return st
+    st = training_runner.get_status(slug)
+    st.setdefault("engine", "kohya")
+    return st
 
 
 @app.get("/api/projects/{slug}/samples/{filename}")
@@ -1086,6 +1299,8 @@ def api_download_epoch(slug: str, filename: str) -> FileResponse:
     _require_project(slug)
     dirs = project_store.ensure_project_dirs(slug)
     safe_name = Path(filename).name
+    if Path(safe_name).suffix.lower() not in {".safetensors", ".json"}:
+        raise HTTPException(status_code=400, detail="Only .safetensors and .json files can be downloaded.")
     target = dirs["output"] / safe_name
     if not target.exists():
         raise HTTPException(status_code=404, detail="Epoch file not found.")

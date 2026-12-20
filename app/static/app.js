@@ -361,6 +361,7 @@ async function loadProject(slug) {
     state.selectedCaptionId = null;
   }
 
+  setTrainingEngineUi(state.project.training_engine || "kohya");
   $("downloadDatasetZipBtn").href = "/api/projects/" + encodeURIComponent(slug) + "/dataset.zip";
   renderGuideAndReadiness();
   renderPhotoGallery();
@@ -1768,6 +1769,15 @@ function renderTrainingPlan(plan) {
   $("advAlpha").value = plan.network_alpha;
   $("advLocon").checked = Boolean(plan.use_locon);
   $("advBucket").checked = Boolean(plan.enable_bucket);
+
+  const ov = (state.project && state.project.training_overrides) || {};
+  if ($("advOptimizer")) $("advOptimizer").value = ov.optimizer || "";
+  if ($("advLrScheduler")) $("advLrScheduler").value = ov.lr_scheduler || "cosine";
+  if ($("advLossType")) $("advLossType").value = ov.loss_type || "mse";
+  if ($("advGradCkpt")) $("advGradCkpt").value = ov.gradient_checkpointing || "auto";
+  if ($("advTagDropout")) $("advTagDropout").value = ov.tag_dropout_rate != null ? ov.tag_dropout_rate : 0;
+  if ($("advNoiseOffset")) $("advNoiseOffset").value = ov.noise_offset != null ? ov.noise_offset : (plan.noise_offset || 0);
+  if ($("advShuffleTags")) $("advShuffleTags").checked = ov.shuffle_tags !== false;
 }
 
 function readAdvancedOverrides() {
@@ -1782,6 +1792,13 @@ function readAdvancedOverrides() {
     network_alpha: Number($("advAlpha").value) || undefined,
     use_locon: $("advLocon").checked,
     enable_bucket: $("advBucket").checked,
+    optimizer: ($("advOptimizer") && $("advOptimizer").value) || undefined,
+    lr_scheduler: ($("advLrScheduler") && $("advLrScheduler").value) || undefined,
+    loss_type: ($("advLossType") && $("advLossType").value) || undefined,
+    gradient_checkpointing: ($("advGradCkpt") && $("advGradCkpt").value) || undefined,
+    tag_dropout_rate: $("advTagDropout") ? Number($("advTagDropout").value) : undefined,
+    noise_offset: $("advNoiseOffset") ? Number($("advNoiseOffset").value) : undefined,
+    shuffle_tags: $("advShuffleTags") ? $("advShuffleTags").checked : undefined,
   };
 }
 
@@ -1802,9 +1819,26 @@ async function pollTrainingStatus(keepPolling = true) {
       "badge " +
       (st.status === "completed" ? "emerald" : st.status === "running" ? "cobalt" : st.status === "error" ? "amber" : "slate");
 
-    const lossStr = st.loss != null ? " · Loss " + st.loss.toFixed(4) : "";
-    $("trainMetricsText").textContent =
-      "Step " + st.current_step + " / " + st.total_steps + " · Epoch " + st.current_epoch + " / " + st.total_epochs + lossStr;
+    const engBadge = $("trainEngineBadge");
+    if (engBadge) {
+      const isNat = st.engine === "native";
+      engBadge.textContent = isNat ? "Plinth Native" : "Kohya";
+      engBadge.className = "badge " + (isNat ? "emerald" : "slate");
+    }
+    const parts = [];
+    if (st.stage && st.stage !== "Training" && st.status === "running") parts.push(st.stage);
+    parts.push("Step " + st.current_step + " / " + st.total_steps);
+    parts.push("Epoch " + st.current_epoch + " / " + st.total_epochs);
+    if (st.ema_loss != null) parts.push("EMA " + st.ema_loss.toFixed(4));
+    else if (st.loss != null) parts.push("Loss " + st.loss.toFixed(4));
+    if (st.steps_per_sec != null) parts.push(st.steps_per_sec.toFixed(2) + " it/s");
+    if (st.vram_gb != null) parts.push(st.vram_gb.toFixed(1) + " GB VRAM");
+    if (st.eta_sec != null && st.status === "running" && st.current_step > 0) {
+      const mins = Math.floor(st.eta_sec / 60);
+      const secs = Math.floor(st.eta_sec % 60);
+      parts.push("ETA " + (mins > 0 ? mins + "m " : "") + secs + "s");
+    }
+    $("trainMetricsText").textContent = parts.join(" · ");
     $("trainProgressBar").style.width = (st.percent || 0) + "%";
 
     const errBox = $("trainErrorAlert");
@@ -1823,15 +1857,15 @@ async function pollTrainingStatus(keepPolling = true) {
         row.className = "epoch-row";
         row.innerHTML =
           '<div class="epoch-info"><strong>' + ep.filename + '</strong><span class="muted small">' +
-          ep.size_mb + ' MB · Linked to Forge Neo</span></div>' +
+          ep.size_mb + ' MB · Ready in Plinth Native</span></div>' +
           '<div class="row-actions">' +
-          '<button type="button" class="btn secondary sm copy-prompt-btn">Copy Forge Prompt</button>' +
+          '<button type="button" class="btn secondary sm copy-prompt-btn">Copy Test Prompt</button>' +
           '<a href="/api/projects/' + encodeURIComponent(state.project.slug) + "/epochs/" + encodeURIComponent(ep.filename) +
-          '" class="btn primary sm">Download LoRA</a></div>';
+          '" download="' + ep.filename + '" class="btn primary sm">Download LoRA</a></div>';
         row.querySelector(".copy-prompt-btn").onclick = async () => {
           try {
             await navigator.clipboard.writeText(ep.forge_prompt);
-            showToast("Copied Forge Neo prompt with <lora:...> tag!");
+            showToast("Copied test prompt with <lora:...> tag!");
           } catch {
             showToast(ep.forge_prompt, 5000);
           }
@@ -1870,6 +1904,7 @@ async function pollTrainingStatus(keepPolling = true) {
 
 function wireEvents() {
   wirePlinthEvents();
+  wirePhaseAC1Events();
   document.querySelectorAll(".step-btn").forEach((btn) => {
     btn.onclick = () => goToStep(Number(btn.dataset.step));
   });
@@ -2001,16 +2036,25 @@ function wireEvents() {
         "Uploading dataset ZIP…",
         "Processing images…"
       );
-      state.project.images = res.images;
+      if (res.project) {
+        state.project = res.project;
+        syncProjectFieldsToUi(state.project);
+      } else {
+        state.project.images = res.images;
+      }
       state.readiness = res.readiness;
-      if (res.images.length) {
+      if (res.images && res.images.length) {
         state.selectedImageId = res.images[0].id;
         state.selectedCaptionId = res.images[0].id;
       }
       renderGuideAndReadiness();
       renderPhotoGallery();
       renderCropper();
-      showToast("Imported " + res.imported_count + " photos and " + res.captions_count + " captions from ZIP!");
+      renderCaptionGallery();
+      renderCaptionInspector();
+      if (state.step === 4) refreshTrainingView();
+      const shaNote = res.dataset_sha256 ? " (sha256:" + res.dataset_sha256.slice(0, 8) + (res.verified === true ? " ✓" : "") + ")" : "";
+      showToast("Imported " + res.imported_count + " photos and " + res.captions_count + " captions from ZIP!" + shaNote, 4500);
     } catch (err) {
       setUploadProgress("zipImportProgress", false);
       showToast("ZIP import failed: " + err.message);
@@ -2202,10 +2246,12 @@ function wireEvents() {
         body: JSON.stringify({
           overrides: readAdvancedOverrides(),
           sample_prompts: prompts,
+          training_engine: (state.project && state.project.training_engine) || "kohya",
           dry_run: false,
         }),
       });
-      showToast("Kohya SDXL training started!");
+      const engLabel = ((state.project && state.project.training_engine) === "native") ? "Plinth Native" : "Kohya SDXL";
+      showToast(engLabel + " training started!");
       pollTrainingStatus(true);
     } catch (err) {
       showToast("Cannot start training: " + err.message, 5000);
@@ -4250,3 +4296,235 @@ window.PlinthGen = {
   renderGenActiveLoras: renderActiveLoraChips,
   openLightbox: typeof openLightbox === "function" ? openLightbox : null,
 };
+
+
+/* ========================================================================
+   PHASE A & C1: POD DATASET SNAPSHOTS + TRAINING ENGINE TOGGLE
+   ======================================================================== */
+
+function syncProjectFieldsToUi(proj) {
+  if (!proj) return;
+  $("projectName").value = proj.name || "";
+  $("triggerWord").value = proj.trigger_word || "ohwx woman";
+  $("focusNote").value = proj.focus_note || "";
+  $("baseModelPath").value = proj.base_model_path || "";
+  $("targetWidth").value = proj.target_width || 832;
+  $("targetHeight").value = proj.target_height || 1152;
+  setModelFamily(proj.model_family || "pony");
+  setTrainingGoal(proj.training_goal || "person");
+  setVaeMode(proj.vae_mode || "baked");
+  if (proj.vae_path) $("customVaePath").value = proj.vae_path;
+  $("ponyScoreTagsToggle").checked = Boolean(proj.use_pony_score_tags);
+  if ($("tagsOnlyCaptionsToggle")) $("tagsOnlyCaptionsToggle").checked = Boolean(proj.tags_only_captions);
+  if ($("keepFullResToggle")) $("keepFullResToggle").checked = Boolean(proj.keep_full_resolution);
+  setTrainingEngineUi(proj.training_engine || "kohya");
+  if ($("downloadDatasetZipBtn") && proj.slug) {
+    $("downloadDatasetZipBtn").href = "/api/projects/" + encodeURIComponent(proj.slug) + "/dataset.zip";
+  }
+}
+
+function setTrainingEngineUi(engine) {
+  const eng = engine === "native" ? "native" : "kohya";
+  document.querySelectorAll("#trainEngineGroup .seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.engine === eng);
+  });
+  const natRow = $("nativeAdvancedRow");
+  if (natRow) natRow.classList.toggle("hidden", eng !== "native");
+  const titleEl = $("trainPlanTitle");
+  if (titleEl) {
+    titleEl.textContent = eng === "native" ? "Auto-Scaled Plinth Native Plan" : "Auto-Scaled Kohya Training Plan";
+  }
+  const badge = $("trainEngineBadge");
+  if (badge) {
+    badge.textContent = eng === "native" ? "Plinth Native" : "Kohya";
+    badge.className = "badge " + (eng === "native" ? "emerald" : "slate");
+  }
+}
+
+async function saveCurrentDatasetToPod() {
+  if (!state.project) return showToast("Save project setup first.");
+  const hasCropped = (state.project.images || []).some((im) => im.cropped);
+  if (!hasCropped) return showToast("Apply crops first before saving this dataset to the pod.");
+  const defaultName = state.project.name || state.project.slug;
+  const chosen = window.prompt("Snapshot name to save on pod (/workspace/plinth/datasets/):", defaultName);
+  if (chosen === null) return;
+  try {
+    const res = await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/save-to-pod", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ snapshot_name: chosen.trim() || defaultName, overwrite: false }),
+    });
+    const s = res.snapshot || {};
+    showToast(
+      "Saved pod snapshot '" + (s.slug || defaultName) + "' (" + (s.image_count || 0) + " photos · sha256:" + (s.short_hash || "") + ")",
+      5000
+    );
+  } catch (err) {
+    showToast("Save to pod failed: " + err.message, 5000);
+  }
+}
+
+async function openPodDatasetsModal() {
+  const modal = $("podDatasetsModal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  await refreshPodDatasetsList();
+}
+
+function closePodDatasetsModal() {
+  const modal = $("podDatasetsModal");
+  if (modal) modal.classList.add("hidden");
+}
+
+async function refreshPodDatasetsList() {
+  const listEl = $("podDatasetsList");
+  if (!listEl) return;
+  listEl.innerHTML = '<div class="empty-state">Loading pod snapshots…</div>';
+  try {
+    const res = await api("/api/pod-datasets");
+    const snaps = res.snapshots || [];
+    if (!snaps.length) {
+      listEl.innerHTML = '<div class="empty-state">No pod dataset snapshots saved yet. Click <strong>Save to Pod</strong> on any cropped project to create one.</div>';
+      return;
+    }
+    listEl.innerHTML = "";
+    snaps.forEach((s) => {
+      const row = document.createElement("div");
+      row.className = "pod-snapshot-row";
+      row.innerHTML =
+        '<div class="pod-snapshot-info">' +
+          '<div class="pod-snapshot-title"><strong>' + s.name + '</strong> ' +
+            '<span class="badge cobalt">' + (s.training_goal || "person") + '</span> ' +
+            '<span class="badge slate">sha256:' + (s.short_hash || "—") + '</span></div>' +
+          '<div class="muted small">' +
+            s.image_count + ' photos · ' + s.captions_count + ' captions · Trigger: <code>' + (s.trigger_word || "—") + '</code> · ' +
+            s.target_width + '×' + s.target_height + ' · ' + s.total_size_mb + ' MB' +
+          '</div>' +
+        '</div>' +
+        '<div class="row-actions">' +
+          '<button type="button" class="btn primary sm clone-kohya-btn" title="Clone into a brand-new Kohya run">Clone (Kohya)</button>' +
+          '<button type="button" class="btn emerald sm clone-native-btn" title="Clone into a brand-new Plinth Native run">Clone (Native)</button>' +
+          '<button type="button" class="btn secondary sm import-here-btn" title="Import into the current project">Import Here</button>' +
+          '<button type="button" class="btn ghost sm delete-snap-btn" title="Delete pod snapshot">Delete</button>' +
+        '</div>';
+
+      const doClone = async (engine) => {
+        const suggested = s.name + "_" + engine;
+        const projName = window.prompt("New project name for cloned run:", suggested);
+        if (projName === null) return;
+        try {
+          const out = await api("/api/pod-datasets/" + encodeURIComponent(s.slug) + "/clone", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ project_name: projName.trim() || suggested, training_engine: engine }),
+          });
+          closePodDatasetsModal();
+          await refreshProjectsList();
+          if (out.project && out.project.slug) {
+            $("projectSwitcher").value = out.project.slug;
+            await loadProject(out.project.slug);
+            goToStep(4);
+          }
+          showToast(
+            "Cloned '" + s.name + "' into '" + (out.project ? out.project.name : suggested) + "' (" +
+            (out.verified ? "SHA-256 verified ✓" : "ready") + ")",
+            5000
+          );
+        } catch (err) {
+          showToast("Clone failed: " + err.message, 5000);
+        }
+      };
+
+      row.querySelector(".clone-kohya-btn").onclick = () => doClone("kohya");
+      row.querySelector(".clone-native-btn").onclick = () => doClone("native");
+
+      row.querySelector(".import-here-btn").onclick = async () => {
+        if (!state.project) await saveSetup(false);
+        try {
+          const out = await api(
+            "/api/projects/" + encodeURIComponent(state.project.slug) + "/import-pod/" + encodeURIComponent(s.slug),
+            { method: "POST" }
+          );
+          closePodDatasetsModal();
+          if (out.project) {
+            state.project = out.project;
+            syncProjectFieldsToUi(state.project);
+          }
+          state.readiness = out.readiness;
+          if (out.images && out.images.length) {
+            state.selectedImageId = out.images[0].id;
+            state.selectedCaptionId = out.images[0].id;
+          }
+          renderGuideAndReadiness();
+          renderPhotoGallery();
+          renderCropper();
+          renderCaptionGallery();
+          renderCaptionInspector();
+          if (state.step === 4) refreshTrainingView();
+          showToast("Imported " + out.imported_count + " photos from pod snapshot '" + s.name + "'!", 4500);
+        } catch (err) {
+          showToast("Import from pod failed: " + err.message, 5000);
+        }
+      };
+
+      row.querySelector(".delete-snap-btn").onclick = async () => {
+        if (!window.confirm("Delete pod snapshot '" + s.name + "' from /workspace/plinth/datasets/?")) return;
+        try {
+          await api("/api/pod-datasets/" + encodeURIComponent(s.slug), { method: "DELETE" });
+          showToast("Deleted pod snapshot '" + s.name + "'.");
+          await refreshPodDatasetsList();
+        } catch (err) {
+          showToast("Delete failed: " + err.message);
+        }
+      };
+
+      listEl.appendChild(row);
+    });
+  } catch (err) {
+    listEl.innerHTML = '<div class="empty-state">Failed to load pod snapshots: ' + err.message + '</div>';
+  }
+}
+
+function wirePhaseAC1Events() {
+  // Guard Download Dataset ZIP click when no cropped images exist
+  if ($("downloadDatasetZipBtn")) {
+    $("downloadDatasetZipBtn").addEventListener("click", (e) => {
+      const hasCropped = state.project && (state.project.images || []).some((im) => im.cropped);
+      if (!hasCropped) {
+        e.preventDefault();
+        showToast("Apply crops first before downloading the dataset ZIP.");
+      }
+    });
+  }
+
+  if ($("saveToPodStep2Btn")) $("saveToPodStep2Btn").onclick = saveCurrentDatasetToPod;
+  if ($("saveToPodStep4Btn")) $("saveToPodStep4Btn").onclick = saveCurrentDatasetToPod;
+  if ($("openPodDatasetsBtn")) $("openPodDatasetsBtn").onclick = openPodDatasetsModal;
+  if ($("openPodDatasetsStep4Btn")) $("openPodDatasetsStep4Btn").onclick = openPodDatasetsModal;
+  if ($("closePodDatasetsModalBtn")) $("closePodDatasetsModalBtn").onclick = closePodDatasetsModal;
+  if ($("podDatasetsModal")) {
+    $("podDatasetsModal").addEventListener("click", (e) => {
+      if (e.target === $("podDatasetsModal")) closePodDatasetsModal();
+    });
+  }
+
+  document.querySelectorAll("#trainEngineGroup .seg-btn").forEach((btn) => {
+    btn.onclick = async () => {
+      const eng = btn.dataset.engine || "kohya";
+      setTrainingEngineUi(eng);
+      if (!state.project) return;
+      state.project.training_engine = eng;
+      try {
+        await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/training/engine", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ training_engine: eng }),
+        });
+        showToast("Training engine set to " + (eng === "native" ? "Plinth Native" : "Kohya"));
+        pollTrainingStatus(false);
+      } catch (err) {
+        showToast("Could not switch training engine: " + err.message);
+      }
+    };
+  });
+}

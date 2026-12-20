@@ -69,6 +69,8 @@ def get_paths() -> dict[str, Path]:
         "gallery": root / "plinth" / "gallery",
         "upscalers": root / "models" / "upscalers",
         "native_extras": root / "plinth" / "native_extras",
+        "datasets": root / "plinth" / "datasets",
+        "train_cache": root / "plinth" / "train_cache",
     }
     for path in paths.values():
         path.mkdir(parents=True, exist_ok=True)
