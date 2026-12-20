@@ -123,7 +123,15 @@ async def api_native_txt2img(payload: dict[str, Any] = Body(...)) -> dict[str, A
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except InterruptedError as exc:
-        raise HTTPException(status_code=499, detail=str(exc)) from exc
+        return {
+            "cancelled": True,
+            "images": [],
+            "info": "{}",
+            "parsed_info": {"cancelled": True, "engine": "native"},
+            "gallery": [],
+            "engine": "native",
+            "message": str(exc) or "Generation cancelled.",
+        }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Plinth Native generation failed: {exc}") from exc
 
@@ -213,7 +221,15 @@ async def api_native_hires_fix(body: dict[str, Any] = Body(...)) -> dict[str, An
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except InterruptedError as exc:
-        raise HTTPException(status_code=499, detail=str(exc)) from exc
+        return {
+            "cancelled": True,
+            "images": [],
+            "info": "{}",
+            "parsed_info": {"cancelled": True, "engine": "native"},
+            "gallery": [],
+            "engine": "native",
+            "message": str(exc) or "Hires Fix cancelled.",
+        }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Plinth Native Hires Fix failed: {exc}") from exc
 

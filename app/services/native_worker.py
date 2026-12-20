@@ -22,6 +22,7 @@ import json
 import math
 import os
 import random
+import secrets
 import sys
 import time
 import traceback
@@ -55,6 +56,62 @@ def emit(obj: dict[str, Any]) -> None:
 
 def round_to_8(value: float) -> int:
     return max(64, int(round(float(value) / 8.0)) * 8)
+
+
+VRAM_TILING_THRESHOLD_BYTES = 12 * (1024 ** 3)  # Only tile/slice VAE on <12 GB GPUs
+VRAM_FP32_VAE_THRESHOLD_BYTES = 16 * (1024 ** 3)  # Use fp32 VAE decode on >=16 GB SDXL GPUs
+
+
+def should_enable_vae_tiling(total_vram_bytes: int) -> bool:
+    """Return True only for low-VRAM (<12 GB) GPUs; avoids 3-5x slowdown and tile-edge softening on 24-48 GB GPUs."""
+    return 0 < int(total_vram_bytes) < VRAM_TILING_THRESHOLD_BYTES
+
+
+def should_upcast_vae(total_vram_bytes: int, arch: str) -> bool:
+    """Use fp32 VAE upcast on SDXL when >=16 GB VRAM is available for crisp micro-detail and skin texture."""
+    return str(arch or "").lower() == "sdxl" and int(total_vram_bytes) >= VRAM_FP32_VAE_THRESHOLD_BYTES
+
+
+def is_latent_upscaler(upscaler_name: str) -> bool:
+    """Return True when the chosen Hires upscaler operates directly in latent space."""
+    return (upscaler_name or "").strip().lower().startswith("latent")
+
+
+def compute_hires_steps(
+    base_steps: int,
+    hr_second_pass_steps: int,
+    denoising_strength: float,
+) -> tuple[int, int]:
+    """Compute (diffusers_num_inference_steps, actual_denoising_steps) matching Forge Neo / A1111 semantics.
+
+    In diffusers img2img, actual steps executed = int(num_inference_steps * strength).
+    - hr_second_pass_steps == 0: Forge runs int(base_steps * strength) steps -> pass base_steps directly.
+    - hr_second_pass_steps > 0: Forge runs that exact number of denoising steps -> scale num_inference_steps
+      up by 1/strength so diffusers executes the exact requested count instead of truncating to 4-5 steps.
+    """
+    strength = max(0.05, min(1.0, float(denoising_strength)))
+    raw_hr = int(hr_second_pass_steps or 0)
+    if raw_hr <= 0:
+        diffusers_steps = max(1, int(base_steps))
+        actual_steps = max(1, int(diffusers_steps * strength))
+        return diffusers_steps, actual_steps
+
+    target_actual = max(1, raw_hr)
+    diffusers_steps = max(target_actual, int(math.ceil(target_actual / strength)))
+    while int(diffusers_steps * strength) < target_actual:
+        diffusers_steps += 1
+    actual_steps = max(1, int(diffusers_steps * strength))
+    return diffusers_steps, actual_steps
+
+
+def resolve_seed(raw_seed: Any) -> int:
+    """Return a fresh cryptographically random seed for <0/None, else the explicit non-negative seed."""
+    if raw_seed is None or str(raw_seed).strip() == "":
+        return secrets.randbelow(2**31 - 1) + 1
+    val = int(raw_seed)
+    if val < 0:
+        return secrets.randbelow(2**31 - 1) + 1
+    return val
 
 
 def _vram_stats_mb() -> dict[str, Any]:
@@ -141,7 +198,7 @@ def _latent_to_preview_b64(latents: Any, arch: str = "sdxl") -> Optional[str]:
 
 
 def _build_scheduler(pipe: Any, sampler_name: str, scheduler_name: str) -> Any:
-    """Map A1111/Forge sampler + scheduler names to a configured diffusers scheduler."""
+    """Map A1111/Forge sampler + scheduler names to a configured diffusers scheduler with Forge parity."""
     from diffusers import (
         DDIMScheduler,
         DPMSolverMultistepScheduler,
@@ -152,14 +209,20 @@ def _build_scheduler(pipe: Any, sampler_name: str, scheduler_name: str) -> Any:
     )
 
     base_cfg = dict(pipe.scheduler.config)
-    # Remove incompatible keys that differ across scheduler classes
-    for stale in ("use_karras_sigmas", "use_exponential_sigmas", "algorithm_type", "timestep_spacing"):
+    for stale in (
+        "use_karras_sigmas",
+        "use_exponential_sigmas",
+        "algorithm_type",
+        "timestep_spacing",
+        "solver_order",
+    ):
         base_cfg.pop(stale, None)
 
     s = (sampler_name or "Euler a").strip().lower()
     sch = (scheduler_name or "Automatic").strip().lower()
 
-    extra: dict[str, Any] = {}
+    # Default to "leading" timestep_spacing to match A1111 / Forge noise schedule crispness
+    extra: dict[str, Any] = {"timestep_spacing": "leading"}
     if sch == "karras":
         extra["use_karras_sigmas"] = True
     elif sch == "exponential":
@@ -171,16 +234,16 @@ def _build_scheduler(pipe: Any, sampler_name: str, scheduler_name: str) -> Any:
 
     if s in ("euler a", "euler_a", "euler ancestral"):
         cls = EulerAncestralDiscreteScheduler
-        extra.pop("use_karras_sigmas", None)
-        extra.pop("use_exponential_sigmas", None)
     elif s == "euler":
         cls = EulerDiscreteScheduler
     elif s in ("dpm++ 2m", "dpmpp_2m"):
         cls = DPMSolverMultistepScheduler
         extra["algorithm_type"] = "dpmsolver++"
+        extra["solver_order"] = 2
     elif s in ("dpm++ 2m sde", "dpmpp_2m_sde"):
         cls = DPMSolverMultistepScheduler
         extra["algorithm_type"] = "sde-dpmsolver++"
+        extra["solver_order"] = 2
     elif s in ("dpm++ sde", "dpmpp_sde"):
         cls = DPMSolverSinglestepScheduler
     elif s == "ddim":
@@ -191,14 +254,16 @@ def _build_scheduler(pipe: Any, sampler_name: str, scheduler_name: str) -> Any:
         cls = UniPCMultistepScheduler
     else:
         cls = EulerAncestralDiscreteScheduler
-        extra.pop("use_karras_sigmas", None)
-        extra.pop("use_exponential_sigmas", None)
 
     try:
         return cls.from_config(base_cfg, **extra)
     except Exception:
-        return cls.from_config(base_cfg)
-
+        # Older diffusers builds may not accept use_karras_sigmas on EulerAncestral; strip only sigma flags first
+        fallback_extra = {k: v for k, v in extra.items() if k not in ("use_karras_sigmas", "use_exponential_sigmas")}
+        try:
+            return cls.from_config(base_cfg, **fallback_extra)
+        except Exception:
+            return cls.from_config(base_cfg)
 
 def _strip_prefix(key: str, prefixes: tuple[str, ...]) -> str:
     for p in prefixes:
@@ -446,11 +511,34 @@ class NativeWorker:
             except Exception as exc:
                 print(f"[native_worker] External VAE load warning: {exc}", file=sys.stderr)
 
+        total_vram_bytes = 0
+        if device == "cuda":
+            try:
+                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cudnn.allow_tf32 = True
+            except Exception:
+                pass
+            try:
+                total_vram_bytes = int(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory)
+            except Exception:
+                total_vram_bytes = 0
+
         pipe.to(device)
-        if hasattr(pipe, "enable_vae_slicing"):
-            pipe.enable_vae_slicing()
-        if hasattr(pipe, "enable_vae_tiling"):
-            pipe.enable_vae_tiling()
+        if should_enable_vae_tiling(total_vram_bytes):
+            if hasattr(pipe, "enable_vae_slicing"):
+                pipe.enable_vae_slicing()
+            if hasattr(pipe, "enable_vae_tiling"):
+                pipe.enable_vae_tiling()
+        else:
+            if hasattr(pipe, "disable_vae_tiling"):
+                pipe.disable_vae_tiling()
+            if hasattr(pipe, "disable_vae_slicing"):
+                pipe.disable_vae_slicing()
+
+        if should_upcast_vae(total_vram_bytes, arch):
+            vae_cfg = getattr(getattr(pipe, "vae", None), "config", None)
+            if vae_cfg is not None and hasattr(vae_cfg, "force_upcast"):
+                vae_cfg.force_upcast = True
 
         for te_path, role in te_overrides:
             try:
@@ -585,7 +673,7 @@ class NativeWorker:
             step_num = step_index + 1
             pct = min(99.0, base_pct + (step_num / max(1, total_steps)) * span_pct)
             preview = None
-            if step_num == 1 or step_num % 3 == 0 or step_num == total_steps:
+            if step_num == 1 or step_num % 4 == 0 or step_num == total_steps:
                 latents = callback_kwargs.get("latents")
                 if latents is not None:
                     preview = _latent_to_preview_b64(latents, self.arch)
@@ -631,12 +719,13 @@ class NativeWorker:
             x1, y1, x2, y2 = box
             crop = out.crop((x1, y1, x2, y2)).resize((crop_size, crop_size), Image.Resampling.LANCZOS)
             gen = torch.Generator(device=device).manual_seed(int(seed) + 101 + i)
-            cb = self._make_step_callback(face_steps, f"face_detailer ({i + 1}/{len(boxes)})", 85.0, 14.0)
+            fd_diff_steps, fd_actual_steps = compute_hires_steps(face_steps, face_steps, face_denoise)
+            cb = self._make_step_callback(fd_actual_steps, f"face_detailer ({i + 1}/{len(boxes)})", 85.0, 14.0)
             kwargs: dict[str, Any] = {
                 **cond_kwargs,
                 "image": crop,
                 "strength": float(face_denoise),
-                "num_inference_steps": max(4, int(face_steps)),
+                "num_inference_steps": fd_diff_steps,
                 "guidance_scale": float(cfg_scale),
                 "generator": gen,
                 "callback_on_step_end": cb,
@@ -644,7 +733,9 @@ class NativeWorker:
             if self.arch == "sdxl":
                 kwargs["original_size"] = (crop_size, crop_size)
                 kwargs["target_size"] = (crop_size, crop_size)
-            refined = self.img2img_pipe(**kwargs).images[0]
+                kwargs["crops_coords_top_left"] = (0, 0)
+            with torch.inference_mode():
+                refined = self.img2img_pipe(**kwargs).images[0]
             out = blend_face_crop_feathered(out, refined, box, feather_ratio=0.18)
 
         return out, note
@@ -677,15 +768,14 @@ class NativeWorker:
         cfg_scale = float(req.get("cfg_scale", 6.5))
         clip_skip = int(req.get("clip_skip", 2))
         n_iter = max(1, min(8, int(req.get("n_iter", 1))))
-        raw_seed = int(req.get("seed", -1))
-        base_seed = random.randint(1, 2**31 - 1) if raw_seed < 0 else raw_seed
+        base_seed = resolve_seed(req.get("seed", -1))
 
         enable_hr = bool(req.get("enable_hr", False))
         hr_scale = float(req.get("hr_scale", 1.5))
         hr_upscaler = str(req.get("hr_upscaler") or "Latent")
         hr_steps_raw = int(req.get("hr_second_pass_steps", 0))
-        hr_steps = steps if hr_steps_raw == 0 else max(1, hr_steps_raw)
         denoising = float(req.get("denoising_strength", 0.35))
+        hr_diff_steps, hr_actual_steps = compute_hires_steps(steps, hr_steps_raw, denoising)
         hr_cfg_raw = float(req.get("hr_cfg", 0) or 0)
         hr_cfg = hr_cfg_raw if hr_cfg_raw > 0 else cfg_scale
 
@@ -698,6 +788,7 @@ class NativeWorker:
         cond_kwargs = self._encode_prompts(clean_prompt, req.get("negative_prompt", ""), clip_skip)
         device = "cuda" if torch.cuda.is_available() else "cpu"
         upscaler_dirs = [Path(p) for p in (req.get("upscaler_dirs") or [])]
+        use_latent_hr = enable_hr and is_latent_upscaler(hr_upscaler)
 
         images_b64: list[str] = []
         all_seeds: list[int] = []
@@ -722,21 +813,42 @@ class NativeWorker:
                 "generator": gen,
                 "callback_on_step_end": cb,
             }
-            img = self.pipe(**pipe_kwargs).images[0]
+            if self.arch == "sdxl":
+                pipe_kwargs["original_size"] = (width, height)
+                pipe_kwargs["target_size"] = (width, height)
+                pipe_kwargs["crops_coords_top_left"] = (0, 0)
+            if use_latent_hr:
+                pipe_kwargs["output_type"] = "latent"
+
+            with torch.inference_mode():
+                base_out = self.pipe(**pipe_kwargs).images
 
             final_w, final_h = width, height
             if enable_hr:
+                if self._is_cancelled():
+                    raise GenerationCancelled("Generation cancelled by user.")
                 target_w = round_to_8(width * hr_scale)
                 target_h = round_to_8(height * hr_scale)
                 final_w, final_h = target_w, target_h
-                up_img = _upscale_image(img, hr_upscaler, target_w, target_h, upscaler_dirs)
+                if use_latent_hr:
+                    import torch.nn.functional as F
+
+                    lat_h = max(8, target_h // 8)
+                    lat_w = max(8, target_w // 8)
+                    if "nearest" in hr_upscaler.lower():
+                        hr_input = F.interpolate(base_out, size=(lat_h, lat_w), mode="nearest")
+                    else:
+                        hr_input = F.interpolate(base_out, size=(lat_h, lat_w), mode="bicubic", antialias=True)
+                else:
+                    hr_input = _upscale_image(base_out[0], hr_upscaler, target_w, target_h, upscaler_dirs)
+
                 gen_hr = torch.Generator(device=device).manual_seed(used_seed)
-                hr_cb = self._make_step_callback(hr_steps, "hires", 60.0, 25.0 if enable_fd else 38.0)
+                hr_cb = self._make_step_callback(hr_actual_steps, "hires", 60.0, 25.0 if enable_fd else 38.0)
                 hr_kwargs: dict[str, Any] = {
                     **cond_kwargs,
-                    "image": up_img,
+                    "image": hr_input,
                     "strength": denoising,
-                    "num_inference_steps": hr_steps,
+                    "num_inference_steps": hr_diff_steps,
                     "guidance_scale": hr_cfg,
                     "generator": gen_hr,
                     "callback_on_step_end": hr_cb,
@@ -744,7 +856,11 @@ class NativeWorker:
                 if self.arch == "sdxl":
                     hr_kwargs["original_size"] = (target_w, target_h)
                     hr_kwargs["target_size"] = (target_w, target_h)
-                img = self.img2img_pipe(**hr_kwargs).images[0]
+                    hr_kwargs["crops_coords_top_left"] = (0, 0)
+                with torch.inference_mode():
+                    img = self.img2img_pipe(**hr_kwargs).images[0]
+            else:
+                img = base_out[0]
 
             if enable_fd:
                 img, fd_note = self._run_face_detailer(
@@ -834,27 +950,27 @@ class NativeWorker:
 
         base_steps = max(1, int(req.get("steps", 28)))
         hr_steps_raw = int(req.get("hr_second_pass_steps", 0))
-        hr_steps = base_steps if hr_steps_raw == 0 else max(1, hr_steps_raw)
         denoising = float(req.get("denoising_strength", 0.35))
+        hr_diff_steps, hr_actual_steps = compute_hires_steps(base_steps, hr_steps_raw, denoising)
         cfg_scale = float(req.get("cfg_scale", 6.5))
         hr_cfg_raw = float(req.get("hr_cfg", 0) or 0)
         hr_cfg = hr_cfg_raw if hr_cfg_raw > 0 else cfg_scale
         clip_skip = int(req.get("clip_skip", 2))
-        used_seed = int(req.get("seed", 0))
-        if used_seed < 0:
-            used_seed = random.randint(1, 2**31 - 1)
+        used_seed = resolve_seed(req.get("seed", -1))
 
         up_img = _upscale_image(src_img, upscaler, target_w, target_h, upscaler_dirs)
+        if self._is_cancelled():
+            raise GenerationCancelled("Generation cancelled by user.")
         cond_kwargs = self._encode_prompts(clean_prompt, req.get("negative_prompt", ""), clip_skip)
         device = "cuda" if torch.cuda.is_available() else "cpu"
         gen = torch.Generator(device=device).manual_seed(used_seed)
-        cb = self._make_step_callback(hr_steps, "hires", 5.0, 92.0)
+        cb = self._make_step_callback(hr_actual_steps, "hires", 5.0, 92.0)
 
         hr_kwargs: dict[str, Any] = {
             **cond_kwargs,
             "image": up_img,
             "strength": denoising,
-            "num_inference_steps": hr_steps,
+            "num_inference_steps": hr_diff_steps,
             "guidance_scale": hr_cfg,
             "generator": gen,
             "callback_on_step_end": cb,
@@ -862,8 +978,10 @@ class NativeWorker:
         if self.arch == "sdxl":
             hr_kwargs["original_size"] = (target_w, target_h)
             hr_kwargs["target_size"] = (target_w, target_h)
+            hr_kwargs["crops_coords_top_left"] = (0, 0)
 
-        out_img = self.img2img_pipe(**hr_kwargs).images[0]
+        with torch.inference_mode():
+            out_img = self.img2img_pipe(**hr_kwargs).images[0]
 
         params_text = build_a1111_parameters(
             prompt=clean_prompt,
@@ -960,6 +1078,14 @@ class NativeWorker:
                 else:
                     emit({"type": "response", "id": req_id, "ok": False, "error": f"Unknown command: {cmd}"})
             except GenerationCancelled as exc:
+                self._clear_cancel()
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
                 emit({"type": "response", "id": req_id, "ok": False, "cancelled": True, "error": str(exc)})
             except Exception as exc:
                 tb = traceback.format_exc(limit=8)

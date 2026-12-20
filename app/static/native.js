@@ -146,10 +146,22 @@
         await populateNativeModelsIfNeeded();
         toast("Switched to Plinth Native engine.");
       } else {
+        // Free Plinth Native VRAM to 0 MB so Forge Neo never OOMs when switching back
+        apiJson("/api/native/unload", { method: "POST" })
+          .then(() => {
+            if (nativeState.nativeStatus) {
+              nativeState.nativeStatus.running = false;
+              nativeState.nativeStatus.loaded_checkpoint = null;
+              nativeState.nativeStatus.loaded_checkpoint_name = null;
+              nativeState.nativeStatus.state = "stopped";
+            }
+            updateEngineUI();
+          })
+          .catch(() => {});
         if (window.PlinthGen && typeof window.PlinthGen.refreshForgeState === "function") {
           window.PlinthGen.refreshForgeState();
         }
-        toast("Switched to Forge Neo engine.");
+        toast("Switched to Forge Neo engine (Plinth Native VRAM unloaded).");
       }
     } catch (err) {
       toast("Failed to switch engine: " + err.message, 5000);
@@ -476,7 +488,7 @@
       engine: nativeState.engine,
       checkpoint: $("genModelSelect") ? $("genModelSelect").value : "",
       vae: $("genVaeSelect") ? $("genVaeSelect").value : "",
-      modules: window.PlinthGen && window.PlinthGen.state ? (window.PlinthGen.state.genActiveModules || []) : [],
+      modules: window.PlinthGen && window.PlinthGen.state ? ((window.PlinthGen.state.genExtraModules || []).map((m) => m.filename || m.name).filter(Boolean)) : [],
       prompt: $("genPrompt") ? $("genPrompt").value.trim() : (p.prompt || ""),
       negative_prompt: $("genNegPrompt") ? $("genNegPrompt").value.trim() : (p.negative_prompt || ""),
       sampler_name: p.sampler_name || "Euler a",

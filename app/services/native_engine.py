@@ -179,6 +179,8 @@ class NativeEngineManager:
         req = {"id": req_id, "cmd": cmd, **(payload or {})}
 
         with self._io_lock:
+            if cmd in ("txt2img", "hires_fix"):
+                self._clear_cancel_flag()
             with self._lock:
                 proc = self._ensure_worker_started_locked()
             assert proc.stdin is not None and proc.stdout is not None
@@ -366,6 +368,13 @@ class NativeEngineManager:
         with self._lock:
             return dict(self._progress)
 
+    def _clear_cancel_flag(self) -> None:
+        try:
+            if os.path.exists(self._cancel_flag_path):
+                os.remove(self._cancel_flag_path)
+        except OSError:
+            pass
+
     def interrupt(self) -> dict[str, Any]:
         try:
             Path(self._cancel_flag_path).write_text("cancel", encoding="utf-8")
@@ -480,13 +489,6 @@ class NativeEngineManager:
             lp = self.resolve_lora_path(l.get("path") or l["name"])
             resolved_loras.append({**l, "path": str(lp) if lp else ""})
 
-        # Clear any stale cancel flag before starting
-        try:
-            if os.path.exists(self._cancel_flag_path):
-                os.remove(self._cancel_flag_path)
-        except OSError:
-            pass
-
         with self._lock:
             self._state = "busy"
             self._last_error = None
@@ -516,7 +518,7 @@ class NativeEngineManager:
                 "steps": int(payload.get("steps", 28)),
                 "cfg_scale": float(payload.get("cfg_scale", 6.5)),
                 "clip_skip": int(payload.get("clip_skip") or ov.get("CLIP_stop_at_last_layers") or 2),
-                "seed": int(payload.get("seed", -1)),
+                "seed": int(payload["seed"]) if payload.get("seed") is not None else -1,
                 "n_iter": int(payload.get("n_iter", 1)),
                 "enable_hr": bool(payload.get("enable_hr", False)),
                 "hr_scale": float(payload.get("hr_scale", 1.5)),
@@ -548,10 +550,20 @@ class NativeEngineManager:
                 "module_paths": mod_paths,
                 "resolved_loras": resolved_loras,
             }
-        except Exception as exc:
+        except InterruptedError:
+            self._clear_cancel_flag()
             with self._lock:
                 self._state = "idle" if (self._proc and self._proc.poll() is None) else "stopped"
                 self._progress["active"] = False
+                self._progress["phase"] = "idle"
+                self._progress["message"] = "Cancelled."
+            raise
+        except Exception as exc:
+            self._clear_cancel_flag()
+            with self._lock:
+                self._state = "idle" if (self._proc and self._proc.poll() is None) else "stopped"
+                self._progress["active"] = False
+                self._progress["phase"] = "idle"
                 self._last_error = str(exc)
             raise
 
@@ -579,12 +591,6 @@ class NativeEngineManager:
         for l in merged_loras:
             lp = self.resolve_lora_path(l.get("path") or l["name"])
             resolved_loras.append({**l, "path": str(lp) if lp else ""})
-
-        try:
-            if os.path.exists(self._cancel_flag_path):
-                os.remove(self._cancel_flag_path)
-        except OSError:
-            pass
 
         with self._lock:
             self._state = "busy"
@@ -614,7 +620,7 @@ class NativeEngineManager:
                 "steps": int(payload.get("steps", 28)),
                 "cfg_scale": float(payload.get("cfg_scale", 6.5)),
                 "clip_skip": int(payload.get("clip_skip") or ov.get("CLIP_stop_at_last_layers") or 2),
-                "seed": int(payload.get("seed", 0)),
+                "seed": int(payload["seed"]) if payload.get("seed") is not None else -1,
                 "hr_scale": float(payload.get("hr_scale", 1.5)),
                 "hr_upscaler": payload.get("hr_upscaler") or "Latent",
                 "hr_second_pass_steps": int(payload.get("hr_second_pass_steps", 0)),
@@ -638,10 +644,20 @@ class NativeEngineManager:
                 "module_paths": mod_paths,
                 "resolved_loras": resolved_loras,
             }
-        except Exception as exc:
+        except InterruptedError:
+            self._clear_cancel_flag()
             with self._lock:
                 self._state = "idle" if (self._proc and self._proc.poll() is None) else "stopped"
                 self._progress["active"] = False
+                self._progress["phase"] = "idle"
+                self._progress["message"] = "Cancelled."
+            raise
+        except Exception as exc:
+            self._clear_cancel_flag()
+            with self._lock:
+                self._state = "idle" if (self._proc and self._proc.poll() is None) else "stopped"
+                self._progress["active"] = False
+                self._progress["phase"] = "idle"
                 self._last_error = str(exc)
             raise
 
