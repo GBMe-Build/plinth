@@ -348,17 +348,17 @@ def test_browser_smoke_new_ui(live_server: str) -> None:
         page.goto(live_server + "/")
         page.wait_for_load_state("networkidle")
 
-        # #8 resolution pills
+        # #8 portrait/landscape swap button (resolution pills replaced by swap)
         page.evaluate("setWorkspaceMode('generate')")
-        for w, h in ((512, 768), (1152, 832), (1024, 1024), (896, 1152), (1152, 896), (832, 1152)):
-            page.click(f'#genResPills .chip[data-w="{w}"][data-h="{h}"]')
-            assert page.input_value("#genWidth") == str(w)
-            assert page.input_value("#genHeight") == str(h)
-            assert page.locator(f'#genResPills .chip[data-w="{w}"][data-h="{h}"]').evaluate("e => e.classList.contains('active')")
+        assert page.locator("#genResPills").count() == 0
+        assert (page.input_value("#genWidth"), page.input_value("#genHeight")) == ("832", "1152")
+        page.click("#genSwapDimsBtn")
+        assert (page.input_value("#genWidth"), page.input_value("#genHeight")) == ("1152", "832")
+        page.click("#genSwapDimsBtn")
+        assert (page.input_value("#genWidth"), page.input_value("#genHeight")) == ("832", "1152")
         page.fill("#genWidth", "800")
         page.fill("#genHeight", "1200")
         page.dispatch_event("#genWidth", "change")
-        assert page.locator("#genResPills .chip.active").count() == 0
         payload = page.evaluate("readGeneratePayload()")
         assert (payload["width"], payload["height"]) == (800, 1200)
         page.evaluate("state.genLoras = [{name: 'holly', weight: 0.8}]")
@@ -369,6 +369,7 @@ def test_browser_smoke_new_ui(live_server: str) -> None:
         # #3/#4 hires steps 0 preserved, hr_cfg sent only when > 0
         page.check("#genEnableHr")
         page.fill("#genHrSteps", "0")
+        page.fill("#genHrCfg", "")
         assert page.evaluate("readGeneratePayload().hr_second_pass_steps") == 0
         assert "hr_cfg" not in page.evaluate("readGeneratePayload()")
         assert page.locator("#genHrCfg").is_visible()

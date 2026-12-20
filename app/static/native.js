@@ -5,14 +5,14 @@
   const $ = (id) => document.getElementById(id);
 
   const nativeState = {
-    engine: "forge",
+    engine: "native",
     forgeOnline: false,
     nativeStatus: null,
     activeSubView: "single",
     galleryItems: [],
     galleryTotal: 0,
     galleryOffset: 0,
-    galleryLimit: 36,
+    galleryLimit: 24,
     gridJobId: null,
     gridPollTimer: null,
     stressJobId: null,
@@ -49,27 +49,18 @@
   // -------------------------------------------------------------------------
 
   function updateEngineUI() {
-    const isNative = nativeState.engine === "native";
+    nativeState.engine = "native";
     if (window.PlinthGen && window.PlinthGen.state) {
-      window.PlinthGen.state.activeEngine = nativeState.engine;
-    }
-
-    const pill = $("engineTogglePill");
-    if (pill) {
-      pill.querySelectorAll("button[data-engine]").forEach((btn) => {
-        const active = btn.dataset.engine === nativeState.engine;
-        btn.classList.toggle("active", active);
-        btn.setAttribute("aria-pressed", active ? "true" : "false");
-      });
+      window.PlinthGen.state.activeEngine = "native";
     }
 
     const unloadBtn = $("nativeUnloadBtn");
-    if (unloadBtn) unloadBtn.classList.toggle("hidden", !isNative);
+    if (unloadBtn) unloadBtn.classList.remove("hidden");
 
+    const ns = nativeState.nativeStatus || {};
     const nativeBadge = $("nativeStatusBadge");
     if (nativeBadge) {
-      nativeBadge.classList.toggle("hidden", !isNative);
-      const ns = nativeState.nativeStatus || {};
+      nativeBadge.classList.remove("hidden");
       if (ns.loaded_checkpoint_name) {
         nativeBadge.textContent = "Loaded: " + ns.loaded_checkpoint_name;
         nativeBadge.className = "badge emerald";
@@ -80,53 +71,32 @@
         nativeBadge.textContent = "Plinth Native · Loading…";
         nativeBadge.className = "badge cobalt";
       } else {
-        nativeBadge.textContent = ns.running ? "Plinth Native · Idle" : "VRAM Unloaded";
-        nativeBadge.className = "badge slate";
+        nativeBadge.textContent = ns.running ? "Plinth Native · Idle" : "Plinth Native · Ready";
+        nativeBadge.className = "badge cobalt";
       }
     }
 
-    const forgeBadge = $("forgeStatusBadge");
     const forgeBadgeTop = $("forgeStatusBadgeTop");
-    const offlineBanner = $("forgeOfflineBanner");
-    if (isNative) {
-      if (offlineBanner) offlineBanner.classList.add("hidden");
-      if (forgeBadge) {
-        forgeBadge.textContent = "Plinth Native Mode";
-        forgeBadge.className = "badge cobalt";
-      }
-      if (forgeBadgeTop) {
-        const ns = nativeState.nativeStatus || {};
-        forgeBadgeTop.textContent = ns.loaded_checkpoint_name
-          ? "Native · " + ns.loaded_checkpoint_name
-          : "Plinth Native · Ready";
-        forgeBadgeTop.className = "badge cobalt";
-      }
-    } else if (forgeBadge && !nativeState.forgeOnline) {
-      forgeBadge.textContent = "Forge Neo Offline";
-      forgeBadge.className = "badge amber";
+    if (forgeBadgeTop) {
+      forgeBadgeTop.textContent = ns.loaded_checkpoint_name
+        ? "Native · " + ns.loaded_checkpoint_name
+        : "Plinth Native · Ready";
+      forgeBadgeTop.className = "badge cobalt";
     }
 
-    const fdCard = $("genFaceDetailerCard");
-    if (fdCard) {
-      const note = $("genFaceDetailerEngineNote");
-      if (note) {
-        note.textContent = isNative
-          ? "Active in Plinth Native (ADetailer-lite feathered face pass)"
-          : "Switch to Plinth Native to run the built-in Face Detailer pass";
-      }
+    const note = $("genFaceDetailerEngineNote");
+    if (note) {
+      note.textContent = "ADetailer-lite feathered face refinement pass";
     }
   }
 
   async function refreshEngineStatus() {
     try {
       const st = await apiJson("/api/engine/status");
-      nativeState.engine = st.engine || "forge";
-      nativeState.forgeOnline = Boolean(st.forge_online);
+      nativeState.engine = "native";
+      nativeState.forgeOnline = false;
       nativeState.nativeStatus = st.native || null;
       updateEngineUI();
-      if (nativeState.engine === "native") {
-        await populateNativeModelsIfNeeded();
-      }
     } catch (_err) {
       // ignore transient startup errors
     }
@@ -262,7 +232,32 @@
   // Generate Sub-View Switcher
   // -------------------------------------------------------------------------
 
+  function clearPersistentGalleryDOM() {
+    const grid = $("persGalleryGrid");
+    if (grid) {
+      grid.querySelectorAll("img").forEach((img) => {
+        img.removeAttribute("src");
+      });
+      grid.innerHTML = "";
+    }
+    const pag = $("persGalleryPagination");
+    if (pag) {
+      pag.innerHTML = "";
+      pag.classList.add("hidden");
+    }
+    nativeState.galleryItems = [];
+  }
+
+  function onWorkspaceModeChange(mode) {
+    if (mode !== "generate") {
+      clearPersistentGalleryDOM();
+    } else if (nativeState.activeSubView === "gallery") {
+      loadPersistentGallery(nativeState.galleryOffset || 0);
+    }
+  }
+
   function switchGenSubView(viewName) {
+    const prevView = nativeState.activeSubView;
     nativeState.activeSubView = viewName;
     const tabs = $("genSubViewTabs");
     if (tabs) {
@@ -279,10 +274,15 @@
 
     if (viewName === "gallery") {
       loadPersistentGallery(0);
-    } else if (viewName === "grid" || viewName === "stress") {
-      loadEvalLoraOptions();
-      if (viewName === "stress" && !nativeState.stressDefaultsLoaded) {
-        loadStressDefaults();
+    } else {
+      if (prevView === "gallery") {
+        clearPersistentGalleryDOM();
+      }
+      if (viewName === "grid" || viewName === "stress") {
+        loadEvalLoraOptions();
+        if (viewName === "stress" && !nativeState.stressDefaultsLoaded) {
+          loadStressDefaults();
+        }
       }
     }
   }
@@ -339,6 +339,7 @@
       img.src = item.url;
       img.alt = item.label || "Generated image";
       img.loading = "lazy";
+      img.decoding = "async";
       img.onclick = () => {
         if (window.PlinthGen && typeof window.PlinthGen.openLightbox === "function") {
           window.PlinthGen.openLightbox([{
@@ -414,6 +415,45 @@
       card.append(imgWrap, body);
       grid.appendChild(card);
     });
+
+    renderPersistentGalleryPagination();
+  }
+
+  function renderPersistentGalleryPagination() {
+    const pag = $("persGalleryPagination");
+    if (!pag) return;
+    const total = nativeState.galleryTotal;
+    const limit = nativeState.galleryLimit;
+    const offset = nativeState.galleryOffset;
+    if (total <= limit) {
+      pag.innerHTML = "";
+      pag.classList.add("hidden");
+      return;
+    }
+    const page = Math.floor(offset / limit) + 1;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    pag.innerHTML = "";
+    pag.classList.remove("hidden");
+
+    const prevBtn = document.createElement("button");
+    prevBtn.type = "button";
+    prevBtn.className = "btn secondary sm";
+    prevBtn.textContent = "← Previous";
+    prevBtn.disabled = offset <= 0;
+    prevBtn.onclick = () => loadPersistentGallery(Math.max(0, offset - limit));
+
+    const info = document.createElement("span");
+    info.className = "muted small";
+    info.textContent = "Page " + page + " of " + totalPages + " (" + total + " total)";
+
+    const nextBtn = document.createElement("button");
+    nextBtn.type = "button";
+    nextBtn.className = "btn secondary sm";
+    nextBtn.textContent = "Next →";
+    nextBtn.disabled = offset + limit >= total;
+    nextBtn.onclick = () => loadPersistentGallery(offset + limit);
+
+    pag.append(prevBtn, info, nextBtn);
   }
 
   // -------------------------------------------------------------------------
@@ -492,7 +532,7 @@
       prompt: $("genPrompt") ? $("genPrompt").value.trim() : (p.prompt || ""),
       negative_prompt: $("genNegPrompt") ? $("genNegPrompt").value.trim() : (p.negative_prompt || ""),
       sampler_name: p.sampler_name || "Euler a",
-      scheduler: p.scheduler || "Karras",
+      scheduler: p.scheduler || "Automatic",
       steps: p.steps || 28,
       cfg_scale: p.cfg_scale || 6.5,
       clip_skip: $("genClipSkip") ? Number($("genClipSkip").value || 2) : 2,
@@ -500,10 +540,10 @@
       height: p.height || 1152,
       seed: p.seed !== undefined ? Number(p.seed) : -1,
       enable_hr: Boolean(p.enable_hr),
-      hr_scale: p.hr_scale || 1.5,
-      hr_upscaler: p.hr_upscaler || "Latent",
-      hr_second_pass_steps: p.hr_second_pass_steps || 0,
-      denoising_strength: p.denoising_strength || 0.35,
+      hr_scale: p.hr_scale || 2,
+      hr_upscaler: p.hr_upscaler || "None",
+      hr_second_pass_steps: p.hr_second_pass_steps || 10,
+      denoising_strength: p.denoising_strength || 0.25,
       hr_cfg: p.hr_cfg || 0,
       enable_face_detailer: Boolean($("genEnableFaceDetailer") && $("genEnableFaceDetailer").checked),
     };
@@ -827,6 +867,13 @@
     selectEngine,
     switchGenSubView,
     loadPersistentGallery,
+  };
+
+  window.PlinthNative = {
+    switchGenSubView,
+    onWorkspaceModeChange,
+    clearPersistentGalleryDOM,
+    refreshEngineStatus,
   };
 
   if (document.readyState === "loading") {

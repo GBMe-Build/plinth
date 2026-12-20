@@ -99,12 +99,12 @@ class NativeEngineManager:
         if p.exists():
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
-                eng = str(data.get("engine") or "forge").strip().lower()
+                eng = str(data.get("engine") or "native").strip().lower()
                 if eng in ("forge", "native"):
                     return eng
             except Exception:
                 pass
-        return "forge"
+        return "native"
 
     def set_selected_engine(self, engine: str) -> str:
         eng = str(engine or "").strip().lower()
@@ -309,7 +309,8 @@ class NativeEngineManager:
         paths = get_paths()
         seen: set[str] = set()
         out: list[dict[str, Any]] = []
-        for folder, source in ((paths["loras"], "loras"), (paths["projects"], "project")):
+        # Put trained project epochs first, then local /workspace/models/loras
+        for folder, source in ((paths["projects"], "project"), (paths["loras"], "loras")):
             if not folder.exists():
                 continue
             for f in sorted(folder.rglob("*.safetensors")):
@@ -321,12 +322,42 @@ class NativeEngineManager:
                 if key in seen:
                     continue
                 seen.add(key)
-                out.append({"name": f.stem, "alias": f.stem, "filename": f.name, "path": str(f.resolve()), "source": source})
+                entry: dict[str, Any] = {
+                    "name": f.stem,
+                    "alias": f.stem,
+                    "filename": f.name,
+                    "path": str(f.resolve()),
+                    "source": source,
+                }
+                if source == "project":
+                    try:
+                        rel = f.relative_to(folder)
+                        if rel.parts:
+                            entry["project_name"] = rel.parts[0]
+                    except Exception:
+                        pass
+                out.append(entry)
+
+        # Attach saved sidecar trigger_words, recommended_weight, and base_model
+        try:
+            from app.services.model_manager import model_manager
+            sidecar_index = model_manager.get_lora_sidecar_index()
+            for item in out:
+                sc = sidecar_index.get(str(item["name"]).lower()) or sidecar_index.get(str(item["filename"]).lower())
+                if sc:
+                    if sc.get("trigger_words"):
+                        item["trigger_words"] = sc["trigger_words"]
+                    if sc.get("recommended_weight") is not None:
+                        item["recommended_weight"] = sc["recommended_weight"]
+                    if sc.get("base_model"):
+                        item["base_model"] = sc["base_model"]
+        except Exception:
+            pass
         return out
 
     def list_local_upscalers(self) -> list[str]:
         root = get_workspace_root()
-        names = ["Latent", "Latent (bicubic)", "None", "Lanczos"]
+        names = ["None", "Latent", "Latent (bicubic)", "Lanczos"]
         for d in (root / "models" / "ESRGAN", root / "models" / "upscalers"):
             if d.is_dir():
                 for f in sorted(d.iterdir()):
@@ -512,7 +543,7 @@ class NativeEngineManager:
                 "loras": merged_loras,
                 "resolved_loras": resolved_loras,
                 "sampler_name": payload.get("sampler_name") or "Euler a",
-                "scheduler": payload.get("scheduler") or "Karras",
+                "scheduler": payload.get("scheduler") or "Automatic",
                 "width": int(payload.get("width", 832)),
                 "height": int(payload.get("height", 1152)),
                 "steps": int(payload.get("steps", 28)),
@@ -616,7 +647,7 @@ class NativeEngineManager:
                 "loras": merged_loras,
                 "resolved_loras": resolved_loras,
                 "sampler_name": payload.get("sampler_name") or "Euler a",
-                "scheduler": payload.get("scheduler") or "Karras",
+                "scheduler": payload.get("scheduler") or "Automatic",
                 "steps": int(payload.get("steps", 28)),
                 "cfg_scale": float(payload.get("cfg_scale", 6.5)),
                 "clip_skip": int(payload.get("clip_skip") or ov.get("CLIP_stop_at_last_layers") or 2),

@@ -101,12 +101,14 @@ def test_plinth_branding_nav_and_ui_controls(client: TestClient) -> None:
     assert "<title>Plinth</title>" in html
     assert '<div class="brand-title">Plinth</div>' in html
 
-    # Exact top-bar navigation order: Generate | LoRA Trainer | PNG Info + Open Forge Neo
+    # Exact top-bar navigation order: Generate | LoRA Trainer | Merge | Models | PNG Info (Forge-free)
     gen_pos = html.index('data-mode="generate">Generate</button>')
     trainer_pos = html.index('data-mode="trainer">LoRA Trainer</button>')
+    merge_pos = html.index('data-mode="merge">Merge</button>')
+    models_pos = html.index('data-mode="models">Models</button>')
     png_pos = html.index('data-mode="png-info">PNG Info</button>')
-    forge_pos = html.index('id="topbarForgeBtn"')
-    assert gen_pos < trainer_pos < png_pos < forge_pos
+    assert gen_pos < trainer_pos < merge_pos < models_pos < png_pos
+    assert 'id="topbarForgeBtn"' not in html
 
     # Cropper upgrades
     for el_id in (
@@ -129,8 +131,7 @@ def test_plinth_branding_nav_and_ui_controls(client: TestClient) -> None:
         "genHrSteps",
         "genHrDenoising",
         "genHrScale",
-        "epochCompareCard",
-        "runEpochCompareBtn",
+        "genSwapDimsBtn",
         "pngInfoDropZone",
         "pngInfoSendToGenBtn",
     ):

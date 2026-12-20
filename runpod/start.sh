@@ -6,7 +6,18 @@ if [ -n "${STUDIO_REPO_URL:-}" ]; then REPO_URL="$STUDIO_REPO_URL"; fi
 STUDIO_DIR="/workspace/sdxl-lora-studio"
 LOG_DIR="/workspace/logs"
 
-mkdir -p /workspace/models/checkpoints /workspace/models/vae /workspace/models/text_encoder /workspace/models/loras /workspace/models/upscalers /workspace/lora /workspace/plinth/presets /workspace/plinth/gallery /workspace/plinth/native_extras "$LOG_DIR"
+mkdir -p \
+  /workspace/models/checkpoints \
+  /workspace/models/loras \
+  /workspace/models/vae \
+  /workspace/models/text_encoder \
+  /workspace/models/embeddings \
+  /workspace/models/upscalers \
+  /workspace/lora \
+  /workspace/plinth/presets \
+  /workspace/plinth/gallery \
+  /workspace/plinth/native_extras \
+  "$LOG_DIR"
 
 echo "[Plinth] Ensuring uv is available..."
 if ! command -v uv >/dev/null 2>&1; then
@@ -52,8 +63,7 @@ for kohya_py in /venv/bin/python /venvs/kohya_ss/bin/python; do
   fi
 done
 
-
-# Install lightweight Phase 3 Plinth Native extras (compel, spandrel) into an isolated overlay
+# Install lightweight Plinth Native extras (compel, spandrel) into an isolated overlay
 # (/workspace/plinth/native_extras) so Kohya's pinned torch/diffusers/transformers are NEVER touched.
 for kohya_py in /workspace/kohya_ss/venv/bin/python /venvs/kohya_ss/bin/python /venv/bin/python; do
   if [ -x "$kohya_py" ]; then
@@ -66,19 +76,13 @@ for kohya_py in /workspace/kohya_ss/venv/bin/python /venvs/kohya_ss/bin/python /
   fi
 done
 
-echo "[Plinth] Starting Plinth on port 8080..."
+echo "[Plinth] Starting Plinth Native on port 8080..."
 export STUDIO_WORKSPACE_ROOT="/workspace"
 "$STUDIO_DIR/.venv/bin/uvicorn" app.main:app --host 0.0.0.0 --port 8080 > "$LOG_DIR/studio.log" 2>&1 &
 STUDIO_PID=$!
 
-echo "[Plinth] Starting Forge Neo setup & server on port 7860 (streaming to Container Logs + $LOG_DIR/forge-neo.log)..."
-chmod +x "$STUDIO_DIR/runpod/install_forge_neo.sh"
-"$STUDIO_DIR/runpod/install_forge_neo.sh" 2>&1 | tee -a "$LOG_DIR/forge-neo.log" &
-FORGE_PID=$!
-
-echo "[Plinth] Services launched:"
-echo "  - Plinth    (port 8080) PID=$STUDIO_PID (log: $LOG_DIR/studio.log)"
-echo "  - Forge Neo (port 7860) PID=$FORGE_PID (log: $LOG_DIR/forge-neo.log + Container Logs)"
+echo "[Plinth] Service launched:"
+echo "  - Plinth Native (port 8080) PID=$STUDIO_PID (log: $LOG_DIR/studio.log)"
 
 # Keep container alive while Plinth runs
 wait "$STUDIO_PID"
