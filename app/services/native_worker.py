@@ -45,6 +45,15 @@ from app.services.native_prompt import (
 )
 
 
+
+def _lora_file_stamp(fpath: str) -> str:
+    """Return '<st_mtime_ns>:<st_size>' for a LoRA file ('' if it cannot be stat'ed)."""
+    try:
+        st = os.stat(fpath)
+    except OSError:
+        return ""
+    return f"{st.st_mtime_ns}:{st.st_size}"
+
 class GenerationCancelled(Exception):
     """Raised inside step callback when the cancel flag is set."""
 
@@ -431,6 +440,7 @@ class NativeWorker:
         self.loaded_vae: Optional[str] = None
         self.loaded_modules: list[str] = []
         self.loaded_loras: dict[str, str] = {}  # adapter_name -> file path
+        self.loaded_lora_stamps: dict[str, str] = {}  # adapter_name -> "mtime_ns:size" of the loaded file
         self.lora_warnings: list[str] = []  # LoRAs requested but not loaded (missing/unresolved path)
         self.active_lora_signature: str = ""
         self.compel_cache_key: Optional[str] = None
@@ -494,6 +504,7 @@ class NativeWorker:
             except Exception:
                 pass
         self.loaded_loras = {}
+        self.loaded_lora_stamps = {}
         self.active_lora_signature = ""
 
         # Break compel references BEFORE moving/tearing down the pipeline
@@ -655,6 +666,7 @@ class NativeWorker:
             self.loaded_vae = norm_vae
             self.loaded_modules = norm_mods
             self.loaded_loras = {}
+            self.loaded_lora_stamps = {}
             self.active_lora_signature = ""
             self.compel_cache_key = ""
             self.compel_instance = None
@@ -671,7 +683,7 @@ class NativeWorker:
 
     def _sync_loras(self, loras: list[dict[str, Any]]) -> None:
         """Hot-swap LoRA adapters on the pinned pipeline without reloading the base checkpoint."""
-        resolved: list[tuple[str, str, float]] = []
+        resolved: list[tuple[str, str, float, str]] = []
         self.lora_warnings = []
         for idx, item in enumerate(loras or []):
             fpath = str(item.get("path") or "").strip()
@@ -695,7 +707,11 @@ class NativeWorker:
                 continue
             adapter_name = f"lora_{idx}_{Path(fpath).stem[:24]}".replace(".", "_").replace("-", "_")
             weight = float(item.get("weight", 1.0))
-            resolved.append((adapter_name, str(Path(fpath).resolve()), weight))
+            resolved_path = str(Path(fpath).resolve())
+            # Include mtime + size so a LoRA file re-written in place (e.g. re-trained epoch
+            # with the same filename) changes the signature and is reloaded instead of
+            # keeping the stale adapter weights.
+            resolved.append((adapter_name, resolved_path, weight, _lora_file_stamp(resolved_path)))
 
         sig = json.dumps(resolved)
         if sig == self.active_lora_signature:
@@ -714,6 +730,7 @@ class NativeWorker:
             except Exception:
                 pass
             self.loaded_loras = {}
+            self.loaded_lora_stamps = {}
             self._release_cuda_memory(full=True)
 
         if not resolved:
@@ -722,23 +739,25 @@ class NativeWorker:
             return
 
         # Check if same files are already loaded and only weights changed (instant set_adapters!)
-        desired_paths = {a: p for a, p, _ in resolved}
-        if desired_paths != self.loaded_loras:
+        desired_paths = {a: p for a, p, _, _ in resolved}
+        desired_stamps = {a: st for a, _, _, st in resolved}
+        if desired_paths != self.loaded_loras or desired_stamps != self.loaded_lora_stamps:
             _clear_active_loras()
-            for adapter_name, fpath, _ in resolved:
+            for adapter_name, fpath, _, stamp in resolved:
                 self.pipe.load_lora_weights(
                     str(Path(fpath).parent),
                     weight_name=Path(fpath).name,
                     adapter_name=adapter_name,
                 )
                 self.loaded_loras[adapter_name] = fpath
+                self.loaded_lora_stamps[adapter_name] = stamp
             self._release_cuda_memory(full=False)
 
-        names = [a for a, _, _ in resolved]
-        weights = [w for _, _, w in resolved]
+        names = [a for a, _, _, _ in resolved]
+        weights = [w for _, _, w, _ in resolved]
         self.pipe.set_adapters(names, adapter_weights=weights)
         self.active_lora_signature = sig
-        for _adapter_name, fpath, weight in resolved:
+        for _adapter_name, fpath, weight, _stamp in resolved:
             print(
                 f"[native_worker] Loaded LoRA: {Path(fpath).stem} (weight={weight}) from {fpath}",
                 file=sys.stderr,

@@ -342,6 +342,47 @@ class NativeEngineManager:
                         return f.resolve()
         return None
 
+    @staticmethod
+    def _lora_mtime_ns(f: Path) -> int:
+        try:
+            return f.stat().st_mtime_ns
+        except OSError:
+            return -1
+
+    def _lora_candidates(self) -> list[tuple[Path, str]]:
+        """All local LoRA files as (path, source), ordered newest-first by mtime.
+
+        Trained project outputs come from <project>/output; /workspace/models/loras holds
+        downloaded LoRAs and symlinks that mirror project epochs.
+        """
+        paths = get_paths()
+        found: list[tuple[Path, str]] = []
+        projects = paths["projects"]
+        if projects.exists():
+            for f in projects.rglob("*.safetensors"):
+                if not f.is_file() or f.name.startswith("."):
+                    continue
+                if "output" not in f.relative_to(projects).parts:
+                    continue
+                found.append((f, "project"))
+        loras_dir = paths["loras"]
+        if loras_dir.exists():
+            for f in loras_dir.rglob("*.safetensors"):
+                if not f.is_file() or f.name.startswith("."):
+                    continue
+                source = "loras"
+                if f.is_symlink():
+                    # Mirrors created by sync_epochs_to_forge() point into <project>/output.
+                    try:
+                        f.resolve().relative_to(projects.resolve())
+                        source = "project"
+                    except (OSError, ValueError):
+                        pass
+                found.append((f, source))
+        # Newest first; deterministic tie-break by path.
+        found.sort(key=lambda item: (-self._lora_mtime_ns(item[0]), str(item[0])))
+        return found
+
     def resolve_lora_path(self, name_or_path: str) -> Optional[Path]:
         raw = str(name_or_path or "").strip()
         if not raw:
@@ -349,74 +390,41 @@ class NativeEngineManager:
         p = Path(raw)
         if p.is_file():
             return p.resolve()
-        paths = get_paths()
         raw_name = Path(raw).name.lower()
         raw_stem = Path(raw).stem.lower()
 
-        def _matches(f: Path) -> bool:
-            return f.is_file() and not f.name.startswith(".") and (
-                f.name.lower() == raw_name or f.stem.lower() == raw_stem
-            )
-
-        # Same order as list_local_loras(): trained project outputs first, then /workspace/models/loras,
-        # so a newly trained epoch wins over an older copy with the same filename.
-        projects = paths["projects"]
-        if projects.exists():
-            hits = sorted(f for f in projects.rglob("*.safetensors") if _matches(f))
-            output_hits = [f for f in hits if "output" in f.relative_to(projects).parts]
-            chosen = output_hits or hits
-            if chosen:
-                return chosen[0].resolve()
-        loras_dir = paths["loras"]
-        if loras_dir.exists():
-            for f in sorted(loras_dir.rglob("*.safetensors")):
-                if _matches(f):
-                    return f.resolve()
+        # Duplicate names (same LoRA filename in several folders, e.g. a re-trained project
+        # and an older copy in models/loras) resolve to the newest file by mtime.
+        for f, _source in self._lora_candidates():
+            if f.name.lower() == raw_name or f.stem.lower() == raw_stem:
+                return f.resolve()
         return None
-
-    def list_local_checkpoints(self) -> list[dict[str, Any]]:
-        ckpt_dir = get_paths()["checkpoints"]
-        out: list[dict[str, Any]] = []
-        if ckpt_dir.exists():
-            for f in sorted(ckpt_dir.rglob("*")):
-                if f.is_file() and f.suffix.lower() in (".safetensors", ".ckpt") and not f.name.startswith("."):
-                    if ".kohya_cache" in f.parts:
-                        continue
-                    out.append({"title": f.name, "model_name": f.stem, "filename": f.name, "path": str(f.resolve())})
-        return out
 
     def list_local_loras(self) -> list[dict[str, Any]]:
         paths = get_paths()
         seen: set[str] = set()
         out: list[dict[str, Any]] = []
-        # Put trained project epochs first, then local /workspace/models/loras
-        for folder, source in ((paths["projects"], "project"), (paths["loras"], "loras")):
-            if not folder.exists():
+        # Newest-first, so when several files share a LoRA name the newest one is listed.
+        for f, source in self._lora_candidates():
+            key = f.stem.lower()
+            if key in seen:
                 continue
-            for f in sorted(folder.rglob("*.safetensors")):
-                if not f.is_file() or f.name.startswith("."):
-                    continue
-                if source == "project" and "output" not in f.parts:
-                    continue
-                key = f.stem.lower()
-                if key in seen:
-                    continue
-                seen.add(key)
-                entry: dict[str, Any] = {
-                    "name": f.stem,
-                    "alias": f.stem,
-                    "filename": f.name,
-                    "path": str(f.resolve()),
-                    "source": source,
-                }
-                if source == "project":
-                    try:
-                        rel = f.relative_to(folder)
-                        if rel.parts:
-                            entry["project_name"] = rel.parts[0]
-                    except Exception:
-                        pass
-                out.append(entry)
+            seen.add(key)
+            entry: dict[str, Any] = {
+                "name": f.stem,
+                "alias": f.stem,
+                "filename": f.name,
+                "path": str(f.resolve()),
+                "source": source,
+            }
+            if source == "project":
+                try:
+                    rel = f.resolve().relative_to(paths["projects"].resolve())
+                    if rel.parts:
+                        entry["project_name"] = rel.parts[0]
+                except Exception:
+                    pass
+            out.append(entry)
 
         # Attach saved sidecar trigger_words, recommended_weight, and base_model
         try:
@@ -433,6 +441,17 @@ class NativeEngineManager:
                         item["base_model"] = sc["base_model"]
         except Exception:
             pass
+        return out
+
+    def list_local_checkpoints(self) -> list[dict[str, Any]]:
+        ckpt_dir = get_paths()["checkpoints"]
+        out: list[dict[str, Any]] = []
+        if ckpt_dir.exists():
+            for f in sorted(ckpt_dir.rglob("*")):
+                if f.is_file() and f.suffix.lower() in (".safetensors", ".ckpt") and not f.name.startswith("."):
+                    if ".kohya_cache" in f.parts:
+                        continue
+                    out.append({"title": f.name, "model_name": f.stem, "filename": f.name, "path": str(f.resolve())})
         return out
 
     def list_local_upscalers(self) -> list[str]:

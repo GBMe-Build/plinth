@@ -1870,3 +1870,296 @@ class _FatalDownloadError(RuntimeError):
 
 
 model_manager = ModelManager()
+
+
+# ----------------------------------------------------------------------
+# CHUNKED LOCAL MODEL UPLOADS (large checkpoints / LoRAs)
+# ----------------------------------------------------------------------
+# Uploads are written sequentially into a hidden staging dir inside the
+# destination category folder (same filesystem -> atomic os.replace on
+# completion). Staging files start with "." so list_library never shows them.
+
+UPLOAD_STAGING_DIRNAME = ".plinth_uploads"
+UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024
+UPLOAD_MAX_CHUNK_BYTES = 256 * 1024 * 1024
+UPLOAD_STALE_SECONDS = 24 * 3600
+UPLOAD_DISK_HEADROOM_BYTES = 512 * 1024 * 1024
+_UPLOAD_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+class UploadConflictError(ValueError):
+    """Upload state conflict (wrong offset, incomplete, destination exists)."""
+
+    def __init__(self, message: str, *, received_bytes: Optional[int] = None, exists: bool = False) -> None:
+        super().__init__(message)
+        self.received_bytes = received_bytes
+        self.exists = exists
+
+
+class ChunkedUploadManager:
+    def __init__(self) -> None:
+        self._locks_guard = threading.Lock()
+        self._locks: dict[str, threading.Lock] = {}
+
+    def _lock_for(self, upload_id: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._locks.get(upload_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._locks[upload_id] = lock
+            return lock
+
+    def _drop_lock(self, upload_id: str) -> None:
+        with self._locks_guard:
+            self._locks.pop(upload_id, None)
+
+    @staticmethod
+    def _staging_dir(category: str) -> Path:
+        d = get_category_dir(category) / UPLOAD_STAGING_DIRNAME
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _paths(self, upload_id: str) -> tuple[Path, Path, dict[str, Any]]:
+        if not _UPLOAD_ID_RE.match(upload_id or ""):
+            raise ValueError("Invalid upload id.")
+        for cat in VALID_CATEGORIES:
+            staging = get_category_dir(cat) / UPLOAD_STAGING_DIRNAME
+            meta_path = staging / f"{upload_id}.json"
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    raise FileNotFoundError("Upload session metadata is unreadable.") from exc
+                return staging / f"{upload_id}.part", meta_path, meta
+        raise FileNotFoundError("Upload session not found (it may have expired or been cancelled).")
+
+    def _cleanup_stale(self) -> None:
+        cutoff = time.time() - UPLOAD_STALE_SECONDS
+        for cat in VALID_CATEGORIES:
+            staging = get_category_dir(cat) / UPLOAD_STAGING_DIRNAME
+            if not staging.is_dir():
+                continue
+            for f in staging.iterdir():
+                try:
+                    if f.is_file() and f.stat().st_mtime < cutoff:
+                        f.unlink()
+                except OSError:
+                    pass
+
+    def init_upload(
+        self,
+        *,
+        category: str,
+        filename: str,
+        size_bytes: int,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        cat = (category or "").strip().lower()
+        dest_dir = get_category_dir(cat)  # validates category
+        raw = (filename or "").replace("\\", "/").split("/")[-1].strip()
+        if not raw:
+            raise ValueError("Filename is required.")
+        ext = Path(raw).suffix.lower()
+        if ext in FORBIDDEN_EXTENSIONS:
+            raise ValueError(f"Unsupported or unsafe model file extension: {ext}")
+        if ext not in ALLOWED_MODEL_EXTENSIONS:
+            raise ValueError(
+                "Only " + ", ".join(sorted(ALLOWED_MODEL_EXTENSIONS)) + " model files can be uploaded."
+            )
+        safe_name = sanitize_model_filename(raw, category=cat)
+        if safe_name.startswith("."):
+            raise ValueError("Invalid model filename.")
+        size_bytes = int(size_bytes or 0)
+        if size_bytes <= 0:
+            raise ValueError("File size must be greater than zero.")
+
+        dest = resolve_safe_model_path(cat, safe_name)
+        if dest.exists() and not overwrite:
+            raise UploadConflictError(
+                f"{safe_name} already exists in {cat}. Confirm overwrite to replace it.", exists=True
+            )
+
+        free_bytes = shutil.disk_usage(dest_dir).free
+        if free_bytes < size_bytes + UPLOAD_DISK_HEADROOM_BYTES:
+            raise ValueError(
+                f"Not enough free disk space: need {size_bytes / (1024**3):.2f} GB (+ headroom), "
+                f"only {free_bytes / (1024**3):.2f} GB free."
+            )
+
+        self._cleanup_stale()
+        upload_id = uuid.uuid4().hex
+        staging = self._staging_dir(cat)
+        meta = {
+            "upload_id": upload_id,
+            "category": cat,
+            "filename": safe_name,
+            "size_bytes": size_bytes,
+            "overwrite": bool(overwrite),
+            "created_at": time.time(),
+        }
+        (staging / f"{upload_id}.part").touch()
+        tmp_meta = staging / f"{upload_id}.json.tmp"
+        tmp_meta.write_text(json.dumps(meta), encoding="utf-8")
+        os.replace(tmp_meta, staging / f"{upload_id}.json")
+        return {
+            "upload_id": upload_id,
+            "category": cat,
+            "filename": safe_name,
+            "size_bytes": size_bytes,
+            "chunk_size": UPLOAD_CHUNK_BYTES,
+            "received_bytes": 0,
+        }
+
+    def status(self, upload_id: str) -> dict[str, Any]:
+        with self._lock_for(upload_id):
+            part, _meta_path, meta = self._paths(upload_id)
+            received = part.stat().st_size if part.exists() else 0
+            return {**meta, "received_bytes": received, "chunk_size": UPLOAD_CHUNK_BYTES}
+
+    def begin_chunk(self, upload_id: str, offset: int) -> "_ChunkWriter":
+        """Open a writer that appends one chunk at ``offset`` (== bytes already received).
+
+        Blocks are written to disk as they arrive (bounded memory). Call finish() after the
+        last block; on any error/abort the partial chunk is truncated away so the client can retry.
+        """
+        lock = self._lock_for(upload_id)
+        lock.acquire()
+        try:
+            part, _meta_path, meta = self._paths(upload_id)
+            received = part.stat().st_size if part.exists() else 0
+            if int(offset) != received:
+                raise UploadConflictError(
+                    f"Offset mismatch: expected {received}, got {offset}.", received_bytes=received
+                )
+            fh = part.open("ab")
+        except BaseException:
+            lock.release()
+            raise
+        return _ChunkWriter(self, upload_id, lock, part, fh, received, int(meta["size_bytes"]))
+
+    def write_chunk(self, upload_id: str, offset: int, blocks: Any) -> dict[str, Any]:
+        """Append an iterable of byte blocks at offset (must equal bytes already received)."""
+        writer = self.begin_chunk(upload_id, offset)
+        try:
+            for block in blocks:
+                writer.write(block)
+        except BaseException:
+            writer.abort()
+            raise
+        return writer.finish()
+
+    def complete(self, upload_id: str, overwrite: Optional[bool] = None) -> dict[str, Any]:
+        with self._lock_for(upload_id):
+            part, meta_path, meta = self._paths(upload_id)
+            received = part.stat().st_size if part.exists() else 0
+            total = int(meta["size_bytes"])
+            if received != total:
+                raise UploadConflictError(
+                    f"Upload incomplete: received {received} of {total} bytes.", received_bytes=received
+                )
+            cat = str(meta["category"])
+            safe_name = str(meta["filename"])
+            dest = resolve_safe_model_path(cat, safe_name)
+            allow_overwrite = bool(meta.get("overwrite")) if overwrite is None else bool(overwrite)
+            if dest.exists() and not allow_overwrite:
+                raise UploadConflictError(
+                    f"{safe_name} already exists in {cat}. Confirm overwrite to replace it.",
+                    exists=True,
+                )
+            if dest.suffix.lower() == ".safetensors":
+                ok, reason = validate_safetensors_file(part)
+                if not ok:
+                    self._remove(part, meta_path)
+                    raise ValueError(f"Uploaded file rejected: {reason}")
+            os.replace(part, dest)
+            meta_path.unlink(missing_ok=True)
+        self._drop_lock(upload_id)
+        st = dest.stat()
+        return {
+            "ok": True,
+            "category": cat,
+            "filename": safe_name,
+            "path": str(dest),
+            "size_bytes": st.st_size,
+        }
+
+    @staticmethod
+    def _remove(*paths: Path) -> None:
+        for p in paths:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def cancel(self, upload_id: str) -> dict[str, Any]:
+        with self._lock_for(upload_id):
+            part, meta_path, _meta = self._paths(upload_id)
+            self._remove(part, meta_path)
+        self._drop_lock(upload_id)
+        return {"ok": True, "upload_id": upload_id}
+
+
+class _ChunkWriter:
+    def __init__(self, mgr: ChunkedUploadManager, upload_id: str, lock: threading.Lock, part: Path,
+                 fh: Any, received: int, total: int) -> None:
+        self._mgr = mgr
+        self.upload_id = upload_id
+        self._lock = lock
+        self._part = part
+        self._fh = fh
+        self._received = received
+        self._total = total
+        self._written = 0
+        self._closed = False
+
+    def write(self, block: bytes) -> None:
+        if not block:
+            return
+        if self._written + len(block) > UPLOAD_MAX_CHUNK_BYTES:
+            raise ValueError("Chunk exceeds the maximum allowed chunk size.")
+        if self._received + self._written + len(block) > self._total:
+            raise ValueError("Chunk writes past the declared file size.")
+        self._fh.write(block)
+        self._written += len(block)
+
+    def _rollback(self) -> None:
+        try:
+            self._fh.close()
+        except OSError:
+            pass
+        try:
+            with self._part.open("r+b") as fh:
+                fh.truncate(self._received)
+        except OSError:
+            pass
+
+    def abort(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._rollback()
+        self._lock.release()
+
+    def finish(self) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("Chunk writer already closed.")
+        self._closed = True
+        try:
+            self._fh.flush()
+            self._fh.close()
+            try:
+                os.utime(self._part)
+            except OSError:
+                pass
+        finally:
+            self._lock.release()
+        return {
+            "upload_id": self.upload_id,
+            "received_bytes": self._received + self._written,
+            "size_bytes": self._total,
+        }
+
+
+
+chunked_upload_manager = ChunkedUploadManager()
+

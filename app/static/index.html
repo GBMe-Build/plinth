@@ -1751,6 +1751,31 @@
               <button type="button" id="installedRefreshBtn" class="btn secondary sm">Refresh</button>
             </div>
           </div>
+          <div class="installed-upload-row" style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px;">
+            <label class="field compact" style="display: flex; gap: 6px; align-items: center; margin: 0;">
+              <span>Upload to</span>
+              <select id="modelUploadCategory">
+                <option value="checkpoints">Checkpoints</option>
+                <option value="loras">LoRAs</option>
+                <option value="vae">VAEs</option>
+                <option value="text_encoder">Text Encoders</option>
+                <option value="embeddings">Embeddings</option>
+              </select>
+            </label>
+            <button type="button" id="modelUploadBtn" class="btn secondary sm" title="Upload a local .safetensors / .pt / .bin model in chunks (safe for multi-GB files)">Upload Model…</button>
+            <input type="file" id="modelUploadInput" accept=".safetensors,.pt,.bin" hidden />
+            <span class="muted small">Large files are uploaded in chunks and can resume after brief network hiccups.</span>
+          </div>
+          <div id="modelUploadProgressWrap" class="progress-wrap upload-progress hidden" role="status" aria-live="polite">
+            <div class="progress-meta">
+              <span id="modelUploadProgressText">Uploading…</span>
+              <span style="display: flex; gap: 8px; align-items: center;">
+                <span id="modelUploadProgressPct">0%</span>
+                <button type="button" id="modelUploadCancelBtn" class="btn ghost sm">Cancel</button>
+              </span>
+            </div>
+            <div class="progress-track"><div class="progress-fill" id="modelUploadProgressBar"></div></div>
+          </div>
         </div>
 
         <div id="installedCardGrid" class="models-card-grid"></div>
