@@ -5,6 +5,7 @@ from __future__ import annotations
 from app.services.captions import (
     apply_bulk_caption_edit,
     assemble_caption,
+    strip_sentence_for_goal,
     strip_tags_for_goal,
 )
 
@@ -89,3 +90,22 @@ def test_bulk_caption_edits():
 
     replaced = apply_bulk_caption_edit(removed, "find_replace", "ohwx woman", "elena woman")
     assert all(c.startswith("elena woman") for c in replaced)
+
+
+def test_strip_joycaption_person_identity_clauses():
+    sentence = (
+        "standing in a sunlit park, shoulder-length wavy auburn hair, bright green eyes, "
+        "woman with long brown hair and freckled nose wearing a red denim jacket, "
+        "soft natural lighting, slight smile"
+    )
+    cleaned, stripped = strip_sentence_for_goal(sentence, "person")
+    low = cleaned.lower()
+    assert "auburn hair" not in low
+    assert "green eyes" not in low
+    assert "brown hair" not in low
+    assert "freckled" not in low
+    assert "standing in a sunlit park" in low
+    assert "wearing a red denim jacket" in low
+    assert "soft natural lighting" in low
+    assert "slight smile" in low
+    assert stripped

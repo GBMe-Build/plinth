@@ -69,11 +69,11 @@ def test_training_and_dataset_toml_audited_keys(tmp_path: Path):
     assert tr["text_encoder_lr"] == 1e-5
     assert tr["lr_scheduler"] == "cosine"
     assert "lr_scheduler_num_cycles" not in tr
-    expected_steps = math.ceil(30 * plan["repeats"] / plan["batch_size"]) * plan["epochs"]
+    expected_steps = math.ceil(30 * plan["repeats"] / plan["effective_batch_size"]) * plan["epochs"]
     assert tr["lr_warmup_steps"] == max(1, round(expected_steps * 0.10))
     assert plan["total_steps"] == expected_steps
     assert tr["max_token_length"] == 225
-    assert tr["noise_offset"] == 0.03
+    assert "noise_offset" not in tr  # Person preset defaults noise_offset to 0.0
     assert tr["min_snr_gamma"] == 5.0
     assert tr["network_dim"] == 32 and tr["network_alpha"] == 16
     assert tr["no_half_vae"] is True
@@ -107,9 +107,9 @@ def test_noise_offset_override_zero_omits_key(tmp_path: Path):
 
 def test_sample_prompts_include_pony_scores_and_diverse_poses():
     prompts = build_default_sample_prompts("holly hendrix", "pony", "person")
-    assert len(prompts) == 1  # default is a single preview prompt; users add more on Step 4
+    assert len(prompts) == 3  # 3 varied default Person preview prompts
     assert all(p.startswith("holly hendrix, score_9, score_8_up, score_7_up") for p in prompts)
-    assert "waist-up portrait" in prompts[0].lower()
+    assert "close-up portrait" in prompts[0].lower()
     sdxl = build_default_sample_prompts("ohwx", "sdxl", "person")
     assert all("score_9" not in p for p in sdxl)
     upgraded = upgrade_legacy_sample_prompts(["holly hendrix, photo, realistic, portrait --d 1"], "pony")

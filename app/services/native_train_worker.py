@@ -56,15 +56,96 @@ def compute_bucket_size(
     target_w: int,
     target_h: int,
     enable_bucket: bool,
+    max_bucket_area: int = 0,
 ) -> tuple[int, int]:
-    """Compute snap_to_64 bucket dimensions preserving aspect ratio when bucketing is enabled."""
+    """Compute snap_to_64 bucket dimensions preserving aspect ratio, respecting max_bucket_area."""
+    base_w = snap_to_64(target_w)
+    base_h = snap_to_64(target_h)
     if not enable_bucket or img_w <= 0 or img_h <= 0:
-        return snap_to_64(target_w), snap_to_64(target_h)
-    target_area = float(snap_to_64(target_w) * snap_to_64(target_h))
+        bw, bh = base_w, base_h
+        if max_bucket_area > 0 and bw * bh > max_bucket_area:
+            aspect = float(bw) / float(max(1, bh))
+            bw = snap_to_64(int(math.floor(math.sqrt(max_bucket_area * aspect) / 64.0) * 64))
+            bh = snap_to_64(int(math.floor(math.sqrt(max_bucket_area / aspect) / 64.0) * 64))
+            while bw * bh > max_bucket_area and (bw > 256 or bh > 256):
+                if bw >= bh and bw > 256:
+                    bw -= 64
+                elif bh > 256:
+                    bh -= 64
+                else:
+                    break
+        return bw, bh
+    target_area = float(base_w * base_h)
+    if max_bucket_area > 0:
+        target_area = min(target_area, float(max_bucket_area))
     aspect = float(img_w) / float(img_h)
     bw = snap_to_64(int(round(math.sqrt(target_area * aspect))))
     bh = snap_to_64(int(round(math.sqrt(target_area / aspect))))
+    if max_bucket_area > 0:
+        while bw * bh > max_bucket_area and (bw > 256 or bh > 256):
+            if bw >= bh and bw > 256:
+                bw -= 64
+            elif bh > 256:
+                bh -= 64
+            else:
+                break
     return bw, bh
+
+
+def _resolve_vram_tier(vram_gb: float) -> dict[str, Any]:
+    """Unified VRAM tier profile matching app.services.gpu.get_memory_profile."""
+    try:
+        from app.services.gpu import get_memory_profile
+        return get_memory_profile(vram_gb)
+    except Exception:
+        pass
+    if vram_gb >= 40.0:
+        return {
+            "tier": "high_vram",
+            "train_batch_size": 2,
+            "grad_accum_steps": 1,
+            "optimizer_type": "adamw_fused",
+            "gradient_checkpointing": False,
+            "vae_encode_batch": 4,
+            "preview_vae_dtype": "fp32",
+            "max_bucket_area": 0,
+            "freeze_te_default": False,
+        }
+    if vram_gb >= 20.0:
+        return {
+            "tier": "standard_24gb",
+            "train_batch_size": 1,
+            "grad_accum_steps": 2,
+            "optimizer_type": "adamw8bit",
+            "gradient_checkpointing": True,
+            "vae_encode_batch": 4,
+            "preview_vae_dtype": "fp32",
+            "max_bucket_area": 0,
+            "freeze_te_default": False,
+        }
+    if vram_gb >= 15.0:
+        return {
+            "tier": "mid_16gb",
+            "train_batch_size": 1,
+            "grad_accum_steps": 2,
+            "optimizer_type": "adamw8bit",
+            "gradient_checkpointing": True,
+            "vae_encode_batch": 2,
+            "preview_vae_dtype": "bf16",
+            "max_bucket_area": 1024 * 1024,
+            "freeze_te_default": False,
+        }
+    return {
+        "tier": "low_12gb_or_dev",
+        "train_batch_size": 1,
+        "grad_accum_steps": 2,
+        "optimizer_type": "adafactor",
+        "gradient_checkpointing": True,
+        "vae_encode_batch": 2,
+        "preview_vae_dtype": "bf16",
+        "max_bucket_area": 1024 * 1024,
+        "freeze_te_default": True,
+    }
 
 
 def augment_caption(
@@ -240,14 +321,28 @@ def _resolve_epoch_stage(
     base_cap_drop: float,
     base_shuffle: bool,
     has_te: bool,
+    te_freeze_ratio: float = 0.0,
 ) -> dict[str, Any]:
     """Return active stage config for the given epoch & routine."""
     if routine == "person":
+        freeze_te = False
+        stage_name = "Identity & Likeness"
+        if has_te and te_freeze_ratio > 0.0 and total_epochs > 1:
+            freeze_after = max(1, int(math.floor(total_epochs * min(1.0, te_freeze_ratio))))
+            if epoch <= freeze_after:
+                stage_name = "Stage 1 · Identity & TE Active"
+                freeze_te = False
+            else:
+                stage_name = "Stage 2 · TE Frozen & Offloaded"
+                freeze_te = True
+        elif not has_te:
+            freeze_te = True
+            stage_name = "Identity & Likeness (TE Cached)"
         return {
-            "name": "Identity & Likeness",
-            "freeze_te": False,
+            "name": stage_name,
+            "freeze_te": freeze_te,
             "polish_mult": 1.0,
-            "tag_dropout": max(base_tag_drop, 0.05),
+            "tag_dropout": base_tag_drop,
             "caption_dropout": base_cap_drop,
             "shuffle_tags": base_shuffle,
         }
@@ -429,20 +524,36 @@ def run_training(cfg: dict[str, Any]) -> int:
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
-    # Gradient checkpointing policy:
-    # Auto-OFF on >= 32 GB GPUs (e.g. L40S 48 GB) for ~30% faster step speed!
-    gc_mode = str(cfg.get("gradient_checkpointing", "auto")).lower()
+    # Unified VRAM tier resolution (explicit cfg values override detected tier defaults)
+    tier_profile = _resolve_vram_tier(vram_total_gb)
+    raw_gc = cfg.get("gradient_checkpointing", "auto")
+    gc_mode = str(raw_gc).strip().lower()
     train_te = float(cfg.get("text_encoder_lr", 0.0)) > 0.0
-    if gc_mode == "on":
+    if isinstance(raw_gc, bool):
+        use_grad_ckpt = raw_gc
+    elif gc_mode == "on":
         use_grad_ckpt = True
     elif gc_mode == "off":
         use_grad_ckpt = False
     else:
-        use_grad_ckpt = vram_total_gb < 32.0
+        use_grad_ckpt = bool(tier_profile.get("gradient_checkpointing", vram_total_gb < 40.0))
+
+    vae_encode_batch = max(1, int(cfg.get("vae_encode_batch") or tier_profile.get("vae_encode_batch", 4)))
+    preview_vae_dtype_name = str(
+        cfg.get("preview_vae_dtype") or tier_profile.get("preview_vae_dtype", "fp32")
+    ).strip().lower()
+    preview_vae_dtype = torch.float32 if preview_vae_dtype_name in ("fp32", "float32") else torch.bfloat16
+    max_bucket_area = (
+        int(cfg["max_bucket_area"])
+        if cfg.get("max_bucket_area") is not None
+        else int(tier_profile.get("max_bucket_area", 0))
+    )
 
     log_line(
-        f"Gradient checkpointing: {'ON' if use_grad_ckpt else 'OFF (fast mode for >=32GB GPU)'} "
-        f"(mode={gc_mode}, train_te={train_te})"
+        f"VRAM tier: {cfg.get('vram_tier') or tier_profile.get('tier')} · "
+        f"Gradient checkpointing: {'ON' if use_grad_ckpt else 'OFF'} "
+        f"(mode={gc_mode}, train_te={train_te}, vae_bs={vae_encode_batch}, "
+        f"preview_vae={preview_vae_dtype_name}, max_bucket_area={max_bucket_area or 'unlimited'})"
     )
 
     # ------------------------------------------------------------------
@@ -460,11 +571,16 @@ def run_training(cfg: dict[str, Any]) -> int:
     enable_bucket = bool(cfg.get("enable_bucket", True))
     repeats = max(1, int(cfg.get("repeats", 10)))
     epochs = max(1, int(cfg.get("epochs", 10)))
-    batch_size = max(1, int(cfg.get("batch_size", 2)))
+    batch_size = max(1, int(cfg.get("batch_size") or tier_profile.get("train_batch_size", 1)))
+    grad_accum_steps = max(1, int(cfg.get("grad_accum_steps") or tier_profile.get("grad_accum_steps", 1)))
     save_every = max(1, int(cfg.get("save_every_n_epochs", 1)))
     keep_tokens = int(cfg.get("keep_tokens", 1))
     shuffle_tags = bool(cfg.get("shuffle_tags", False))
-    tag_dropout_rate = float(cfg.get("tag_dropout_rate", 0.0))
+    tag_dropout_rate = (
+        float(cfg["caption_tag_dropout_rate"])
+        if cfg.get("caption_tag_dropout_rate") is not None
+        else float(cfg.get("tag_dropout_rate", 0.0))
+    )
     caption_dropout_rate = float(cfg.get("caption_dropout_rate", 0.05))
     min_snr_gamma = float(cfg.get("min_snr_gamma", 5.0))
     noise_offset = float(cfg.get("noise_offset", 0.0))
@@ -473,9 +589,18 @@ def run_training(cfg: dict[str, Any]) -> int:
     if training_routine not in _ROUTINE_BLOCK_MULTS:
         training_routine = training_goal if training_goal in _ROUTINE_BLOCK_MULTS else "standard"
     raw_loss_type = str(cfg.get("loss_type") or "").strip().lower()
-    loss_type = raw_loss_type if raw_loss_type in ("mse", "huber") else ("huber" if training_routine == "detail" else "mse")
+    loss_type = (
+        raw_loss_type
+        if raw_loss_type in ("mse", "huber")
+        else ("huber" if training_routine in ("person", "detail") else "mse")
+    )
     if training_routine == "style":
         noise_offset = max(noise_offset, 0.03)
+    te_freeze_ratio = (
+        float(cfg["te_freeze_ratio"])
+        if cfg.get("te_freeze_ratio") is not None
+        else (0.5 if training_routine == "person" else 0.0)
+    )
     sample_every = max(0, int(cfg.get("sample_every_n_epochs", 1)))
     raw_sample_prompts = [str(p).strip() for p in (cfg.get("sample_prompts") or []) if str(p).strip()]
     parsed_samples = [
@@ -490,8 +615,8 @@ def run_training(cfg: dict[str, Any]) -> int:
     conv_alpha = int(cfg.get("conv_alpha", 8))
     unet_lr = float(cfg.get("unet_lr", 1e-4))
     te_lr = float(cfg.get("text_encoder_lr", 0.0))
-    lr_scheduler_name = str(cfg.get("lr_scheduler", "cosine")).lower()
-    warmup_pct = float(cfg.get("lr_warmup_percent", 5.0))
+    lr_scheduler_name = str(cfg.get("lr_scheduler") or "cosine").strip().lower()
+    warmup_pct = float(cfg.get("lr_warmup_percent", 10.0))
 
     allowed_ext = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
     raw_items: list[dict[str, Any]] = []
@@ -507,7 +632,7 @@ def run_training(cfg: dict[str, Any]) -> int:
         with Image.open(img_path) as im:
             im = ImageOps.exif_transpose(im)
             orig_w, orig_h = im.size
-        bw, bh = compute_bucket_size(orig_w, orig_h, target_w, target_h, enable_bucket)
+        bw, bh = compute_bucket_size(orig_w, orig_h, target_w, target_h, enable_bucket, max_bucket_area=max_bucket_area)
         st = img_path.stat()
         hash_acc.update(f"{img_path.name}:{st.st_size}:{int(st.st_mtime)}:{bw}x{bh}:{caption}\n".encode("utf-8"))
         raw_items.append(
@@ -526,7 +651,7 @@ def run_training(cfg: dict[str, Any]) -> int:
         raise RuntimeError(f"No training images found in {subset_dir}")
 
     dataset_sha = str(cfg.get("dataset_sha256") or "") or hash_acc.hexdigest()
-    log_line(f"Dataset: {len(raw_items)} images × {repeats} repeats · batch_size={batch_size} · epochs={epochs}")
+    log_line(f"Dataset: {len(raw_items)} images × {repeats} repeats · batch_size={batch_size} × grad_accum={grad_accum_steps} (eff={batch_size * grad_accum_steps}) · epochs={epochs}")
 
     # ------------------------------------------------------------------
     # 3. Load SDXL / Pony Single-File Checkpoint
@@ -569,7 +694,7 @@ def run_training(cfg: dict[str, Any]) -> int:
 
     vae_fp = _file_fingerprint(vae_path) if vae_path else _file_fingerprint(ckpt_path)
     latent_key = hashlib.sha256(
-        f"latents_v2|{dataset_sha}|{vae_fp}|{target_w}x{target_h}|b={int(enable_bucket)}".encode("utf-8")
+        f"latents_v2|{dataset_sha}|{vae_fp}|{target_w}x{target_h}|b={int(enable_bucket)}|mba={max_bucket_area}".encode("utf-8")
     ).hexdigest()[:20]
     latent_cache_path = cache_root / f"latents_{latent_key}.pt"
 
@@ -592,7 +717,7 @@ def run_training(cfg: dict[str, Any]) -> int:
 
         latents_by_idx: dict[int, dict[str, Any]] = {}
         done = 0
-        vae_bs = 4 if vram_total_gb >= 24.0 else 2
+        vae_bs = vae_encode_batch
 
         import numpy as np
 
@@ -985,7 +1110,7 @@ def run_training(cfg: dict[str, Any]) -> int:
     # ------------------------------------------------------------------
     # 6. Build Block-Targeted Param Groups, Optimizer & Multi-Stage Scheduler
     # ------------------------------------------------------------------
-    opt_choice = str(cfg.get("optimizer") or ("adamw_fused" if vram_total_gb >= 32.0 else "adamw8bit")).lower()
+    opt_choice = str(cfg.get("optimizer_type") or cfg.get("optimizer") or tier_profile.get("optimizer_type", "adamw8bit")).strip().lower()
     block_mults = _ROUTINE_BLOCK_MULTS.get(training_routine, {})
 
     # Group UNet LoRA params by (block_mult, is_polish_block) for fast fused CUDA AdamW
@@ -1068,7 +1193,8 @@ def run_training(cfg: dict[str, Any]) -> int:
         ep_rng.shuffle(all_batches)
         return all_batches
 
-    steps_per_epoch = len(build_epoch_batches(0))
+    micro_batches_per_epoch = len(build_epoch_batches(0))
+    steps_per_epoch = max(1, math.ceil(micro_batches_per_epoch / grad_accum_steps))
     total_steps = max(1, steps_per_epoch * epochs)
     warmup_steps = int(round(total_steps * (warmup_pct / 100.0)))
 
@@ -1193,7 +1319,7 @@ def run_training(cfg: dict[str, Any]) -> int:
         if text_encoder_2 is not None:
             text_encoder_2.eval()
 
-        vae_dtype = torch.float32 if vram_total_gb >= 16.0 else torch.bfloat16
+        vae_dtype = preview_vae_dtype
         try:
             eval_sched = EulerAncestralDiscreteScheduler.from_config(noise_scheduler.config)
             vae.to(device=device, dtype=vae_dtype)
@@ -1284,9 +1410,9 @@ def run_training(cfg: dict[str, Any]) -> int:
             torch.cuda.empty_cache()
             if was_unet_training:
                 unet.train()
-            if text_encoder is not None and not stage_state["freeze_te"]:
+            if text_encoder is not None and not te_currently_frozen and not te_offloaded:
                 text_encoder.train()
-            if text_encoder_2 is not None and not stage_state["freeze_te"]:
+            if text_encoder_2 is not None and not te_currently_frozen and not te_offloaded:
                 text_encoder_2.train()
 
     # ------------------------------------------------------------------
@@ -1320,6 +1446,7 @@ def run_training(cfg: dict[str, Any]) -> int:
     stopped_early = False
     last_stage_name = ""
     te_currently_frozen = not (train_te and bool(te_params))
+    te_offloaded = text_encoder is None and text_encoder_2 is None
 
     for epoch in range(start_epoch, epochs + 1):
         ep_stage = _resolve_epoch_stage(
@@ -1330,21 +1457,87 @@ def run_training(cfg: dict[str, Any]) -> int:
             base_cap_drop=caption_dropout_rate,
             base_shuffle=shuffle_tags,
             has_te=bool(te_params),
+            te_freeze_ratio=te_freeze_ratio,
         )
         stage_state.update(ep_stage)
 
-        # Apply TE freeze transition cleanly (zero TE backward pass = faster it/s!)
+        cur_cap_drop = float(ep_stage["caption_dropout"])
+        cur_tag_drop = float(ep_stage["tag_dropout"])
+        cur_shuffle = bool(ep_stage["shuffle_tags"])
+
+        # Apply TE freeze + cache + offload transition cleanly (frees VRAM & eliminates TE forward/backward!)
         want_te_frozen = bool(ep_stage["freeze_te"]) or not bool(te_params)
-        if want_te_frozen != te_currently_frozen:
-            te_currently_frozen = want_te_frozen
+        if want_te_frozen and not te_currently_frozen:
+            te_currently_frozen = True
             for p in te_params:
-                p.requires_grad_(not te_currently_frozen)
-                if te_currently_frozen:
-                    p.grad = None
+                p.requires_grad_(False)
+                p.grad = None
             if text_encoder is not None:
-                text_encoder.eval() if te_currently_frozen else text_encoder.train()
+                text_encoder.eval()
             if text_encoder_2 is not None:
-                text_encoder_2.eval() if te_currently_frozen else text_encoder_2.train()
+                text_encoder_2.eval()
+            # Pre-encode trained-TE embeddings + preview prompts, then offload TEs to CPU
+            if not te_offloaded and text_encoder is not None and text_encoder_2 is not None:
+                log_line(f"Epoch {epoch}/{epochs}: Freezing TEs — caching trained text embeddings and offloading CLIP-L/G from GPU...")
+                n_variants = 4 if (cur_shuffle or cur_tag_drop > 0.0) else 1
+                var_rng = random.Random(seed + 4242 + epoch)
+                ue, up = encode_prompt_batch([""], text_encoder, text_encoder_2, no_grad=True)
+                target_dev = device if gpu_resident_cache else torch.device("cpu")
+                uncond_te_cache = (ue[0].to(device=target_dev, dtype=torch.bfloat16), up[0].to(device=target_dev, dtype=torch.bfloat16))
+                cached_variants: list[list[tuple[torch.Tensor, torch.Tensor]]] = []
+                for item in raw_items:
+                    cap = item["caption"]
+                    prompts_v = [cap]
+                    for _ in range(n_variants - 1):
+                        prompts_v.append(
+                            augment_caption(
+                                cap,
+                                keep_tokens=keep_tokens,
+                                shuffle_tags=cur_shuffle,
+                                tag_dropout_rate=cur_tag_drop,
+                                caption_dropout_rate=0.0,
+                                rng=var_rng,
+                            )
+                        )
+                    pe, po = encode_prompt_batch(prompts_v, text_encoder, text_encoder_2, no_grad=True)
+                    cached_variants.append(
+                        [
+                            (pe[v].to(device=target_dev, dtype=torch.bfloat16), po[v].to(device=target_dev, dtype=torch.bfloat16))
+                            for v in range(len(prompts_v))
+                        ]
+                    )
+                te_cache = cached_variants
+                if do_samples:
+                    sample_te_cache = []
+                    for sp in parsed_samples:
+                        pos_e, pos_p = encode_prompt_batch([sp["prompt"]], text_encoder, text_encoder_2, no_grad=True)
+                        neg_e, neg_p = encode_prompt_batch([sp["negative_prompt"]], text_encoder, text_encoder_2, no_grad=True)
+                        sample_te_cache.append(
+                            (
+                                pos_e.to(torch.bfloat16).cpu(),
+                                pos_p.to(torch.bfloat16).cpu(),
+                                neg_e.to(torch.bfloat16).cpu(),
+                                neg_p.to(torch.bfloat16).cpu(),
+                            )
+                        )
+                # Detach frozen TE params from optimizer so step() never touches offloaded CPU tensors
+                for idx_g, gkind in enumerate(group_kinds):
+                    if gkind == "te" and idx_g < len(optimizer.param_groups):
+                        optimizer.param_groups[idx_g]["params"] = []
+                text_encoder.to("cpu")
+                text_encoder_2.to("cpu")
+                te_offloaded = True
+                gc.collect()
+                torch.cuda.empty_cache()
+                log_line("Text encoders frozen and offloaded to CPU (LoRA weights preserved for export).")
+        elif not want_te_frozen and te_currently_frozen and not te_offloaded:
+            te_currently_frozen = False
+            for p in te_params:
+                p.requires_grad_(True)
+            if text_encoder is not None:
+                text_encoder.train()
+            if text_encoder_2 is not None:
+                text_encoder_2.train()
 
         active_trainable_params = unet_params if te_currently_frozen else all_trainable_params
 
@@ -1357,17 +1550,15 @@ def run_training(cfg: dict[str, Any]) -> int:
             )
             emit_event({"event": "stage", "epoch": epoch, "stage": last_stage_name, "te_frozen": te_currently_frozen})
 
-        cur_cap_drop = float(ep_stage["caption_dropout"])
-        cur_tag_drop = float(ep_stage["tag_dropout"])
-        cur_shuffle = bool(ep_stage["shuffle_tags"])
-
         batches = build_epoch_batches(epoch)
-        for batch_idxs in batches:
+        optimizer.zero_grad(set_to_none=True)
+        micro_in_accum = 0
+        accum_loss_val = torch.zeros((), device=device, dtype=torch.float32)
+        num_batches = len(batches)
+        for b_idx, batch_idxs in enumerate(batches):
             if should_stop():
                 stopped_early = True
                 break
-
-            optimizer.zero_grad(set_to_none=True)
 
             # Assemble batch (already GPU-resident if cache < 2 GB!)
             if gpu_resident_cache:
@@ -1484,15 +1675,26 @@ def run_training(cfg: dict[str, Any]) -> int:
             else:
                 loss = per_sample.mean()
 
-            loss.backward()
+            window_start = b_idx - micro_in_accum
+            cur_accum_target = min(grad_accum_steps, num_batches - window_start)
+            (loss / float(max(1, cur_accum_target))).backward()
+            accum_loss_val = accum_loss_val + loss.detach()
+            micro_in_accum += 1
+
+            if micro_in_accum < cur_accum_target:
+                continue
+
             grad_norm_t = torch.nn.utils.clip_grad_norm_(active_trainable_params, max_norm=1.0)
             optimizer.step()
             lr_scheduler.step()
+            optimizer.zero_grad(set_to_none=True)
 
             global_step += 1
             steps_since_start += 1
-            loss_accum = loss_accum + loss.detach()
+            loss_accum = loss_accum + (accum_loss_val / float(micro_in_accum))
             accum_count += 1
+            accum_loss_val.zero_()
+            micro_in_accum = 0
 
             now = time.perf_counter()
             if (

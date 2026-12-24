@@ -1,4 +1,4 @@
-"""GPU / VRAM detection via nvidia-smi and safe Kohya memory profiling."""
+"""GPU / VRAM detection via nvidia-smi and unified SDXL VRAM tier profiling."""
 
 from __future__ import annotations
 
@@ -64,45 +64,91 @@ def detect_gpu() -> dict[str, Any]:
 
 
 def get_memory_profile(vram_gb: float) -> dict[str, Any]:
-    """Return safe Kohya SDXL memory settings for the detected VRAM tier."""
+    """Return unified SDXL memory & training tier settings for the detected VRAM.
+
+    All tiers target effective_batch = 2 and ~1,800 optimizer steps for Person runs:
+      - >= 40 GB (L40S / A100 / H100): batch 2, accum 1, adamw_fused, grad_ckpt False, fp32 preview VAE
+      - 20-39 GB (3090 / 4090 / A5000): batch 1, accum 2, adamw8bit, grad_ckpt True, fp32 preview VAE
+      - 15-19 GB (16 GB class): batch 1, accum 2, adamw8bit, grad_ckpt True, VAE batch 2, bf16 preview VAE, 1024x1024 bucket cap
+      - < 15 GB (12 GB class / dev): batch 1, accum 2, adafactor, grad_ckpt True, frozen/cached TEs (te_lr=0, unet_lr=1.2e-4), VAE batch 2, bf16 preview VAE, 1024x1024 bucket cap
+    """
     if vram_gb >= 40.0:
         return {
             "tier": "high_vram",
             "train_batch_size": 2,
+            "grad_accum_steps": 1,
+            "effective_batch_size": 2,
             "mixed_precision": "bf16",
             "save_precision": "bf16",
             "sdpa": True,
-            "gradient_checkpointing": True,
+            "gradient_checkpointing": False,
             "cache_latents": True,
             "cache_latents_to_disk": True,
-            "optimizer_type": "AdamW8bit",
+            "vae_encode_batch": 4,
+            "preview_vae_dtype": "fp32",
+            "max_bucket_area": 0,
+            "optimizer_type": "adamw_fused",
             "full_bf16": False,
-            "note": "40+ GB GPU detected — batch size 2 with bf16 + SDPA + latent caching.",
+            "freeze_te_default": False,
+            "note": "40+ GB GPU tier — batch 2 (accum 1), adamw_fused, grad checkpointing off, bf16 base / fp32 LoRA, fp32 preview VAE.",
         }
     if vram_gb >= 20.0:
         return {
             "tier": "standard_24gb",
             "train_batch_size": 1,
+            "grad_accum_steps": 2,
+            "effective_batch_size": 2,
             "mixed_precision": "bf16",
             "save_precision": "bf16",
             "sdpa": True,
             "gradient_checkpointing": True,
             "cache_latents": True,
             "cache_latents_to_disk": True,
-            "optimizer_type": "AdamW8bit",
+            "vae_encode_batch": 4,
+            "preview_vae_dtype": "fp32",
+            "max_bucket_area": 0,
+            "optimizer_type": "adamw8bit",
             "full_bf16": False,
-            "note": "24 GB GPU tier — batch size 1 with gradient checkpointing, bf16, SDPA, and AdamW8bit.",
+            "freeze_te_default": False,
+            "note": "20–39 GB GPU tier — batch 1 × 2 grad accum (eff. batch 2), adamw8bit, grad checkpointing on, fp32 preview VAE.",
+        }
+    if vram_gb >= 15.0:
+        return {
+            "tier": "mid_16gb",
+            "train_batch_size": 1,
+            "grad_accum_steps": 2,
+            "effective_batch_size": 2,
+            "mixed_precision": "bf16",
+            "save_precision": "bf16",
+            "sdpa": True,
+            "gradient_checkpointing": True,
+            "cache_latents": True,
+            "cache_latents_to_disk": True,
+            "vae_encode_batch": 2,
+            "preview_vae_dtype": "bf16",
+            "max_bucket_area": 1024 * 1024,
+            "optimizer_type": "adamw8bit",
+            "full_bf16": False,
+            "freeze_te_default": False,
+            "note": "16 GB GPU tier — batch 1 × 2 grad accum (eff. batch 2), adamw8bit, grad checkpointing on, 1024×1024 bucket cap, bf16 preview VAE.",
         }
     return {
-        "tier": "low_vram_or_dev",
+        "tier": "low_12gb_or_dev",
         "train_batch_size": 1,
+        "grad_accum_steps": 2,
+        "effective_batch_size": 2,
         "mixed_precision": "bf16",
         "save_precision": "bf16",
         "sdpa": True,
         "gradient_checkpointing": True,
         "cache_latents": True,
         "cache_latents_to_disk": True,
-        "optimizer_type": "AdamW8bit",
+        "vae_encode_batch": 2,
+        "preview_vae_dtype": "bf16",
+        "max_bucket_area": 1024 * 1024,
+        "optimizer_type": "adafactor",
         "full_bf16": True,
-        "note": "Conservative low-VRAM / dev profile — batch size 1, full bf16, gradient checkpointing, and latent caching.",
+        "freeze_te_default": True,
+        "default_unet_lr_frozen_te": 1.2e-4,
+        "note": "12 GB / low-VRAM tier — batch 1 × 2 grad accum (eff. batch 2), adafactor, frozen/cached TEs (unet_lr 1.2e-4), 1024×1024 bucket cap, bf16 preview VAE.",
     }
