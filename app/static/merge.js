@@ -535,7 +535,7 @@
     sel.innerHTML = "";
     const def = document.createElement("option");
     def.value = "";
-    def.textContent = mergeState.presets.length ? "— Select a saved preset —" : "— No saved presets yet —";
+    def.textContent = mergeState.presets.length ? "Saved presets…" : "No saved presets";
     sel.appendChild(def);
     mergeState.presets.forEach((p) => {
       const opt = document.createElement("option");
@@ -715,7 +715,15 @@
   }
 
   function wireEvents() {
-    // Sub-tab switching
+    // Sub-tab switching + plain-English one-line description
+    const MERGE_TAB_DESCRIPTIONS = {
+      ckpt: "Blend two or more checkpoints together with weighted sum, SLERP, TIES, or DARE — zero VRAM required.",
+      "save-active": "Save your currently loaded Generate checkpoint and active LoRAs as a single standalone checkpoint.",
+      bake: "Permanently bake one or more LoRAs into a base checkpoint at custom strengths.",
+      "lora-merge": "Combine multiple LoRA files into a single LoRA with individual weights.",
+      extract: "Extract a LoRA representing the difference between a fine-tuned checkpoint and its base.",
+      inspect: "Inspect any .safetensors file's architecture, precision, tensor count, and embedded metadata.",
+    };
     document.querySelectorAll(".merge-subtab").forEach((btn) => {
       btn.onclick = () => {
         const tab = btn.dataset.mergeTab;
@@ -728,6 +736,10 @@
         document.querySelectorAll(".merge-panel").forEach((p) => {
           p.classList.toggle("active", p.id === "merge-panel-" + tab);
         });
+        const descEl = $("mergeTabDesc");
+        if (descEl && MERGE_TAB_DESCRIPTIONS[tab]) {
+          descEl.textContent = MERGE_TAB_DESCRIPTIONS[tab];
+        }
         if (tab === "save-active") refreshActiveModel();
       };
     });

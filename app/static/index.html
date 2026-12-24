@@ -83,20 +83,9 @@
     <!-- MODE 1: GENERATE (PLINTH NATIVE STUDIO)                          -->
     <!-- ================================================================ -->
     <section id="view-generate" class="mode-view active">
-      <div class="page-head">
-        <div>
-          <h1 title="Powered by Plinth Native — test checkpoints, stack LoRAs, apply Hires Fix &amp; Face Detailer, and evaluate epochs side by side.">Generate Studio</h1>
-        </div>
-        <div class="row-actions gen-engine-controls">
-          <span id="nativeStatusBadge" class="badge cobalt">Plinth Native · Ready</span>
-          <button type="button" class="btn ghost sm" id="nativeUnloadBtn" title="Unload Plinth Native model and free 100% of VRAM">Unload VRAM</button>
-          <button type="button" class="btn secondary sm" id="forgeRefreshBtn">Refresh Models</button>
-        </div>
-      </div>
-
-      <!-- Top Generate Action Bar: always visible without scrolling -->
+      <!-- Top Generate Action Bar: compact status + Single-view controls -->
       <div class="gen-top-action-bar" id="genTopActionBar">
-        <div class="gen-preset-group" role="group" aria-label="Model Type preset">
+        <div class="gen-preset-group" id="genPresetGroup" role="group" aria-label="Model Type preset">
           <span class="gen-top-label">Model Type</span>
           <div class="preset-chips" id="genModelPresetPills">
             <button type="button" class="chip active" data-preset="sdxl" aria-pressed="true">SDXL / Pony</button>
@@ -104,9 +93,16 @@
             <button type="button" class="chip" data-preset="flux" aria-pressed="false">Flux</button>
           </div>
         </div>
-        <div class="gen-top-actions">
-          <button type="button" class="btn danger lg hidden" id="genInterruptBtn">Stop</button>
-          <button type="button" class="btn primary lg" id="genRunBtn">Generate</button>
+        <div class="gen-top-right">
+          <div class="row-actions gen-engine-controls">
+            <span id="nativeStatusBadge" class="badge cobalt">Plinth Native · Ready</span>
+            <button type="button" class="btn ghost sm" id="nativeUnloadBtn" title="Unload Plinth Native model and free 100% of VRAM">Unload VRAM</button>
+            <button type="button" class="btn secondary sm" id="forgeRefreshBtn">Refresh Models</button>
+          </div>
+          <div class="gen-top-actions" id="genRunActions">
+            <button type="button" class="btn danger lg hidden" id="genInterruptBtn">Stop</button>
+            <button type="button" class="btn primary lg" id="genRunBtn">Generate</button>
+          </div>
         </div>
         <div id="genTopProgressWrap" class="progress-wrap gen-top-progress hidden">
           <div class="gen-live-progress-row">
@@ -161,7 +157,7 @@
 
             <div class="form-row-2" style="margin-top: 8px; align-items: end;">
               <label class="field compact">
-                <span>VAE <span class="muted">(Primary)</span></span>
+                <span>VAE</span>
                 <select id="genVaeSelect">
                   <option value="Automatic">Automatic</option>
                   <option value="None">None</option>
@@ -175,8 +171,8 @@
                   </summary>
                   <div class="collapsible-overrides-body">
                     <div class="lora-picker-row">
-                      <select id="genExtraModuleSelect">
-                        <option value="">Attach external VAE or Text Encoder…</option>
+                      <select id="genExtraModuleSelect" title="Attach an external VAE or Text Encoder override">
+                        <option value="">Select VAE or TE…</option>
                       </select>
                       <button type="button" class="btn secondary sm" id="genAddModuleBtn">+ Attach</button>
                     </div>
@@ -209,160 +205,174 @@
             </label>
           </div>
 
-          <div class="card">
-            <h2 class="card-title">Sampling &amp; Resolution</h2>
-
-            <div class="form-row-2" style="margin-top: 10px;">
-              <label class="field">
-                <span>Sampler</span>
-                <select id="genSamplerSelect">
-                  <option value="Euler a">Euler a</option>
-                  <option value="DPM++ 2M">DPM++ 2M</option>
-                  <option value="DPM++ 2M SDE">DPM++ 2M SDE</option>
-                  <option value="DPM++ SDE">DPM++ SDE</option>
-                  <option value="Euler">Euler</option>
-                  <option value="DDIM">DDIM</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Scheduler</span>
-                <select id="genSchedulerSelect">
-                  <option value="Automatic" selected>Automatic</option>
-                  <option value="Karras">Karras</option>
-                  <option value="Exponential">Exponential</option>
-                  <option value="Polyexponential">Polyexponential</option>
-                  <option value="SGM Uniform">SGM Uniform</option>
-                  <option value="Simple">Simple</option>
-                  <option value="Normal">Normal</option>
-                </select>
-              </label>
-            </div>
-
-            <div class="field" style="margin-top: 12px;">
-              <span>Resolution</span>
-              <div class="dim-swap-row" style="margin-top: 6px;">
-                <label class="field compact">
-                  <span>Width</span>
-                  <input type="number" id="genWidth" value="832" step="8" min="64" max="2048" />
+          <details class="card gen-accordion" id="genSamplingAccordion">
+            <summary class="gen-accordion-head">
+              <span class="gen-accordion-title-wrap">
+                <span class="card-title" style="margin: 0;">Sampling &amp; Resolution</span>
+              </span>
+              <span class="gen-accordion-summary" id="genSamplingSummary">Euler a · Automatic · 832×1152 · 28 steps · CFG 6.5</span>
+              <span class="gen-accordion-chevron" aria-hidden="true">▾</span>
+            </summary>
+            <div class="gen-accordion-body">
+              <div class="form-row-2" style="margin-top: 10px;">
+                <label class="field">
+                  <span>Sampler</span>
+                  <select id="genSamplerSelect">
+                    <option value="Euler a">Euler a</option>
+                    <option value="DPM++ 2M">DPM++ 2M</option>
+                    <option value="DPM++ 2M SDE">DPM++ 2M SDE</option>
+                    <option value="DPM++ SDE">DPM++ SDE</option>
+                    <option value="Euler">Euler</option>
+                    <option value="DDIM">DDIM</option>
+                  </select>
                 </label>
-                <button type="button" class="btn secondary sm dim-swap-btn" id="genSwapDimsBtn" title="Swap Portrait ↔ Landscape dimensions" aria-label="Swap Portrait and Landscape dimensions">⇄ Portrait ↔ Landscape</button>
+                <label class="field">
+                  <span>Scheduler</span>
+                  <select id="genSchedulerSelect">
+                    <option value="Automatic" selected>Automatic</option>
+                    <option value="Karras">Karras</option>
+                    <option value="Exponential">Exponential</option>
+                    <option value="Polyexponential">Polyexponential</option>
+                    <option value="SGM Uniform">SGM Uniform</option>
+                    <option value="Simple">Simple</option>
+                    <option value="Normal">Normal</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="field" style="margin-top: 12px;">
+                <span>Resolution</span>
+                <div class="dim-swap-row" style="margin-top: 6px;">
+                  <label class="field compact">
+                    <span>Width</span>
+                    <input type="number" id="genWidth" value="832" step="8" min="64" max="2048" />
+                  </label>
+                  <button type="button" class="btn secondary sm dim-swap-btn" id="genSwapDimsBtn" title="Swap Portrait ↔ Landscape dimensions" aria-label="Swap Portrait and Landscape dimensions">⇄ Portrait ↔ Landscape</button>
+                  <label class="field compact">
+                    <span>Height</span>
+                    <input type="number" id="genHeight" value="1152" step="8" min="64" max="2048" />
+                  </label>
+                </div>
+              </div>
+
+              <div class="form-row-4 gen-sampling-4" style="margin-top: 10px;">
                 <label class="field compact">
-                  <span>Height</span>
-                  <input type="number" id="genHeight" value="1152" step="8" min="64" max="2048" />
+                  <span>Steps</span>
+                  <input type="number" id="genSteps" value="28" min="1" max="150" />
+                </label>
+                <label class="field compact" title="How strictly the image follows your prompt (CFG Scale)">
+                  <span>Prompt adherence (CFG)</span>
+                  <input type="number" id="genCfg" value="6.5" step="0.5" min="1" max="30" />
+                </label>
+                <label class="field compact">
+                  <span>Images</span>
+                  <input type="number" id="genBatchCount" value="1" min="1" max="8" />
+                </label>
+                <label class="field compact" title="2 = standard SDXL / Pony penultimate layer; Auto matches 2 on SDXL">
+                  <span>CLIP Skip</span>
+                  <select id="genClipSkip">
+                    <option value="auto">Auto</option>
+                    <option value="1">1</option>
+                    <option value="2" selected>2</option>
+                    <option value="3">3</option>
+                    <option value="4">4</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="form-row-2 hidden" id="genDistilledCfgWrap" style="margin-top: 12px;">
+                <label class="field compact">
+                  <span>Distilled CFG Scale <span class="muted">(Flux)</span></span>
+                  <input type="number" id="genDistilledCfg" value="3.5" step="0.5" min="0" max="30" />
                 </label>
               </div>
             </div>
-
-            <div class="form-row-4 gen-sampling-4" style="margin-top: 10px;">
-              <label class="field compact">
-                <span>Steps</span>
-                <input type="number" id="genSteps" value="28" min="1" max="150" />
-              </label>
-              <label class="field compact">
-                <span>CFG</span>
-                <input type="number" id="genCfg" value="6.5" step="0.5" min="1" max="30" />
-              </label>
-              <label class="field compact">
-                <span>Batch</span>
-                <input type="number" id="genBatchCount" value="1" min="1" max="8" />
-              </label>
-              <label class="field compact" title="2 = standard SDXL / Pony penultimate layer; Auto matches 2 on SDXL">
-                <span>CLIP Skip</span>
-                <select id="genClipSkip">
-                  <option value="auto">Auto</option>
-                  <option value="1">1</option>
-                  <option value="2" selected>2</option>
-                  <option value="3">3</option>
-                  <option value="4">4</option>
-                </select>
-              </label>
-            </div>
-
-            <div class="form-row-2 hidden" id="genDistilledCfgWrap" style="margin-top: 12px;">
-              <label class="field compact">
-                <span>Distilled CFG Scale <span class="muted">(Flux)</span></span>
-                <input type="number" id="genDistilledCfg" value="3.5" step="0.5" min="0" max="30" />
-              </label>
-            </div>
-          </div>
+          </details>
 
           <!-- Full Hires Fix Settings -->
-          <div class="card">
-            <div class="card-head-row">
-              <label class="checkbox-label">
+          <details class="card gen-accordion" id="genHiresAccordion">
+            <summary class="gen-accordion-head">
+              <label class="checkbox-label gen-accordion-title-wrap" onclick="event.stopPropagation()">
                 <input type="checkbox" id="genEnableHr" checked />
                 <span class="card-title" style="margin: 0;">Hires Fix</span>
               </label>
-              <span class="muted small">Also available on-demand on every output image</span>
-            </div>
-
-            <div id="genHrFields" class="hr-fields">
-              <div class="form-row-3" style="margin-top: 8px;">
-                <label class="field compact">
-                  <span>Upscaler</span>
-                  <select id="genHrUpscaler">
-                    <option value="None" selected>None</option>
-                    <option value="Latent">Latent</option>
-                    <option value="4x-UltraSharp">4x-UltraSharp</option>
-                    <option value="R-ESRGAN 4x+">R-ESRGAN 4x+</option>
-                    <option value="ESRGAN_4x">ESRGAN_4x</option>
-                    <option value="Lanczos">Lanczos</option>
-                  </select>
-                </label>
-                <label class="field compact">
-                  <span>Scale</span>
-                  <input type="number" id="genHrScale" value="2" step="0.1" min="1.0" max="4.0" />
-                </label>
-                <label class="field compact">
-                  <span>Hires Steps</span>
-                  <input type="number" id="genHrSteps" value="10" min="0" max="100" />
-                </label>
+              <span class="gen-accordion-summary" id="genHiresSummary">Hires: On · None · 2× · denoise 0.25</span>
+              <span class="gen-accordion-chevron" aria-hidden="true">▾</span>
+            </summary>
+            <div class="gen-accordion-body">
+              <div id="genHrFields" class="hr-fields">
+                <div class="form-row-3" style="margin-top: 10px;">
+                  <label class="field compact">
+                    <span>Upscaler</span>
+                    <select id="genHrUpscaler">
+                      <option value="None" selected>None</option>
+                      <option value="Latent">Latent</option>
+                      <option value="4x-UltraSharp">4x-UltraSharp</option>
+                      <option value="R-ESRGAN 4x+">R-ESRGAN 4x+</option>
+                      <option value="ESRGAN_4x">ESRGAN_4x</option>
+                      <option value="Lanczos">Lanczos</option>
+                    </select>
+                  </label>
+                  <label class="field compact">
+                    <span>Scale</span>
+                    <input type="number" id="genHrScale" value="2" step="0.1" min="1.0" max="4.0" />
+                  </label>
+                  <label class="field compact">
+                    <span>Hires Steps</span>
+                    <input type="number" id="genHrSteps" value="10" min="0" max="100" />
+                  </label>
+                </div>
+                <div class="form-row-2" style="margin-top: 8px;">
+                  <label class="field compact" title="How much the second pass changes the image (lower = closer to base)">
+                    <span>Denoising strength</span>
+                    <input type="number" id="genHrDenoising" value="0.25" step="0.05" min="0.05" max="1.0" />
+                  </label>
+                  <label class="field compact">
+                    <span>Hires adherence (CFG)</span>
+                    <input type="number" id="genHrCfg" value="3" placeholder="Same as CFG" step="0.5" min="0" max="30" title="CFG scale for the Hires Fix second pass. Leave blank or 0 to use the base CFG Scale." />
+                  </label>
+                </div>
+                <p class="muted small" style="margin-top: 8px;">Also available on-demand on every output image.</p>
               </div>
-              <div class="form-row-2" style="margin-top: 8px;">
-                <label class="field compact">
-                  <span>Denoising Strength</span>
-                  <input type="number" id="genHrDenoising" value="0.25" step="0.05" min="0.05" max="1.0" />
-                </label>
-                <label class="field compact">
-                  <span>Hires CFG <span class="muted">(blank = base)</span></span>
-                  <input type="number" id="genHrCfg" value="3" placeholder="Same as CFG" step="0.5" min="0" max="30" title="CFG scale for the Hires Fix second pass. Leave blank or 0 to use the base CFG Scale." />
-                </label>
-              </div>
             </div>
-          </div>
+          </details>
 
           <!-- Built-in Face Detailer (ADetailer-lite) -->
-          <div class="card" id="genFaceDetailerCard">
-            <div class="card-head-row">
-              <label class="checkbox-label">
+          <details class="card gen-accordion" id="genFaceDetailerCard">
+            <summary class="gen-accordion-head">
+              <label class="checkbox-label gen-accordion-title-wrap" onclick="event.stopPropagation()">
                 <input type="checkbox" id="genEnableFaceDetailer" />
                 <span class="card-title" style="margin: 0;">Face Detailer</span>
               </label>
-              <span class="muted small" id="genFaceDetailerEngineNote">ADetailer-lite feathered face refinement pass</span>
-            </div>
-            <div id="genFaceDetailerFields" class="hr-fields hidden">
-              <div class="form-row-2" style="margin-top: 10px;">
-                <label class="field compact">
-                  <span>Face Denoise</span>
-                  <input type="number" id="genFaceDenoise" value="0.4" step="0.05" min="0.1" max="0.85" />
-                </label>
-                <label class="field compact">
-                  <span>Face Steps</span>
-                  <input type="number" id="genFaceSteps" value="16" min="4" max="60" />
-                </label>
+              <span class="gen-accordion-summary" id="genFaceDetailerSummary">Face Detailer: Off</span>
+              <span class="gen-accordion-chevron" aria-hidden="true">▾</span>
+            </summary>
+            <div class="gen-accordion-body">
+              <p class="muted small" id="genFaceDetailerEngineNote" style="margin-top: 8px;">Refines detected faces with a feathered second pass.</p>
+              <div id="genFaceDetailerFields" class="hr-fields hidden">
+                <div class="form-row-2" style="margin-top: 10px;">
+                  <label class="field compact">
+                    <span>Face Denoise</span>
+                    <input type="number" id="genFaceDenoise" value="0.4" step="0.05" min="0.1" max="0.85" />
+                  </label>
+                  <label class="field compact">
+                    <span>Face Steps</span>
+                    <input type="number" id="genFaceSteps" value="16" min="4" max="60" />
+                  </label>
+                </div>
+                <div class="form-row-2" style="margin-top: 8px;">
+                  <label class="field compact">
+                    <span>Crop Padding (px)</span>
+                    <input type="number" id="genFacePadding" value="48" min="8" max="160" step="8" />
+                  </label>
+                  <label class="field compact">
+                    <span>Max Faces</span>
+                    <input type="number" id="genFaceMaxFaces" value="3" min="1" max="8" />
+                  </label>
+                </div>
               </div>
-              <div class="form-row-2" style="margin-top: 8px;">
-                <label class="field compact">
-                  <span>Crop Padding (px)</span>
-                  <input type="number" id="genFacePadding" value="48" min="8" max="160" step="8" />
-                </label>
-                <label class="field compact">
-                  <span>Max Faces</span>
-                  <input type="number" id="genFaceMaxFaces" value="3" min="1" max="8" />
-                </label>
-              </div>
             </div>
-          </div>
+          </details>
 
         </div>
 
@@ -494,7 +504,7 @@
           <div class="pers-gallery-toolbar" style="margin-top: 12px;">
             <input type="text" id="persGallerySearch" placeholder="Search prompts, checkpoints, labels…" />
             <input type="text" id="persGalleryLoraFilter" placeholder="Filter by LoRA name…" />
-            <select id="persGalleryEngineFilter">
+            <select id="persGalleryEngineFilter" class="hidden" aria-hidden="true">
               <option value="all">All Engines</option>
               <option value="native">Plinth Native</option>
             </select>
@@ -516,7 +526,7 @@
     <section id="step-1" class="step-panel active">
       <div class="page-head">
         <div>
-          <h1 title="Configure what you are training, pick your SDXL or Pony checkpoint, and keep your Civitai key strictly in session memory.">Project Setup &amp; Base Model</h1>
+          <h1 title="Configure what you are training, pick your SDXL or Pony checkpoint, and keep your CivitAI key strictly in session memory.">Project Setup &amp; Base Model</h1>
         </div>
       </div>
 
@@ -577,13 +587,13 @@
           </div>
         </div>
 
-        <!-- Right: Session Civitai Key, Base Model, VAE -->
+        <!-- Right: Session CivitAI Key, Base Model, VAE -->
         <div class="stack">
           <div class="card compact-key-card" title="Held strictly in RAM for this pod session. Never saved to disk, TOML configs, logs, or GitHub.">
             <div class="inline-form compact-key-row">
-              <span class="card-title" style="white-space:nowrap;">Civitai Key</span>
+              <span class="card-title" style="white-space:nowrap;">CivitAI Key</span>
               <span id="civitaiKeyBadge" class="badge slate">Not set</span>
-              <input type="password" id="civitaiApiKey" placeholder="Session Civitai API key (RAM only)" autocomplete="off" />
+              <input type="password" id="civitaiApiKey" placeholder="Paste CivitAI API key…" title="Session CivitAI API key — kept in RAM only, never saved to disk" autocomplete="off" />
               <button type="button" class="btn secondary sm" id="saveKeyBtn">Use</button>
               <button type="button" class="btn ghost sm" id="clearKeyBtn">Clear</button>
             </div>
@@ -595,26 +605,33 @@
               <button type="button" class="btn ghost sm" id="refreshModelsBtn">Refresh Local</button>
             </div>
 
-            <div class="form-row-2" style="margin-top: 6px;">
-              <label class="field compact">
-                <span>Local Checkpoint</span>
-                <select id="localCheckpointSelect"></select>
-              </label>
-              <label class="field compact">
-                <span>Checkpoint Path</span>
-                <input type="text" id="baseModelPath" placeholder="/workspace/models/checkpoints/RealTastic_Pro_V2.safetensors" />
-              </label>
-            </div>
+            <label class="field compact" style="margin-top: 6px;">
+              <span>Local Checkpoint</span>
+              <select id="localCheckpointSelect" title="Choose a downloaded local checkpoint"></select>
+            </label>
+
+            <details class="collapsible-overrides" id="step1AdvancedPathDetails" style="margin-top: 8px;">
+              <summary>
+                <span>Advanced</span>
+                <span class="muted small">Custom checkpoint path</span>
+              </summary>
+              <div class="collapsible-overrides-body">
+                <label class="field compact">
+                  <span>Checkpoint Path</span>
+                  <input type="text" id="baseModelPath" placeholder="/workspace/models/checkpoints/model.safetensors" title="Full path to a local .safetensors checkpoint file" />
+                </label>
+              </div>
+            </details>
 
             <details class="collapsible-overrides" id="step1CivitaiDownloadDetails" style="margin-top: 10px;">
               <summary>
-                <span>Download Base Model from Civitai</span>
+                <span>Download Base Model from CivitAI</span>
                 <span class="badge cobalt">RealTastic Pro v2.0</span>
               </summary>
               <div class="collapsible-overrides-body">
                 <div class="form-row-2">
                   <label class="field compact">
-                    <span>Civitai Version ID</span>
+                    <span>CivitAI Version ID</span>
                     <input type="text" id="civitaiVersionId" value="3522815" />
                   </label>
                   <label class="field compact">
@@ -847,10 +864,10 @@
     <section id="step-3" class="step-panel">
       <div class="page-head">
         <div>
-          <h1 title="Runs JoyCaption Beta One locally in an isolated GPU subprocess—100% of VRAM is freed automatically before Plinth trains.">Local JoyCaption &amp; Caption Review</h1>
+          <h1 title="Runs JoyCaption Beta One locally on your GPU — VRAM is freed automatically before Plinth trains.">Local JoyCaption &amp; Caption Review</h1>
         </div>
         <div class="row-actions">
-          <button type="button" class="btn primary" id="continueToTrainBtn">Continue to Train &amp; Test →</button>
+          <button type="button" class="btn secondary" id="continueToTrainBtn">Continue to Train &amp; Test →</button>
         </div>
       </div>
 
@@ -859,7 +876,7 @@
         <div class="caption-bulk-combined">
           <div class="caption-toolbar">
             <div class="row-actions">
-              <button type="button" class="btn primary sm" id="runJoyCaptionBtn">Run Local JoyCaption</button>
+              <button type="button" class="btn primary" id="runJoyCaptionBtn">Run Local JoyCaption</button>
               <label class="checkbox-label">
                 <input type="checkbox" id="stripGoalTagsToggle" checked />
                 <span>Strip goal tags</span>
@@ -984,78 +1001,105 @@
 
         <!-- Collapsible Advanced Overrides -->
         <div id="advancedDrawer" class="advanced-drawer hidden">
-          <div class="form-row-4">
-            <label class="field compact"><span>Repeats</span><input type="number" id="advRepeats" min="1" max="50" /></label>
-            <label class="field compact"><span>Epochs</span><input type="number" id="advEpochs" min="1" max="40" /></label>
-            <label class="field compact"><span>Batch Size</span><input type="number" id="advBatchSize" min="1" max="8" /></label>
-            <label class="field compact"><span>Keep Tokens</span><input type="number" id="advKeepTokens" min="0" max="10" /></label>
-            <label class="field compact"><span>UNet LR</span><input type="number" id="advUnetLr" step="0.00001" /></label>
-            <label class="field compact"><span>Text Encoder LR</span><input type="number" id="advTeLr" step="0.00001" /></label>
-            <label class="field compact"><span>Network Dim</span><input type="number" id="advDim" step="4" min="4" max="256" /></label>
-            <label class="field compact"><span>Network Alpha</span><input type="number" id="advAlpha" step="4" min="1" max="256" /></label>
+          <div class="adv-section">
+            <div class="adv-section-head">
+              <span class="adv-section-title">Training length</span>
+              <span class="adv-section-hint">Controls total optimizer steps and how images are batched.</span>
+            </div>
+            <div class="form-row-3">
+              <label class="field compact"><span>Repeats</span><input type="number" id="advRepeats" min="1" max="50" /></label>
+              <label class="field compact"><span>Epochs</span><input type="number" id="advEpochs" min="1" max="40" /></label>
+              <label class="field compact"><span>Batch Size</span><input type="number" id="advBatchSize" min="1" max="8" /></label>
+            </div>
+            <div class="row-actions" style="margin-top: 8px;">
+              <label class="checkbox-label"><input type="checkbox" id="advBucket" /><span>Enable Aspect-Ratio Bucketing</span></label>
+            </div>
           </div>
-          <div id="nativeAdvancedRow" class="form-row-4" style="margin-top: 12px;">
-            <label class="field compact">
-              <span>Training Routine</span>
-              <select id="advTrainingRoutine">
-                <option value="auto">Auto (Match Project Goal)</option>
-                <option value="person">Person / Likeness</option>
-                <option value="detail">Skin &amp; Eye Details</option>
-                <option value="pose">Pose &amp; Action</option>
-                <option value="style">Style &amp; Lighting</option>
-                <option value="standard">Standard (Uniform)</option>
-              </select>
-            </label>
-            <label class="field compact">
-              <span>Optimizer</span>
-              <select id="advOptimizer">
-                <option value="">Auto (Fused AdamW ≥32GB)</option>
-                <option value="adamw_fused">AdamW (Fused CUDA)</option>
-                <option value="adamw8bit">AdamW8bit (bitsandbytes)</option>
-                <option value="adafactor">Adafactor</option>
-                <option value="prodigy">Prodigy</option>
-              </select>
-            </label>
-            <label class="field compact">
-              <span>LR Scheduler</span>
-              <select id="advLrScheduler">
-                <option value="cosine">Cosine</option>
-                <option value="cosine_with_restarts">Cosine w/ Restarts</option>
-                <option value="constant_with_warmup">Constant + Warmup</option>
-              </select>
-            </label>
-            <label class="field compact">
-              <span>Loss Function</span>
-              <select id="advLossType">
-                <option value="mse">MSE</option>
-                <option value="huber">Huber (Smooth)</option>
-              </select>
-            </label>
-            <label class="field compact">
-              <span>Grad Checkpointing</span>
-              <select id="advGradCkpt">
-                <option value="auto">Auto (Off ≥40GB)</option>
-                <option value="off">Off (Fastest)</option>
-                <option value="on">On (Lowest VRAM)</option>
-              </select>
-            </label>
-            <label class="field compact">
-              <span>Tag Dropout (0–0.9)</span>
-              <input type="number" id="advTagDropout" min="0" max="0.9" step="0.05" value="0" />
-            </label>
-            <label class="field compact">
-              <span>Noise Offset</span>
-              <input type="number" id="advNoiseOffset" min="0" max="0.5" step="0.01" value="0" />
-            </label>
-            <label class="checkbox-label" style="align-self: end; padding-bottom: 6px;">
-              <input type="checkbox" id="advShuffleTags" />
-              <span>Shuffle Tags</span>
-            </label>
+
+          <div class="adv-section" id="nativeAdvancedRow">
+            <div class="adv-section-head">
+              <span class="adv-section-title">Learning</span>
+              <span class="adv-section-hint">Learning rates, LoRA capacity, optimizer, and VRAM trade-offs.</span>
+            </div>
+            <div class="form-row-4">
+              <label class="field compact"><span>UNet LR</span><input type="number" id="advUnetLr" step="0.00001" /></label>
+              <label class="field compact"><span>Text Encoder LR</span><input type="number" id="advTeLr" step="0.00001" /></label>
+              <label class="field compact"><span>Network Dim</span><input type="number" id="advDim" step="4" min="4" max="256" /></label>
+              <label class="field compact"><span>Network Alpha</span><input type="number" id="advAlpha" step="4" min="1" max="256" /></label>
+              <label class="field compact">
+                <span>Training Routine</span>
+                <select id="advTrainingRoutine" title="Auto matches your project's Training Goal preset">
+                  <option value="auto">Auto (by goal)</option>
+                  <option value="person">Person / Likeness</option>
+                  <option value="detail">Skin &amp; Eye Details</option>
+                  <option value="pose">Pose &amp; Action</option>
+                  <option value="style">Style &amp; Lighting</option>
+                  <option value="standard">Standard (Uniform)</option>
+                </select>
+              </label>
+              <label class="field compact">
+                <span>Optimizer</span>
+                <select id="advOptimizer" title="Auto picks Fused AdamW on ≥40GB GPUs, AdamW 8-bit on 16–39GB, Adafactor on 12GB">
+                  <option value="">Auto (by VRAM)</option>
+                  <option value="adamw_fused">AdamW (Fused)</option>
+                  <option value="adamw8bit">AdamW 8-bit</option>
+                  <option value="adafactor">Adafactor</option>
+                  <option value="prodigy">Prodigy</option>
+                </select>
+              </label>
+              <label class="field compact">
+                <span>LR Scheduler</span>
+                <select id="advLrScheduler">
+                  <option value="cosine">Cosine</option>
+                  <option value="cosine_with_restarts">Cosine w/ Restarts</option>
+                  <option value="constant_with_warmup">Constant + Warmup</option>
+                </select>
+              </label>
+              <label class="field compact">
+                <span>Loss Function</span>
+                <select id="advLossType">
+                  <option value="mse">MSE</option>
+                  <option value="huber">Huber (Smooth)</option>
+                </select>
+              </label>
+              <label class="field compact">
+                <span>Grad Checkpointing</span>
+                <select id="advGradCkpt" title="Auto turns gradient checkpointing off on ≥40GB GPUs and on below 40GB">
+                  <option value="auto">Auto (by VRAM)</option>
+                  <option value="off">Off (Fastest)</option>
+                  <option value="on">On (Lowest VRAM)</option>
+                </select>
+              </label>
+              <label class="field compact">
+                <span>Noise Offset</span>
+                <input type="number" id="advNoiseOffset" min="0" max="0.5" step="0.01" value="0" />
+              </label>
+            </div>
+            <p id="trainingRoutineHint" class="routine-hint"></p>
+            <div class="row-actions" style="margin-top: 8px;">
+              <label class="checkbox-label"><input type="checkbox" id="advLocon" /><span>Enable LoCon Conv Layers</span></label>
+            </div>
           </div>
-          <p id="trainingRoutineHint" class="routine-hint"></p>
+
+          <div class="adv-section">
+            <div class="adv-section-head">
+              <span class="adv-section-title">Caption handling</span>
+              <span class="adv-section-hint">Controls trigger token pinning, tag shuffling, and tag dropout.</span>
+            </div>
+            <div class="form-row-3">
+              <label class="field compact"><span>Keep Tokens</span><input type="number" id="advKeepTokens" min="0" max="10" /></label>
+              <label class="field compact">
+                <span>Tag Dropout (0–0.9)</span>
+                <input type="number" id="advTagDropout" min="0" max="0.9" step="0.05" value="0" />
+              </label>
+              <label class="checkbox-label" style="align-self: end; padding-bottom: 6px;">
+                <input type="checkbox" id="advShuffleTags" />
+                <span>Shuffle Tags</span>
+              </label>
+            </div>
+          </div>
+
           <div class="row-actions" style="margin-top: 12px;">
-            <label class="checkbox-label"><input type="checkbox" id="advLocon" /><span>Enable LoCon Conv Layers</span></label>
-            <label class="checkbox-label"><input type="checkbox" id="advBucket" /><span>Enable Aspect-Ratio Bucketing</span></label>
             <button type="button" class="btn secondary sm" id="applyOverridesBtn">Recalculate Plan</button>
           </div>
         </div>
@@ -1129,7 +1173,7 @@
       <!-- Collapsed Raw Training Log Drawer -->
       <details class="card log-drawer" id="logDrawer" style="margin-top: 16px;">
         <summary class="log-drawer-summary">
-          <span>Raw Training Log <span class="muted small">(collapsed by default)</span></span>
+          <span>Raw Training Log</span>
         </summary>
         <div class="log-toolbar">
           <span id="logAutoFollowStatus" class="badge emerald">Auto-following</span>
@@ -1172,6 +1216,15 @@
           <span id="pngInfoUploadProgressPct">0%</span>
         </div>
         <div class="progress-track"><div class="progress-fill" id="pngInfoUploadProgressBar"></div></div>
+      </div>
+
+      <div id="pngInfoEmptyState" class="card empty-state-actionable" style="margin-top: 16px;">
+        <h3>Inspect any generated PNG</h3>
+        <p>Drop or choose an image to view its prompt, negative prompt, LoRAs, sampler, scheduler, seed, and Hires Fix settings — then send the recipe straight to Generate.</p>
+        <div class="empty-state-actions">
+          <button type="button" class="btn primary sm" id="pngInfoEmptyChooseBtn">Choose a PNG Image</button>
+          <button type="button" class="btn secondary sm" id="pngInfoOpenGalleryBtn">Open Gallery History</button>
+        </div>
       </div>
 
       <div id="pngInfoResultWrap" class="grid-2-wide hidden" style="margin-top: 16px;">
@@ -1239,15 +1292,25 @@
         <div id="mergeJobSummary" class="merge-job-summary hidden"></div>
       </div>
 
-      <!-- Merge Sub-Tabs -->
-      <div class="merge-subtabs" role="tablist" aria-label="Merge Tools">
-        <button type="button" class="merge-subtab active" data-merge-tab="ckpt" role="tab" aria-selected="true">Checkpoint Merge</button>
-        <button type="button" class="merge-subtab" data-merge-tab="bake" role="tab" aria-selected="false">LoRA Bake-in</button>
-        <button type="button" class="merge-subtab" data-merge-tab="lora-merge" role="tab" aria-selected="false">LoRA Merge</button>
-        <button type="button" class="merge-subtab" data-merge-tab="extract" role="tab" aria-selected="false">LoRA Extract</button>
-        <button type="button" class="merge-subtab" data-merge-tab="save-active" role="tab" aria-selected="false">Save Active Model</button>
-        <button type="button" class="merge-subtab" data-merge-tab="inspect" role="tab" aria-selected="false">Model Inspector</button>
+      <!-- Merge Sub-Tabs (grouped) -->
+      <div class="merge-subtabs merge-subtabs-grouped" role="tablist" aria-label="Merge Tools">
+        <div class="merge-tab-group">
+          <span class="merge-tab-group-label">Combine checkpoints</span>
+          <button type="button" class="merge-subtab active" data-merge-tab="ckpt" role="tab" aria-selected="true">Checkpoint Merge</button>
+          <button type="button" class="merge-subtab" data-merge-tab="save-active" role="tab" aria-selected="false">Save Active Model</button>
+        </div>
+        <div class="merge-tab-group">
+          <span class="merge-tab-group-label">LoRA tools</span>
+          <button type="button" class="merge-subtab" data-merge-tab="bake" role="tab" aria-selected="false">LoRA Bake-in</button>
+          <button type="button" class="merge-subtab" data-merge-tab="lora-merge" role="tab" aria-selected="false">LoRA Merge</button>
+          <button type="button" class="merge-subtab" data-merge-tab="extract" role="tab" aria-selected="false">LoRA Extract</button>
+        </div>
+        <div class="merge-tab-group">
+          <span class="merge-tab-group-label">Inspect</span>
+          <button type="button" class="merge-subtab" data-merge-tab="inspect" role="tab" aria-selected="false">Model Inspector</button>
+        </div>
       </div>
+      <p id="mergeTabDesc" class="merge-tab-desc">Blend two or more checkpoints together with weighted sum, SLERP, TIES, or DARE — zero VRAM required.</p>
 
       <!-- SUB-TAB 1: CHECKPOINT MERGE -->
       <div id="merge-panel-ckpt" class="merge-panel active">
@@ -1378,16 +1441,16 @@
           <!-- Right Column: Shared Slider Widget + Inline Presets Header -->
           <div class="stack">
             <div class="card" id="ckptSliderCard">
-              <div class="merge-presets-bar">
-                <div class="lora-picker-row">
-                  <select id="mergePresetSelect">
-                    <option value="">— Saved preset —</option>
+              <div class="merge-presets-bar merge-presets-compact">
+                <div class="merge-preset-load-group">
+                  <select id="mergePresetSelect" title="Choose a saved merge preset">
+                    <option value="">No saved presets</option>
                   </select>
                   <button type="button" class="btn secondary sm" id="mergeLoadPresetBtn">Load</button>
                   <button type="button" class="btn ghost sm" id="mergeDeletePresetBtn">Delete</button>
                 </div>
-                <div class="lora-picker-row">
-                  <input type="text" id="mergePresetNameInput" placeholder="Save preset as…" />
+                <div class="merge-preset-save-group">
+                  <input type="text" id="mergePresetNameInput" placeholder="Preset name…" title="Save current merge sliders as a named preset" />
                   <button type="button" class="btn secondary sm" id="mergeSavePresetBtn">Save</button>
                 </div>
               </div>
