@@ -166,6 +166,43 @@ class NativeTrainingRunner:
         stop_flag = Path(tempfile.gettempdir()) / f"plinth_native_train_stop_{slug}_{os.getpid()}.flag"
         stop_flag.unlink(missing_ok=True)
 
+        resolved_optimizer = str(
+            ov.get("optimizer") or ov.get("optimizer_type") or plan.get("optimizer_type") or ""
+        ).strip()
+        resolved_lr_scheduler = str(
+            ov.get("lr_scheduler") or plan.get("lr_scheduler") or "cosine"
+        ).strip()
+        resolved_loss_type = str(
+            ov.get("loss_type") or plan.get("loss_type") or ""
+        ).strip()
+        resolved_tag_dropout = (
+            float(ov["tag_dropout_rate"])
+            if ov.get("tag_dropout_rate") is not None
+            else (
+                float(ov["caption_tag_dropout_rate"])
+                if ov.get("caption_tag_dropout_rate") is not None
+                else float(plan.get("caption_tag_dropout_rate", 0.0))
+            )
+        )
+        resolved_grad_accum = max(
+            1,
+            int(ov.get("grad_accum_steps") or plan.get("grad_accum_steps", 1)),
+        )
+        resolved_te_freeze_ratio = (
+            float(ov["te_freeze_ratio"])
+            if ov.get("te_freeze_ratio") is not None
+            else float(plan.get("te_freeze_ratio", 0.0))
+        )
+        raw_gc_ov = ov.get("gradient_checkpointing")
+        if isinstance(raw_gc_ov, bool):
+            resolved_grad_ckpt: Any = "on" if raw_gc_ov else "off"
+        elif str(raw_gc_ov or "").strip().lower() in ("on", "off"):
+            resolved_grad_ckpt = str(raw_gc_ov).strip().lower()
+        elif "gradient_checkpointing" in plan:
+            resolved_grad_ckpt = "on" if bool(plan["gradient_checkpointing"]) else "off"
+        else:
+            resolved_grad_ckpt = "auto"
+
         worker_cfg: dict[str, Any] = {
             "slug": slug,
             "subset_dir": str(subset_dir),
@@ -181,11 +218,14 @@ class NativeTrainingRunner:
             "resolution_width": int(plan.get("resolution_width", 832)),
             "resolution_height": int(plan.get("resolution_height", 1152)),
             "enable_bucket": bool(plan.get("enable_bucket", True)),
+            "max_bucket_area": int(plan.get("max_bucket_area", 0)),
             "repeats": int(plan.get("repeats", 10)),
             "epochs": int(plan.get("epochs", 10)),
             "batch_size": int(plan.get("batch_size", 2)),
+            "grad_accum_steps": resolved_grad_accum,
             "unet_lr": float(plan.get("unet_lr", 1e-4)),
             "text_encoder_lr": float(plan.get("text_encoder_lr", 0.0)),
+            "te_freeze_ratio": resolved_te_freeze_ratio,
             "network_dim": int(plan.get("network_dim", 32)),
             "network_alpha": int(plan.get("network_alpha", 16)),
             "use_locon": bool(plan.get("use_locon", False)),
@@ -198,13 +238,18 @@ class NativeTrainingRunner:
             "sample_prompts": list(project.get("sample_prompts") or []),
             "noise_offset": float(plan.get("noise_offset", 0.0)),
             "caption_dropout_rate": float(plan.get("caption_dropout_rate", 0.05)),
-            "lr_warmup_percent": float(plan.get("lr_warmup_percent", 5.0)),
-            "optimizer": str(ov.get("optimizer") or ""),
-            "lr_scheduler": str(ov.get("lr_scheduler") or "cosine"),
-            "loss_type": str(ov.get("loss_type") or ""),
+            "caption_tag_dropout_rate": resolved_tag_dropout,
+            "tag_dropout_rate": resolved_tag_dropout,
+            "lr_warmup_percent": float(plan.get("lr_warmup_percent", 10.0)),
+            "optimizer": resolved_optimizer,
+            "optimizer_type": resolved_optimizer,
+            "lr_scheduler": resolved_lr_scheduler,
+            "loss_type": resolved_loss_type,
             "shuffle_tags": bool(ov.get("shuffle_tags", plan.get("shuffle_tags", False))),
-            "tag_dropout_rate": float(ov.get("tag_dropout_rate", 0.0)),
-            "gradient_checkpointing": str(ov.get("gradient_checkpointing") or "auto"),
+            "gradient_checkpointing": resolved_grad_ckpt,
+            "vram_tier": str(plan.get("vram_tier", "")),
+            "vae_encode_batch": int(plan.get("vae_encode_batch", 4)),
+            "preview_vae_dtype": str(plan.get("preview_vae_dtype", "fp32")),
             "resume_from": str(ov.get("resume_from") or ""),
             "seed": int(ov.get("seed", 42)),
         }

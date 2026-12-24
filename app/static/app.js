@@ -1784,11 +1784,17 @@ function renderTrainingPlan(plan) {
   const ov = (state.project && state.project.training_overrides) || {};
   if ($("advTrainingRoutine")) $("advTrainingRoutine").value = ov.training_routine || "auto";
   if ($("advOptimizer")) $("advOptimizer").value = ov.optimizer || "";
-  if ($("advLrScheduler")) $("advLrScheduler").value = ov.lr_scheduler || "cosine";
-  if ($("advLossType")) $("advLossType").value = ov.loss_type || "mse";
+  if ($("advLrScheduler")) $("advLrScheduler").value = ov.lr_scheduler || plan.lr_scheduler || "cosine";
+  if ($("advLossType")) $("advLossType").value = ov.loss_type || plan.loss_type || "mse";
   if ($("advGradCkpt")) $("advGradCkpt").value = ov.gradient_checkpointing || "auto";
-  if ($("advTagDropout")) $("advTagDropout").value = ov.tag_dropout_rate != null ? ov.tag_dropout_rate : 0;
-  if ($("advNoiseOffset")) $("advNoiseOffset").value = ov.noise_offset != null ? ov.noise_offset : (plan.noise_offset || 0);
+  if ($("advTagDropout")) {
+    $("advTagDropout").value =
+      ov.tag_dropout_rate != null ? ov.tag_dropout_rate : (plan.caption_tag_dropout_rate != null ? plan.caption_tag_dropout_rate : 0);
+  }
+  if ($("advNoiseOffset")) {
+    $("advNoiseOffset").value =
+      ov.noise_offset != null ? ov.noise_offset : (plan.noise_offset != null ? plan.noise_offset : 0);
+  }
   if ($("advShuffleTags")) {
     $("advShuffleTags").checked = ov.shuffle_tags != null ? Boolean(ov.shuffle_tags) : plan.shuffle_tags === true;
   }
@@ -1797,7 +1803,7 @@ function renderTrainingPlan(plan) {
 
 const TRAINING_ROUTINE_DESCRIPTIONS = {
   auto: "Matches your project goal automatically.",
-  person: "Straightforward likeness training: full strength across all face blocks, text encoders active the whole run, balanced for clean portraits.",
+  person: "Likeness training with uniform UNet blocks and Huber loss: text encoders train for the first 50% of epochs, then freeze and offload for the second half to keep identity sharp without overfitting.",
   standard: "Uniform training across all layers with no special weighting or stage changes.",
   detail: "Focuses on fine skin, eyes, and micro-texture at lower noise levels.",
   pose: "Emphasizes body pose, framing, and composition structure.",

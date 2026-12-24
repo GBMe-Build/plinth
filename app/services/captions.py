@@ -18,12 +18,25 @@ from app.state import project_store
 
 # Tag stripping vocabularies tailored to each Training Goal
 PERSON_IDENTITY_PATTERNS = [
-    r"\b(blonde|brown|black|red|auburn|ginger|grey|gray|white|silver|brunette|dark|light)\s+hair\b",
-    r"\b(long|short|medium|shoulder-length|curly|wavy|straight|messy|braided)\s+hair\b",
-    r"\b(blue|green|brown|hazel|grey|gray|amber|dark|light)\s+eyes\b",
-    r"\b(fair|pale|tan|tanned|olive|dark|brown|ebony|light|porcelain|freckled)\s+skin\b",
-    r"\b(freckles|mole|beauty mark|dimples|high cheekbones|oval face|round face|square jaw|pointed chin)\b",
-    r"\b(caucasian|asian|black|latina|hispanic|middle eastern|indian|mixed race)\b",
+    # Hair color, length, texture, and hairstyle (both booru tags and JoyCaption phrases)
+    r"\b(?:(?:very|slightly|softly|neatly|loosely)\s+)?(?:(?:long|short|medium|medium-length|shoulder-length|waist-length|chin-length|collarbone-length|cropped|flowing|voluminous|thick|thin|fine|sleek|tousled|layered|curly|wavy|straight|messy|braided|slicked-back|frizz(?:y)?|blonde|blond|brown|brunette|black|red|auburn|ginger|grey|gray|white|silver|chestnut|platinum|golden|copper|sandy|jet|dirty|honey|strawberry|dark|light)(?:\s+(?:and\s+)?|-)?){1,4}\s*hair\b",
+    r"\b(?:hair\s+(?:is|falls|cascades|styled|pulled|tied|parted|swept|tucked|framing|in\s+a\s+\w+)(?:[^,;]*)?)",
+    r"\b(?:ponytail|pigtails|twintails|hair\s+bun|messy\s+bun|top\s+knot|french\s+braid|braids|cornrows|dreadlocks|afro|pixie\s+cut|bob\s+cut|bob\s+haircut|bangs|fringe|side\s+part|middle\s+part|center\s+part|hairline|receding\s+hairline|balding|shaved\s+head|buzz\s+cut)\b",
+    r"\b(?:brunette|redhead|(?:blonde|blond|ginger)\s+(?:locks|strands|waves|curls|bangs))\b",
+    # Eyes, eyebrows, and eyelashes
+    r"\b(?:(?:bright|piercing|deep|pale|warm|dark|light|large|small|wide|narrow|almond-shaped|round|hooded|deep-set|expressive|striking)\s+){0,2}(?:blue|green|brown|hazel|grey|gray|amber|dark|light|almond-shaped)\s+eyes?\b",
+    r"\beyes?\s+(?:are|is)\s+(?:blue|green|brown|hazel|grey|gray|amber|dark|light|bright|piercing|almond-shaped|round|wide)\b",
+    r"\b(?:thick|thin|bushy|arched|dark|light|blonde|brown|well-defined|groomed|full|sparse|heavy|long|curled)\s+(?:[\w-]+\s+)?(?:eyebrows?|brows?|eyelashes?|lashes?)\b",
+    # Skin tone, complexion, and facial marks
+    r"\b(?:fair|pale|tan|tanned|sun-kissed|olive|dark|brown|ebony|light|porcelain|ivory|bronze|golden|warm|cool|rosy|flushed|freckled|clear|smooth|blemished|weathered)\s+(?:skin|complexion|skin\s+tone)\b",
+    r"\b(?:skin\s+tone|complexion)\b",
+    r"\b(?:freckles?|freckled(?:\s+(?:nose|cheeks|face|skin))?|mole|beauty\s+mark|dimples?|birthmark|facial\s+scar)\b",
+    # Facial structure, nose, lips, cheeks, jaw, chin, and facial hair
+    r"\b(?:high\s+cheekbones|prominent\s+cheekbones|defined\s+cheekbones|rosy\s+cheeks|chubby\s+cheeks|oval\s+face|round\s+face|heart-shaped\s+face|square\s+face|angular\s+face|long\s+face|narrow\s+face|square\s+jaw|sharp\s+jawline|defined\s+jawline|soft\s+jawline|strong\s+jaw|pointed\s+chin|cleft\s+chin|double\s+chin)\b",
+    r"\b(?:full\s+lips|thin\s+lips|plump\s+lips|pouty\s+lips|pink\s+lips|natural\s+lips|button\s+nose|aquiline\s+nose|straight\s+nose|small\s+nose|narrow\s+nose|wide\s+nose|upturned\s+nose|prominent\s+nose)\b",
+    r"\b(?:beard|mustache|moustache|goatee|stubble|facial\s+hair|sideburns|clean-shaven)\b",
+    # Ethnicity
+    r"\b(?:caucasian|asian|east\s+asian|south\s+asian|southeast\s+asian|black|african\s+american|latina|latino|hispanic|middle\s+eastern|indian|mixed\s+race)\b",
 ]
 
 DETAIL_FEATURE_PATTERNS = [
@@ -104,6 +117,70 @@ def split_caption_clauses(text: str) -> list[str]:
         if clause:
             clauses.append(clause)
     return clauses
+
+
+_CLAUSE_GLUE_WORDS = {
+    "a", "an", "the", "and", "or", "with", "of", "in", "on", "to", "for",
+    "has", "have", "having", "her", "his", "their", "its", "very", "slightly",
+    "distinctive", "noticeable", "natural", "soft", "subtle", "light",
+}
+
+
+def strip_sentence_for_goal(
+    sentence: str,
+    training_goal: str,
+    focus_note: str = "",
+) -> tuple[str, list[str]]:
+    """Strip leaked goal-conflicting clauses from a JoyCaption description string.
+
+    For Person runs, strips both standalone identity clauses (e.g. "shoulder-length wavy
+    auburn hair", "bright green eyes") and embedded identity phrases (e.g. "woman with
+    long brown hair wearing a red jacket" -> "woman wearing a red jacket") without
+    mangling non-identity pose, clothing, lighting, or setting descriptions.
+    """
+    clauses = split_caption_clauses(sentence)
+    if not clauses:
+        return "", []
+
+    if training_goal != "person":
+        kept_clauses, stripped = strip_tags_for_goal(clauses, training_goal, focus_note)
+        return ", ".join(kept_clauses), stripped
+
+    kept_clauses: list[str] = []
+    stripped: list[str] = []
+
+    for clause in clauses:
+        if not _matches_any(clause, PERSON_IDENTITY_PATTERNS):
+            kept_clauses.append(clause)
+            continue
+
+        # Remove matched identity spans from the clause to see if non-identity info remains
+        remainder = clause
+        matched_spans: list[str] = []
+        for pat in PERSON_IDENTITY_PATTERNS:
+            for m in re.finditer(pat, remainder, flags=re.IGNORECASE):
+                frag = m.group(0).strip()
+                if frag and frag.lower() not in {s.lower() for s in matched_spans}:
+                    matched_spans.append(frag)
+            remainder = re.sub(pat, " ", remainder, flags=re.IGNORECASE)
+
+        # Clean dangling connectors left behind by removed identity spans
+        remainder = re.sub(r"\b(?:with|and|or|has|having)\s+(?=(?:with|and|or|wearing|standing|sitting|looking|smiling|in|on|at|by)\b|$)", " ", remainder, flags=re.IGNORECASE)
+        remainder = re.sub(r"^(?:with|and|or|has|having)\s+", "", remainder.strip(), flags=re.IGNORECASE)
+        remainder = re.sub(r"\s+(?:with|and|or|has|having|her|his|their|a|an|the)$", "", remainder.strip(), flags=re.IGNORECASE)
+        remainder = re.sub(r"\s+", " ", remainder).strip(" ,;.-")
+
+        meaningful_words = [
+            w for w in re.findall(r"[a-zA-Z0-9]+", remainder.lower())
+            if w not in _CLAUSE_GLUE_WORDS
+        ]
+        if not meaningful_words:
+            stripped.append(clause)
+        else:
+            kept_clauses.append(remainder)
+            stripped.extend(matched_spans or [clause])
+
+    return ", ".join(kept_clauses), stripped
 
 
 def ensure_trigger_prefix(caption: str, trigger_word: str) -> str:
@@ -453,6 +530,14 @@ class CaptionJobManager:
 
         if strip_goal_tags:
             final_tags, stripped_tags = strip_tags_for_goal(tags, goal, focus_note)
+            if sentence:
+                sentence, stripped_sentence = strip_sentence_for_goal(sentence, goal, focus_note)
+                if stripped_sentence:
+                    seen_s = {t.lower() for t in stripped_tags}
+                    for s in stripped_sentence:
+                        if s.lower() not in seen_s:
+                            seen_s.add(s.lower())
+                            stripped_tags.append(s)
         else:
             final_tags, stripped_tags = tags, []
 

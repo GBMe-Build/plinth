@@ -49,7 +49,7 @@ def _html() -> str:
 @pytest.mark.parametrize("family", ["pony", "sdxl"])
 def test_default_preview_prompt_is_single_clean_prompt(goal: str, family: str) -> None:
     prompts = build_default_sample_prompts("ohwx woman", family, goal)
-    assert len(prompts) == 1
+    assert len(prompts) == (3 if goal == "person" else 1)
     p = prompts[0]
     assert p.startswith("ohwx woman, ")
     if family == "pony":
@@ -62,9 +62,9 @@ def test_default_preview_prompt_is_single_clean_prompt(goal: str, family: str) -
 def test_new_project_and_suggested_endpoint_default_to_one_prompt(client: TestClient) -> None:
     slug = client.post("/api/projects", json={"name": "One Prompt", "trigger_word": "ohwx"}).json()["project"]["slug"]
     proj = client.get(f"/api/projects/{slug}").json()["project"]
-    assert len(proj["sample_prompts"]) == 1
+    assert len(proj["sample_prompts"]) == 3
     suggested = client.get(f"/api/projects/{slug}/sample-prompts/suggested").json()["prompts"]
-    assert len(suggested) == 1
+    assert len(suggested) == 3
 
 
 # ---------------------------------------------------------------- #3 Forge parity (backend)

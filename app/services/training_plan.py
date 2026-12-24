@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app.config import DEFAULT_CHECKPOINT
+from app.services.gpu import get_memory_profile
 from app.services.imaging import snap_to_64
 
 DATASET_GUIDES: dict[str, dict[str, Any]] = {
@@ -180,22 +181,11 @@ def calculate_training_plan(
     overrides: Optional[dict[str, Any]] = None,
     mixed_orientations: bool = False,
 ) -> dict[str, Any]:
-    """Auto-scale Kohya SDXL LoRA hyperparameters from goal, image count, and GPU VRAM."""
+    """Auto-scale SDXL LoRA hyperparameters from goal, image count, and unified GPU VRAM tier."""
     goal = project.get("training_goal", "person")
     model_family = project.get("model_family", "pony")
     guide = get_dataset_guide(goal)
-    mem = gpu_info.get("memory_profile") or {
-        "train_batch_size": 1,
-        "mixed_precision": "bf16",
-        "save_precision": "bf16",
-        "sdpa": True,
-        "gradient_checkpointing": True,
-        "cache_latents": True,
-        "cache_latents_to_disk": True,
-        "optimizer_type": "AdamW8bit",
-        "full_bf16": False,
-        "note": "Default SDXL safe memory profile.",
-    }
+    mem = gpu_info.get("memory_profile") or get_memory_profile(float(gpu_info.get("vram_gb", 0.0) or 0.0))
 
     n = max(1, int(image_count))
 
@@ -206,8 +196,14 @@ def calculate_training_plan(
             # alpha = dim/2 (scale 0.5) keeps late epochs from overcooking into plastic / B&W results
             "network_alpha": 16,
             "unet_lr": 1e-4,
-            "text_encoder_lr": 2e-5,
+            "text_encoder_lr": 1e-5,
+            "te_freeze_ratio": 0.5,
             "min_snr_gamma": 5.0,
+            "lr_scheduler": "cosine",
+            "loss_type": "huber",
+            "noise_offset": 0.0,
+            "shuffle_tags": True,
+            "caption_tag_dropout_rate": 0.0,
             "target_steps": 1800,
             "use_locon": False,
             "conv_dim": 0,
@@ -218,7 +214,13 @@ def calculate_training_plan(
             "network_alpha": 16,
             "unet_lr": 7e-5,
             "text_encoder_lr": 5e-6,
+            "te_freeze_ratio": 0.1,
             "min_snr_gamma": 5.0,
+            "lr_scheduler": "cosine",
+            "loss_type": "huber",
+            "noise_offset": 0.0,
+            "shuffle_tags": False,
+            "caption_tag_dropout_rate": 0.0,
             "target_steps": 2600,
             "use_locon": True,
             "conv_dim": 16,
@@ -229,7 +231,13 @@ def calculate_training_plan(
             "network_alpha": 16,
             "unet_lr": 8e-5,
             "text_encoder_lr": 1e-5,
+            "te_freeze_ratio": 0.5,
             "min_snr_gamma": 5.0,
+            "lr_scheduler": "cosine",
+            "loss_type": "mse",
+            "noise_offset": 0.03,
+            "shuffle_tags": False,
+            "caption_tag_dropout_rate": 0.0,
             "target_steps": 2800,
             "use_locon": False,
             "conv_dim": 0,
@@ -240,7 +248,13 @@ def calculate_training_plan(
             "network_alpha": 16,
             "unet_lr": 9e-5,
             "text_encoder_lr": 1.5e-5,
+            "te_freeze_ratio": 0.0,
             "min_snr_gamma": 5.0,
+            "lr_scheduler": "cosine",
+            "loss_type": "mse",
+            "noise_offset": 0.03,
+            "shuffle_tags": False,
+            "caption_tag_dropout_rate": 0.0,
             "target_steps": 2200,
             "use_locon": False,
             "conv_dim": 0,
@@ -248,30 +262,44 @@ def calculate_training_plan(
         },
     }
     base = dict(goal_presets.get(goal, goal_presets["person"]))
-    batch_size = int(mem.get("train_batch_size", 1))
+    batch_size = max(1, int(mem.get("train_batch_size", 1)))
+    grad_accum_steps = max(1, int(mem.get("grad_accum_steps", max(1, math.ceil(2 / batch_size)))))
+    effective_batch = max(1, batch_size * grad_accum_steps)
     epochs = 10
 
-    # Auto-scale repeats and LR by dataset size
+    # Auto-scale repeats and LR by dataset size (targeting effective_batch = 2 across all VRAM tiers)
     lr_scale = 1.0
     size_tier = "medium"
     if n <= 20:
         size_tier = "small"
-        lr_scale = 0.85
-        raw_repeats = round((base["target_steps"] * batch_size) / (n * epochs))
-        repeats = max(6, min(14, raw_repeats))
+        lr_scale = 0.85 if n < 12 else 1.0
+        raw_repeats = round((base["target_steps"] * effective_batch) / (n * epochs))
+        repeats = max(6, min(20, raw_repeats))
     elif n <= 50:
         size_tier = "medium"
-        raw_repeats = round((base["target_steps"] * batch_size) / (n * epochs))
-        repeats = max(4, min(10, raw_repeats))
+        raw_repeats = round((base["target_steps"] * effective_batch) / (n * epochs))
+        repeats = max(4, min(14, raw_repeats))
     else:
         size_tier = "large"
-        raw_repeats = round((base["target_steps"] * batch_size) / (n * epochs))
+        raw_repeats = round((base["target_steps"] * effective_batch) / (n * epochs))
         repeats = max(2, min(5, raw_repeats))
         if n >= 80:
             epochs = 8
 
-    unet_lr = round(base["unet_lr"] * lr_scale, 7)
-    te_lr = round(base["text_encoder_lr"] * lr_scale, 7)
+    if mem.get("freeze_te_default"):
+        # 12GB / low-VRAM safety: keep TEs frozen/cached and compensate with slightly higher UNet LR
+        frozen_unet_base = (
+            float(mem.get("default_unet_lr_frozen_te", 1.2e-4))
+            if goal == "person"
+            else base["unet_lr"] * 1.2
+        )
+        unet_lr = round(frozen_unet_base * lr_scale, 7)
+        te_lr = 0.0
+        te_freeze_ratio = 0.0
+    else:
+        unet_lr = round(base["unet_lr"] * lr_scale, 7)
+        te_lr = round(base["text_encoder_lr"] * lr_scale, 7)
+        te_freeze_ratio = float(base.get("te_freeze_ratio", 0.0))
 
     # Kohya keep_tokens counts comma-separated caption segments, NOT words.
     # The trigger is always written as the first comma-delimited prefix ("<trigger>, ..."),
@@ -292,11 +320,15 @@ def calculate_training_plan(
         "save_every_n_epochs": 1,
         "sample_every_n_epochs": 1,
         "batch_size": batch_size,
+        "grad_accum_steps": grad_accum_steps,
+        "effective_batch_size": effective_batch,
         "unet_lr": unet_lr,
         "text_encoder_lr": te_lr,
-        "lr_scheduler": "cosine",
+        "te_freeze_ratio": te_freeze_ratio,
+        "lr_scheduler": str(base.get("lr_scheduler", "cosine")),
         "lr_scheduler_num_cycles": 1,
         "lr_warmup_percent": 10,
+        "loss_type": str(base.get("loss_type", "mse")),
         "network_dim": base["network_dim"],
         "network_alpha": base["network_alpha"],
         "use_locon": base["use_locon"],
@@ -304,22 +336,25 @@ def calculate_training_plan(
         "conv_alpha": base["conv_alpha"],
         "min_snr_gamma": base["min_snr_gamma"],
         "keep_tokens": keep_tokens,
-        # Off by default so JoyCaption sentences and Pony score_9 prefixes keep their order.
-        "shuffle_tags": False,
+        "shuffle_tags": bool(base.get("shuffle_tags", False)),
         "max_token_length": 225,
-        "noise_offset": 0.03,
+        "noise_offset": float(base.get("noise_offset", 0.03)),
         "caption_dropout_rate": 0.05,
-        "caption_tag_dropout_rate": 0.0,
+        "caption_tag_dropout_rate": float(base.get("caption_tag_dropout_rate", 0.0)),
         "resolution_width": snap_to_64(project.get("target_width", 832)),
         "resolution_height": snap_to_64(project.get("target_height", 1152)),
         "enable_bucket": bool(mixed_orientations or project.get("keep_full_resolution", False)),
+        "vram_tier": str(mem.get("tier", "low_12gb_or_dev")),
+        "vae_encode_batch": int(mem.get("vae_encode_batch", 2)),
+        "preview_vae_dtype": str(mem.get("preview_vae_dtype", "bf16")),
+        "max_bucket_area": int(mem.get("max_bucket_area", 0)),
         "mixed_precision": mem.get("mixed_precision", "bf16"),
         "save_precision": mem.get("save_precision", "bf16"),
         "sdpa": bool(mem.get("sdpa", True)),
         "gradient_checkpointing": bool(mem.get("gradient_checkpointing", True)),
         "cache_latents": bool(mem.get("cache_latents", True)),
         "cache_latents_to_disk": bool(mem.get("cache_latents_to_disk", True)),
-        "optimizer_type": mem.get("optimizer_type", "AdamW8bit"),
+        "optimizer_type": mem.get("optimizer_type", "adamw8bit"),
         "full_bf16": bool(mem.get("full_bf16", False)),
         "gpu_note": mem.get("note", ""),
         "readiness": evaluate_dataset_readiness(goal, image_count),
@@ -327,7 +362,22 @@ def calculate_training_plan(
 
     if overrides:
         for key, val in overrides.items():
-            if val is not None and key in plan:
+            if val is None:
+                continue
+            if key == "optimizer":
+                if str(val).strip():
+                    plan["optimizer_type"] = str(val).strip()
+            elif key == "tag_dropout_rate":
+                plan["caption_tag_dropout_rate"] = float(val)
+            elif key == "gradient_checkpointing":
+                if isinstance(val, bool):
+                    plan["gradient_checkpointing"] = val
+                elif str(val).lower() == "on":
+                    plan["gradient_checkpointing"] = True
+                elif str(val).lower() == "off":
+                    plan["gradient_checkpointing"] = False
+                # "auto" preserves the unified VRAM tier default
+            elif key in plan:
                 plan[key] = val
         if plan["use_locon"] and plan["conv_dim"] == 0:
             plan["conv_dim"] = 16
@@ -349,7 +399,9 @@ def calculate_training_plan(
         plan["keep_tokens"] = keep_tokens
         plan["keep_tokens_migrated_from"] = legacy_word_count
 
-    steps_per_epoch = math.ceil((max(1, image_count) * plan["repeats"]) / max(1, plan["batch_size"]))
+    eff_batch = max(1, int(plan["batch_size"]) * max(1, int(plan["grad_accum_steps"])))
+    plan["effective_batch_size"] = eff_batch
+    steps_per_epoch = math.ceil((max(1, image_count) * plan["repeats"]) / eff_batch)
     total_steps = steps_per_epoch * plan["epochs"]
     saved_checkpoints = max(1, plan["epochs"] // max(1, plan["save_every_n_epochs"]))
 
@@ -360,17 +412,23 @@ def calculate_training_plan(
         max(1, round(total_steps * (warmup_pct / 100.0))) if warmup_pct > 0 else 0
     )
     plan["saved_checkpoints"] = saved_checkpoints
-    plan["summary_text"] = (
-        f"{image_count} photos × {plan['repeats']} repeats × {plan['epochs']} epochs "
-        f"= {total_steps:,} steps, saving {saved_checkpoints} checkpoints to compare in Plinth Native"
-    )
-    if plan["batch_size"] > 1:
+    if eff_batch > 1 and int(plan["grad_accum_steps"]) > 1:
+        plan["summary_text"] = (
+            f"{image_count} photos × {plan['repeats']} repeats ÷ eff. batch {eff_batch} "
+            f"({plan['batch_size']}×{plan['grad_accum_steps']} accum) × {plan['epochs']} epochs "
+            f"= {total_steps:,} steps, saving {saved_checkpoints} checkpoints to compare in Plinth Native"
+        )
+    elif eff_batch > 1:
         plan["summary_text"] = (
             f"{image_count} photos × {plan['repeats']} repeats ÷ batch {plan['batch_size']} "
             f"× {plan['epochs']} epochs = {total_steps:,} steps, saving {saved_checkpoints} checkpoints to compare in Plinth Native"
         )
+    else:
+        plan["summary_text"] = (
+            f"{image_count} photos × {plan['repeats']} repeats × {plan['epochs']} epochs "
+            f"= {total_steps:,} steps, saving {saved_checkpoints} checkpoints to compare in Plinth Native"
+        )
     return plan
-
 
 def build_default_sample_prompts(
     trigger_word: str,
@@ -422,14 +480,15 @@ def build_default_sample_prompts(
         ]
     else:
         bodies = [
-            (f"{prefix}{note_part}, waist-up portrait, soft natural window lighting, looking at camera, 85mm lens", tail, 1001),
-            (f"{prefix}{note_part}, full body shot, walking on a city sidewalk, side view, candid outdoor photo, daylight", tail, 1002),
-            (f"{prefix}{note_part}, sitting at a cafe table, three-quarter view, looking away, head tilted, warm indoor lighting", land_tail, 1003),
-            (f"{prefix}{note_part}, close-up profile view from the side, gentle smile, golden hour sunlight", tail, 1004),
+            (f"{prefix}{note_part}, close-up portrait, soft natural window light, looking at camera, 85mm lens", tail, 1001),
+            (f"{prefix}{note_part}, three-quarter view, wearing a casual denim jacket, outdoor park in daylight, candid smile, shallow depth of field", tail, 1002),
+            (f"{prefix}{note_part}, side-lit portrait, dramatic studio rim lighting, dark neutral background, head turned slightly, 85mm lens", tail, 1003),
         ]
 
-    # Default to ONE preview prompt out of the box so epoch sampling stays fast;
-    # users can add more with "+ Add Sample Prompt" on Step 4.
+    if training_goal == "person":
+        return [f"{body}{t} --d {seed}" for body, t, seed in bodies[:3]]
+
+    # Default to ONE preview prompt for non-person goals; users can add more on Step 4.
     return [f"{body}{t} --d {seed}" for body, t, seed in bodies[:1]]
 
 
@@ -587,8 +646,8 @@ def generate_training_toml(
 TRAINING_ROUTINES: dict[str, dict[str, Any]] = {
     "person": {
         "id": "person",
-        "label": "Person / Likeness (3-Stage)",
-        "summary": "Identity-block focus (IN07-08, MID, OUT00-01) with 3-stage timeline: Identity Anchor -> Frozen-TE Flexibility -> Detail Polish.",
+        "label": "Person / Likeness (50% TE Freeze)",
+        "summary": "Uniform UNet LoRA with Huber loss, both text encoders active at 1e-5 for the first 50% of epochs, then TEs frozen and offloaded for the second half to prevent overfitting.",
     },
     "detail": {
         "id": "detail",
