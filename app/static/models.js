@@ -945,6 +945,14 @@
       };
       actions.appendChild(idBtn);
 
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.className = "btn ghost sm";
+      dlBtn.textContent = "Download";
+      dlBtn.title = "Download " + item.filename + " to this computer";
+      dlBtn.onclick = () => downloadLocalModel(item);
+      actions.appendChild(dlBtn);
+
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "btn ghost sm";
@@ -958,6 +966,216 @@
       grid.appendChild(card);
     });
   }
+
+  /* ----------------------------------------------------------------------
+     LOCAL MODEL DOWNLOAD (STREAMING) & CHUNKED UPLOAD
+     ---------------------------------------------------------------------- */
+  function downloadLocalModel(item) {
+    // Direct navigation lets the browser stream the attachment straight to disk
+    // (server sends Content-Disposition + Content-Length) instead of buffering in JS memory.
+    const a = document.createElement("a");
+    a.href =
+      "/api/models/library/" + encodeURIComponent(item.category) + "/" + encodeURIComponent(item.filename) + "/download";
+    a.download = item.filename;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toast("Downloading " + item.filename + " (" + formatBytes(item.size_bytes) + ")…");
+  }
+
+  const uploadState = { active: false, cancelRequested: false, xhr: null, uploadId: null };
+
+  function setUploadProgress(text, pct, visible) {
+    const wrap = $("modelUploadProgressWrap");
+    if (!wrap) return;
+    wrap.classList.toggle("hidden", !visible);
+    if ($("modelUploadProgressText")) $("modelUploadProgressText").textContent = text;
+    const p = Math.max(0, Math.min(100, Math.round(pct || 0)));
+    if ($("modelUploadProgressPct")) $("modelUploadProgressPct").textContent = p + "%";
+    if ($("modelUploadProgressBar")) $("modelUploadProgressBar").style.width = p + "%";
+    if ($("modelUploadCancelBtn")) $("modelUploadCancelBtn").classList.toggle("hidden", !visible);
+  }
+
+  async function uploadJson(url, opts) {
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const d = data && data.detail;
+      const err = new Error(typeof d === "string" ? d : (d && d.message) || "Request failed (" + res.status + ")");
+      err.status = res.status;
+      err.detail = d;
+      throw err;
+    }
+    return data;
+  }
+
+  function putChunk(url, blob, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      uploadState.xhr = xhr;
+      xhr.open("PUT", url, true);
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) onProgress(e.loaded);
+      };
+      xhr.onload = () => {
+        uploadState.xhr = null;
+        let data = {};
+        try {
+          data = JSON.parse(xhr.responseText || "{}");
+        } catch (_) {}
+        if (xhr.status >= 200 && xhr.status < 300) return resolve(data);
+        const d = data && data.detail;
+        const err = new Error(typeof d === "string" ? d : (d && d.message) || "Chunk upload failed (" + xhr.status + ")");
+        err.status = xhr.status;
+        err.detail = d;
+        reject(err);
+      };
+      xhr.onerror = () => {
+        uploadState.xhr = null;
+        reject(new Error("Network error during upload"));
+      };
+      xhr.onabort = () => {
+        uploadState.xhr = null;
+        const err = new Error("Upload cancelled");
+        err.cancelled = true;
+        reject(err);
+      };
+      xhr.send(blob);
+    });
+  }
+
+  async function cancelServerUpload(uploadId) {
+    if (!uploadId) return;
+    try {
+      await fetch("/api/models/uploads/" + encodeURIComponent(uploadId), { method: "DELETE" });
+    } catch (_) {}
+  }
+
+  async function uploadModelFile(file) {
+    if (!file) return;
+    if (uploadState.active) {
+      toast("Another model upload is already in progress.");
+      return;
+    }
+    const catSel = $("modelUploadCategory");
+    const category = (catSel && catSel.value) || modelsState.installedCategory || "checkpoints";
+    if (!file.size) {
+      toast("Cannot upload an empty file.");
+      return;
+    }
+
+    uploadState.active = true;
+    uploadState.cancelRequested = false;
+    uploadState.uploadId = null;
+    const btn = $("modelUploadBtn");
+    if (btn) btn.disabled = true;
+    setUploadProgress("Preparing upload of " + file.name + "…", 0, true);
+
+    const jsonHeaders = { "Content-Type": "application/json" };
+    let overwrite = false;
+    try {
+      let init;
+      try {
+        init = await uploadJson("/api/models/uploads/init", {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ category, filename: file.name, size_bytes: file.size, overwrite: false }),
+        });
+      } catch (err) {
+        if (err.status === 409 && err.detail && err.detail.exists) {
+          if (!window.confirm(file.name + " already exists in " + category + ". Overwrite it?")) {
+            setUploadProgress("", 0, false);
+            return;
+          }
+          overwrite = true;
+          init = await uploadJson("/api/models/uploads/init", {
+            method: "POST",
+            headers: jsonHeaders,
+            body: JSON.stringify({ category, filename: file.name, size_bytes: file.size, overwrite: true }),
+          });
+        } else {
+          throw err;
+        }
+      }
+
+      const uploadId = init.upload_id;
+      uploadState.uploadId = uploadId;
+      const chunkSize = Number(init.chunk_size) || 16 * 1024 * 1024;
+      let offset = 0;
+      let failures = 0;
+
+      while (offset < file.size) {
+        if (uploadState.cancelRequested) {
+          const e = new Error("Upload cancelled");
+          e.cancelled = true;
+          throw e;
+        }
+        const end = Math.min(file.size, offset + chunkSize);
+        const blob = file.slice(offset, end);
+        const base = offset;
+        try {
+          const res = await putChunk(
+            "/api/models/uploads/" + encodeURIComponent(uploadId) + "/chunk?offset=" + base,
+            blob,
+            (loaded) => {
+              const done = base + loaded;
+              setUploadProgress(
+                "Uploading " + file.name + " · " + formatBytes(done) + " / " + formatBytes(file.size),
+                (done / file.size) * 100,
+                true
+              );
+            }
+          );
+          offset = Number(res.received_bytes) || end;
+          failures = 0;
+        } catch (err) {
+          if (err.cancelled) throw err;
+          if (err.status === 409 && err.detail && typeof err.detail.received_bytes === "number") {
+            // Server and client disagree on progress (e.g. a retried chunk landed) -> resync.
+            offset = err.detail.received_bytes;
+            continue;
+          }
+          failures += 1;
+          if (failures > 3 || (err.status && err.status >= 400 && err.status < 500)) throw err;
+          // Transient failure: ask the server how much it has and resume from there.
+          setUploadProgress("Upload interrupted, retrying (" + failures + "/3)…", (offset / file.size) * 100, true);
+          await new Promise((r) => setTimeout(r, 1000 * failures));
+          try {
+            const st = await uploadJson("/api/models/uploads/" + encodeURIComponent(uploadId));
+            offset = Number(st.received_bytes) || 0;
+          } catch (_) {}
+        }
+      }
+
+      setUploadProgress("Finalizing " + file.name + "…", 100, true);
+      const done = await uploadJson("/api/models/uploads/" + encodeURIComponent(uploadId) + "/complete", {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ overwrite }),
+      });
+      uploadState.uploadId = null;
+      setUploadProgress("Uploaded " + done.filename, 100, true);
+      toast("Uploaded " + done.filename + " → " + done.category + " (" + formatBytes(done.size_bytes) + ")");
+      await loadInstalledModels();
+      if (typeof window.refreshLocalModels === "function") window.refreshLocalModels();
+      setTimeout(() => setUploadProgress("", 0, false), 2500);
+    } catch (err) {
+      await cancelServerUpload(uploadState.uploadId);
+      uploadState.uploadId = null;
+      setUploadProgress("", 0, false);
+      if (err.cancelled || uploadState.cancelRequested) toast("Upload of " + file.name + " cancelled.");
+      else toast("Upload failed: " + err.message);
+    } finally {
+      uploadState.active = false;
+      uploadState.xhr = null;
+      if (btn) btn.disabled = false;
+      const input = $("modelUploadInput");
+      if (input) input.value = "";
+    }
+  }
+
 
   /* ----------------------------------------------------------------------
      EDIT METADATA & DELETE MODALS
@@ -1106,6 +1324,20 @@
     }
 
     if ($("installedRefreshBtn")) $("installedRefreshBtn").onclick = () => loadInstalledModels();
+    if ($("modelUploadBtn")) $("modelUploadBtn").onclick = () => $("modelUploadInput") && $("modelUploadInput").click();
+    if ($("modelUploadInput")) {
+      $("modelUploadInput").onchange = (e) => {
+        const f = e.target.files && e.target.files[0];
+        if (f) uploadModelFile(f);
+      };
+    }
+    if ($("modelUploadCancelBtn")) {
+      $("modelUploadCancelBtn").onclick = () => {
+        uploadState.cancelRequested = true;
+        if (uploadState.xhr) uploadState.xhr.abort();
+      };
+    }
+
     if ($("modelsDownloadRefreshBtn")) $("modelsDownloadRefreshBtn").onclick = () => pollDownloads();
 
     if ($("localMetaCloseBtn")) $("localMetaCloseBtn").onclick = closeLocalMetaModal;

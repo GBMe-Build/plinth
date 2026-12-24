@@ -5,7 +5,8 @@ from __future__ import annotations
 import mimetypes
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -15,7 +16,13 @@ from app.services.civitai_browser import (
     fetch_and_cache_thumbnail,
     parse_civitai_lookup,
 )
-from app.services.model_manager import VALID_CATEGORIES, model_manager
+from app.services.model_manager import (
+    VALID_CATEGORIES,
+    UploadConflictError,
+    chunked_upload_manager,
+    model_manager,
+    resolve_safe_model_path,
+)
 
 router = APIRouter(tags=["models"])
 
@@ -279,3 +286,115 @@ def api_identify_local_model(category: str, filename: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except CivitaiApiError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+# ----------------------------------------------------------------------
+# STREAMING DOWNLOAD & CHUNKED UPLOAD OF LOCAL MODEL FILES
+# ----------------------------------------------------------------------
+
+
+class UploadInitRequest(BaseModel):
+    category: str = Field(default="checkpoints")
+    filename: str
+    size_bytes: int = Field(ge=1)
+    overwrite: bool = False
+
+
+class UploadCompleteRequest(BaseModel):
+    overwrite: Optional[bool] = None
+
+
+def _upload_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, UploadConflictError):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "message": str(exc),
+                "received_bytes": exc.received_bytes,
+                "exists": exc.exists,
+            },
+        )
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/api/models/library/{category}/{filename}/download")
+def api_download_local_model(category: str, filename: str) -> FileResponse:
+    """Stream a local model file from disk to the browser as an attachment."""
+    try:
+        target = resolve_safe_model_path(category, filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail=f"Model not found: {category}/{filename}")
+    # FileResponse streams the file from disk in chunks (constant memory) and sets
+    # Content-Length / Content-Disposition: attachment; also supports Range requests.
+    return FileResponse(
+        path=str(target),
+        media_type="application/octet-stream",
+        filename=target.name,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@router.post("/api/models/uploads/init")
+def api_upload_init(body: UploadInitRequest) -> dict[str, Any]:
+    try:
+        return chunked_upload_manager.init_upload(
+            category=body.category,
+            filename=body.filename,
+            size_bytes=body.size_bytes,
+            overwrite=body.overwrite,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise _upload_error(exc) from exc
+
+
+@router.get("/api/models/uploads/{upload_id}")
+def api_upload_status(upload_id: str) -> dict[str, Any]:
+    try:
+        return chunked_upload_manager.status(upload_id)
+    except (ValueError, FileNotFoundError) as exc:
+        raise _upload_error(exc) from exc
+
+
+@router.put("/api/models/uploads/{upload_id}/chunk")
+async def api_upload_chunk(upload_id: str, request: Request, offset: int = Query(0, ge=0)) -> dict[str, Any]:
+    """Append one raw (application/octet-stream) chunk at byte offset.
+
+    The body is streamed straight to disk as it arrives, so memory stays bounded
+    regardless of chunk size.
+    """
+    try:
+        writer = await run_in_threadpool(chunked_upload_manager.begin_chunk, upload_id, offset)
+    except (ValueError, FileNotFoundError) as exc:
+        raise _upload_error(exc) from exc
+    try:
+        async for block in request.stream():
+            await run_in_threadpool(writer.write, block)
+    except (ValueError, FileNotFoundError) as exc:
+        await run_in_threadpool(writer.abort)
+        raise _upload_error(exc) from exc
+    except BaseException:
+        # Client disconnected / cancelled mid-chunk: drop the partial chunk.
+        await run_in_threadpool(writer.abort)
+        raise
+    return await run_in_threadpool(writer.finish)
+
+
+@router.post("/api/models/uploads/{upload_id}/complete")
+def api_upload_complete(upload_id: str, body: Optional[UploadCompleteRequest] = None) -> dict[str, Any]:
+    try:
+        return chunked_upload_manager.complete(upload_id, overwrite=body.overwrite if body else None)
+    except (ValueError, FileNotFoundError) as exc:
+        raise _upload_error(exc) from exc
+
+
+@router.delete("/api/models/uploads/{upload_id}")
+def api_upload_cancel(upload_id: str) -> dict[str, Any]:
+    try:
+        return chunked_upload_manager.cancel(upload_id)
+    except (ValueError, FileNotFoundError) as exc:
+        raise _upload_error(exc) from exc
+

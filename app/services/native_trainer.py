@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import signal
 import subprocess
@@ -24,6 +25,38 @@ from app.services.trainer import (
 from app.services.training_plan import resolve_training_routine
 from app.state import project_store
 
+
+
+
+def clear_previous_epoch_files(slug: str, output_dir: Path) -> list[str]:
+    """Delete LoRA files left by earlier runs of this project before a fresh re-run.
+
+    Removes <slug>.safetensors, <slug>-<epoch:06d>.safetensors and <slug>-step<N>.safetensors
+    from the project output dir, plus their mirrors (symlinks or copies) in
+    /workspace/models/loras/<slug>/, so stale epochs from a previous run (e.g. higher epoch
+    numbers when the new run has fewer epochs) are never listed or loaded.
+    """
+    pattern = re.compile(rf"^{re.escape(slug)}(?:-\d{{6}}|-step\d+)?\.safetensors$")
+    removed: list[str] = []
+    dirs = [output_dir]
+    try:
+        dirs.append(get_paths()["loras"] / slug)
+    except Exception:
+        pass
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.iterdir()):
+            if not pattern.match(f.name):
+                continue
+            if not (f.is_file() or f.is_symlink()):
+                continue
+            try:
+                f.unlink()
+                removed.append(str(f))
+            except OSError:
+                pass
+    return removed
 
 class NativeTrainingRunner:
     """Manages Plinth Native SDXL/Pony LoRA training runs with structured JSON telemetry & Stop Early."""
@@ -226,6 +259,15 @@ class NativeTrainingRunner:
             raise RuntimeError(
                 f"Base checkpoint not found: {worker_cfg['base_model_path'] or '(none selected)'}"
             )
+
+        # Fresh re-run (not resuming): clear epoch files from earlier runs first.
+        resume_from = worker_cfg["resume_from"]
+        if not (resume_from and Path(resume_from).is_file()):
+            removed = clear_previous_epoch_files(slug, dirs["output"])
+            if removed:
+                msg = f"[Plinth Native] Cleared {len(removed)} epoch file(s) from earlier run(s) before re-run."
+                log_buf.append(msg)
+                startup_messages = list(startup_messages or []) + [msg]
 
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
