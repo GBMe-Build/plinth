@@ -123,7 +123,7 @@
         if (window.PlinthGen && typeof window.PlinthGen.refreshForgeState === "function") {
           window.PlinthGen.refreshForgeState();
         }
-        toast("Switched to Forge Neo engine (Plinth Native VRAM unloaded).");
+        toast("Unloaded Plinth Native VRAM.");
       }
     } catch (err) {
       toast("Failed to switch engine: " + err.message, 5000);
@@ -275,6 +275,10 @@
       if (panel) panel.classList.toggle("hidden", name !== viewName);
     });
 
+    const isSingle = viewName === "single";
+    if ($("genPresetGroup")) $("genPresetGroup").classList.toggle("hidden", !isSingle);
+    if ($("genRunActions")) $("genRunActions").classList.toggle("hidden", !isSingle);
+
     if (viewName === "gallery") {
       loadPersistentGallery(0);
     } else {
@@ -350,7 +354,7 @@
             dataUrl: gi.url,
             filename: gi.filename,
             seed: gi.seed,
-            label: (gi.engine === "native" ? "Plinth Native" : "Forge Neo") + " · Seed " + gi.seed,
+            label: (gi.engine === "native" ? "Plinth Native" : "Plinth") + " · Seed " + gi.seed,
             params: gi.recipe || {},
           }));
           const idx = nativeState.galleryItems.indexOf(item);
@@ -824,7 +828,12 @@
     const fdCheck = $("genEnableFaceDetailer");
     const fdFields = $("genFaceDetailerFields");
     if (fdCheck && fdFields) {
-      const syncFd = () => fdFields.classList.toggle("hidden", !fdCheck.checked);
+      const syncFd = () => {
+        fdFields.classList.toggle("hidden", !fdCheck.checked);
+        if (typeof window.updateGenerateAccordionSummaries === "function") {
+          window.updateGenerateAccordionSummaries();
+        }
+      };
       fdCheck.addEventListener("change", syncFd);
       syncFd();
     }

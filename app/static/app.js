@@ -276,8 +276,8 @@ async function refreshLocalModels() {
     const defOpt = document.createElement("option");
     defOpt.value = "";
     defOpt.textContent = data.checkpoints.length
-      ? "— Select a local checkpoint —"
-      : "— No local checkpoints downloaded yet —";
+      ? "Select checkpoint…"
+      : "No local checkpoints";
     ckptSel.appendChild(defOpt);
     data.checkpoints.forEach((m) => {
       const opt = document.createElement("option");
@@ -1208,10 +1208,22 @@ async function applyAllCrops() {
    STEP 3: LOCAL JOYCAPTION & CAPTION REVIEW
    ======================================================================== */
 
+function syncStep3PrimaryCta(cropped) {
+  const runBtn = $("runJoyCaptionBtn");
+  const contBtn = $("continueToTrainBtn");
+  if (!runBtn || !contBtn) return;
+  const hasCaptions = Array.isArray(cropped) && cropped.some((i) => Boolean(i.caption_raw));
+  runBtn.classList.toggle("primary", !hasCaptions);
+  runBtn.classList.toggle("secondary", hasCaptions);
+  contBtn.classList.toggle("primary", hasCaptions);
+  contBtn.classList.toggle("secondary", !hasCaptions);
+}
+
 function renderCaptionGallery() {
   const grid = $("captionGallery");
   const cropped = ((state.project && state.project.images) || []).filter((i) => i.cropped);
   $("captionGalleryCount").textContent = String(cropped.length);
+  syncStep3PrimaryCta(cropped);
 
   if (!cropped.length) {
     grid.innerHTML = '<div class="empty-state">Apply crops in Step 2 first to review and edit captions here.</div>';
@@ -2025,7 +2037,7 @@ function wireEvents() {
 
   $("saveKeyBtn").onclick = async () => {
     const key = $("civitaiApiKey").value.trim();
-    if (!key) return showToast("Paste your Civitai API key first.");
+    if (!key) return showToast("Paste your CivitAI API key first.");
     try {
       await api("/api/session/civitai-key", {
         method: "POST",
@@ -2034,7 +2046,7 @@ function wireEvents() {
       });
       $("civitaiApiKey").value = "";
       updateCivitaiBadge(true);
-      showToast("Civitai API key stored in session memory only.");
+      showToast("CivitAI API key stored in session memory only.");
     } catch (err) {
       showToast(err.message);
     }
@@ -2044,7 +2056,7 @@ function wireEvents() {
     await api("/api/session/civitai-key", { method: "DELETE" });
     $("civitaiApiKey").value = "";
     updateCivitaiBadge(false);
-    showToast("Civitai API key cleared from memory.");
+    showToast("CivitAI API key cleared from memory.");
   };
 
   $("downloadCheckpointBtn").onclick = async () => {
@@ -3589,6 +3601,7 @@ async function inspectPngInfoFile(file) {
 }
 
 function renderPngInfoResult(res) {
+  if ($("pngInfoEmptyState")) $("pngInfoEmptyState").classList.add("hidden");
   $("pngInfoResultWrap").classList.remove("hidden");
   const badge = $("pngInfoSourceBadge");
   badge.textContent = "Local Pillow";
@@ -4094,6 +4107,17 @@ function wirePlinthEvents() {
       e.target.value = "";
     };
   }
+  if ($("pngInfoEmptyChooseBtn") && pngInput) {
+    $("pngInfoEmptyChooseBtn").onclick = () => pngInput.click();
+  }
+  if ($("pngInfoOpenGalleryBtn")) {
+    $("pngInfoOpenGalleryBtn").onclick = () => {
+      switchMode("generate");
+      if (window.PlinthNative && typeof window.PlinthNative.switchGenSubView === "function") {
+        window.PlinthNative.switchGenSubView("gallery");
+      }
+    };
+  }
   if (pngDz) {
     pngDz.ondragover = (e) => { e.preventDefault(); pngDz.classList.add("dragover"); };
     pngDz.ondragleave = () => pngDz.classList.remove("dragover");
@@ -4109,6 +4133,21 @@ function wirePlinthEvents() {
     $("genEnableHr").onchange = syncGenHiresVisibility;
     syncGenHiresVisibility();
   }
+  [
+    "genSamplerSelect", "genSchedulerSelect", "genWidth", "genHeight",
+    "genSteps", "genCfg", "genBatchCount", "genClipSkip",
+    "genEnableHr", "genHrUpscaler", "genHrScale", "genHrSteps", "genHrDenoising", "genHrCfg",
+    "genEnableFaceDetailer", "genFaceDenoise", "genFaceSteps", "genFacePadding", "genFaceMaxFaces",
+  ].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("input", updateGenerateAccordionSummaries);
+    el.addEventListener("change", updateGenerateAccordionSummaries);
+  });
+  if ($("genSwapDimsBtn")) {
+    $("genSwapDimsBtn").addEventListener("click", () => setTimeout(updateGenerateAccordionSummaries, 0));
+  }
+  updateGenerateAccordionSummaries();
   ["resetSuggestedPromptsBtn", "savePromptsBtn", "addSamplePromptBtn"].forEach((btnId) => {
     const el = $(btnId);
     if (!el) return;
@@ -4185,12 +4224,57 @@ function applyModelPreset(presetId, announce = true) {
   if (announce) showToast(preset.label + " preset applied — you can still tweak any field.");
 }
 
+function updateGenerateAccordionSummaries() {
+  const sampSum = $("genSamplingSummary");
+  if (sampSum) {
+    const sampler = ($("genSamplerSelect") && $("genSamplerSelect").value) || "Euler a";
+    const sched = ($("genSchedulerSelect") && $("genSchedulerSelect").value) || "Automatic";
+    const w = ($("genWidth") && $("genWidth").value) || "832";
+    const h = ($("genHeight") && $("genHeight").value) || "1152";
+    const steps = ($("genSteps") && $("genSteps").value) || "28";
+    const cfg = ($("genCfg") && $("genCfg").value) || "6.5";
+    sampSum.textContent = sampler + " · " + sched + " · " + w + "×" + h + " · " + steps + " steps · CFG " + cfg;
+  }
+
+  const hrSum = $("genHiresSummary");
+  if (hrSum) {
+    const hrOn = Boolean($("genEnableHr") && $("genEnableHr").checked);
+    if (!hrOn) {
+      hrSum.textContent = "Hires: Off";
+    } else {
+      const up = ($("genHrUpscaler") && $("genHrUpscaler").value) || "None";
+      const scale = ($("genHrScale") && $("genHrScale").value) || "2";
+      const denoise = ($("genHrDenoising") && $("genHrDenoising").value) || "0.25";
+      const hrSteps = ($("genHrSteps") && $("genHrSteps").value) || "10";
+      const hrCfg = ($("genHrCfg") && $("genHrCfg").value) || "";
+      hrSum.textContent =
+        "Hires: On · " + up + " · " + scale + "× · denoise " + denoise +
+        " · " + hrSteps + " steps" + (hrCfg ? " · CFG " + hrCfg : "");
+    }
+  }
+
+  const fdSum = $("genFaceDetailerSummary");
+  if (fdSum) {
+    const fdOn = Boolean($("genEnableFaceDetailer") && $("genEnableFaceDetailer").checked);
+    if (!fdOn) {
+      fdSum.textContent = "Face Detailer: Off";
+    } else {
+      const dn = ($("genFaceDenoise") && $("genFaceDenoise").value) || "0.4";
+      const st = ($("genFaceSteps") && $("genFaceSteps").value) || "16";
+      const mf = ($("genFaceMaxFaces") && $("genFaceMaxFaces").value) || "3";
+      fdSum.textContent = "Face Detailer: On · denoise " + dn + " · " + st + " steps · max " + mf;
+    }
+  }
+}
+window.updateGenerateAccordionSummaries = updateGenerateAccordionSummaries;
+
 function syncGenHiresVisibility() {
   const hrFields = $("genHrFields");
   const hrCheck = $("genEnableHr");
   if (!hrFields || !hrCheck) return;
   hrFields.classList.toggle("hidden", !hrCheck.checked);
   hrFields.classList.remove("disabled-panel");
+  updateGenerateAccordionSummaries();
 }
 
 function renderGenActiveModules() {

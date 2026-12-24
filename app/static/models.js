@@ -700,7 +700,7 @@
 
       // Progress bar
       const progWrap = document.createElement("div");
-      progWrap.className = "progress-bar";
+      progWrap.className = "progress-track";
       const progFill = document.createElement("div");
       progFill.className = "progress-fill";
       progFill.style.width = Math.max(0, Math.min(100, Number(job.percent) || 0)) + "%";
@@ -804,10 +804,32 @@
 
     if (!modelsState.installedItems.length) {
       const empty = document.createElement("div");
-      empty.className = "card";
+      empty.className = "card empty-state-actionable";
       empty.style.gridColumn = "1 / -1";
-      empty.innerHTML =
-        "<strong>No local models found.</strong> <span class=\"muted\">Download models from Browse CivitAI or place .safetensors files in /workspace/models/.</span>";
+      const heading = document.createElement("h3");
+      heading.textContent = "No installed models match this view";
+      const desc = document.createElement("p");
+      desc.textContent = "Download checkpoints, LoRAs, or VAEs directly from CivitAI, or upload a local .safetensors file from your computer.";
+      const actions = document.createElement("div");
+      actions.className = "empty-state-actions";
+      const browseBtn = document.createElement("button");
+      browseBtn.type = "button";
+      browseBtn.className = "btn primary sm";
+      browseBtn.textContent = "Browse CivitAI";
+      browseBtn.onclick = () => setModelsSubTab("browse");
+      const uploadBtn = document.createElement("button");
+      uploadBtn.type = "button";
+      uploadBtn.className = "btn secondary sm";
+      uploadBtn.textContent = "Upload Model…";
+      uploadBtn.onclick = () => {
+        const inp = $("modelUploadInput");
+        if (inp) inp.click();
+      };
+      actions.appendChild(browseBtn);
+      actions.appendChild(uploadBtn);
+      empty.appendChild(heading);
+      empty.appendChild(desc);
+      empty.appendChild(actions);
       grid.appendChild(empty);
       return;
     }
