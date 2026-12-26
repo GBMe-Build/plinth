@@ -173,7 +173,7 @@
                   <div class="collapsible-overrides-body">
                     <div class="lora-picker-row">
                       <select id="genExtraModuleSelect" title="Attach an external VAE or Text Encoder override">
-                        <option value="">Select VAE or TE…</option>
+                        <option value="">No VAE / TE installed</option>
                       </select>
                       <button type="button" class="btn secondary sm" id="genAddModuleBtn">+ Attach</button>
                     </div>
@@ -293,10 +293,10 @@
           <!-- Full Hires Fix Settings -->
           <details class="card gen-accordion" id="genHiresAccordion">
             <summary class="gen-accordion-head">
-              <label class="checkbox-label gen-accordion-title-wrap" onclick="event.stopPropagation()">
-                <input type="checkbox" id="genEnableHr" checked />
+              <span class="checkbox-label gen-accordion-title-wrap">
+                <input type="checkbox" id="genEnableHr" checked aria-label="Hires Fix" onclick="event.stopPropagation()" />
                 <span class="card-title" style="margin: 0;">Hires Fix</span>
-              </label>
+              </span>
               <span class="gen-accordion-summary" id="genHiresSummary">Hires: On · None · 2× · denoise 0.25</span>
               <span class="gen-accordion-chevron" aria-hidden="true">▾</span>
             </summary>
@@ -333,18 +333,18 @@
                     <input type="number" id="genHrCfg" value="3" placeholder="Same as CFG" step="0.5" min="0" max="30" title="CFG scale for the Hires Fix second pass. Leave blank or 0 to use the base CFG Scale." />
                   </label>
                 </div>
-                <p class="muted small" style="margin-top: 8px;">Also available on-demand on every output image.</p>
               </div>
+              <p class="muted small" style="margin-top: 8px;">Also available on-demand on every output image.</p>
             </div>
           </details>
 
           <!-- Built-in Face Detailer (ADetailer-lite) -->
           <details class="card gen-accordion" id="genFaceDetailerCard">
             <summary class="gen-accordion-head">
-              <label class="checkbox-label gen-accordion-title-wrap" onclick="event.stopPropagation()">
-                <input type="checkbox" id="genEnableFaceDetailer" />
+              <span class="checkbox-label gen-accordion-title-wrap">
+                <input type="checkbox" id="genEnableFaceDetailer" aria-label="Face Detailer" onclick="event.stopPropagation()" />
                 <span class="card-title" style="margin: 0;">Face Detailer</span>
-              </label>
+              </span>
               <span class="gen-accordion-summary" id="genFaceDetailerSummary">Face Detailer: Off</span>
               <span class="gen-accordion-chevron" aria-hidden="true">▾</span>
             </summary>

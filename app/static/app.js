@@ -4301,7 +4301,7 @@ function populateExtraModulesSelect(mods) {
   def.value = "";
   def.textContent = mods.length
     ? "Attach an external VAE or Text Encoder…"
-    : "No external VAEs or Text Encoders found in /workspace/models/";
+    : "No VAE / TE installed";
   sel.appendChild(def);
   mods.forEach((m) => {
     const opt = document.createElement("option");
