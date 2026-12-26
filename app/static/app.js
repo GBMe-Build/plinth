@@ -60,12 +60,49 @@ function showToast(msg, duration = 3200) {
   el._timer = setTimeout(() => el.classList.add("hidden"), duration);
 }
 
+function formatHttpErrorMessage(status, rawBody, fallback) {
+  const code = Number(status) || 0;
+  const text = typeof rawBody === "string" ? rawBody.trim() : "";
+  const looksLikeHtml =
+    /^<!doctype\s+html/i.test(text) ||
+    /^<html[\s>]/i.test(text) ||
+    /<(head|body|title|div|style|script)[\s>]/i.test(text);
+
+  if (code === 524) {
+    return "Server proxy timed out (HTTP 524). The backend may still be busy warming up or loading a model — check GPU status and retry.";
+  }
+  if (code === 502 || code === 503 || code === 504) {
+    return "Server proxy error (HTTP " + code + "). The backend may be restarting or busy — check GPU status and retry.";
+  }
+  if (code >= 520 && code <= 526) {
+    return "Proxy connection error (HTTP " + code + "). Check pod status and retry.";
+  }
+  if (looksLikeHtml) {
+    const titleMatch = text.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const titleText = titleMatch
+      ? titleMatch[1].replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim()
+      : "";
+    if (titleText && titleText.length <= 120) {
+      return titleText + (code ? " (HTTP " + code + ")" : "");
+    }
+    return fallback || ("Server error" + (code ? " (HTTP " + code + ")" : ""));
+  }
+  if (text) {
+    return text.length > 400 ? text.slice(0, 400) + "…" : text;
+  }
+  return fallback || ("Request failed" + (code ? " (HTTP " + code + ")" : ""));
+}
+if (typeof window !== "undefined") {
+  window.formatHttpErrorMessage = formatHttpErrorMessage;
+}
+
 async function api(path, options = {}) {
   const res = await fetch(path, options);
   const contentType = res.headers.get("content-type") || "";
-  const data = contentType.includes("application/json") ? await res.json() : await res.text();
+  const isJson = contentType.includes("application/json");
+  const data = isJson ? await res.json().catch(() => null) : await res.text();
   if (!res.ok) {
-    let detail = (data && data.detail) || (typeof data === "string" ? data : "Request failed");
+    let detail = (data && typeof data === "object" && data.detail) || (typeof data === "string" ? data : "");
     if (Array.isArray(detail)) {
       detail = detail
         .map((d) => (d && d.msg ? ((d.loc || []).slice(1).join(".") + ": " + d.msg).replace(/^: /, "") : String(d)))
@@ -73,7 +110,7 @@ async function api(path, options = {}) {
     } else if (detail && typeof detail === "object") {
       detail = JSON.stringify(detail);
     }
-    throw new Error(detail || "Request failed (HTTP " + res.status + ")");
+    throw new Error(formatHttpErrorMessage(res.status, detail, "Request failed (HTTP " + res.status + ")"));
   }
   return data;
 }
@@ -119,9 +156,9 @@ function uploadWithProgress(url, formData, prefix, uploadLabel, processingLabel)
         data = null;
       }
       if (xhr.status < 200 || xhr.status >= 300) {
-        let detail = data && data.detail ? data.detail : "Request failed (HTTP " + xhr.status + ")";
+        let detail = data && data.detail ? data.detail : (xhr.responseText || "");
         if (typeof detail !== "string") detail = JSON.stringify(detail);
-        reject(new Error(detail));
+        reject(new Error(formatHttpErrorMessage(xhr.status, detail, "Request failed (HTTP " + xhr.status + ")")));
         return;
       }
       resolve(data);
@@ -3072,6 +3109,106 @@ function startForgeProgressPolling() {
   state.genProgressTimer = setTimeout(poll, 350);
 }
 
+function applyGenProgressSnapshot(p) {
+  if (!p) return;
+  const pct = Math.round((Number(p.progress) || 0) * 100);
+  $("genTopProgressWrap").classList.remove("hidden");
+  $("genProgressPct").textContent = pct + "%";
+  $("genProgressBar").style.width = pct + "%";
+  const phase = p.phase && p.phase !== "idle" ? ("[" + p.phase + "] ") : "";
+  const stepInfo = p.state && p.state.sampling_steps
+    ? phase + "Step " + (p.state.sampling_step || 0) + " / " + p.state.sampling_steps
+    : (p.message || "Generating…");
+  $("genProgressText").textContent = stepInfo;
+  const previewWrap = $("genLivePreviewWrap");
+  if (previewWrap) previewWrap.classList.add("hidden");
+  if (p.current_image) {
+    const src = String(p.current_image).startsWith("data:")
+      ? p.current_image
+      : "data:image/jpeg;base64," + p.current_image;
+    updateLiveOutputBoxPreview(src, stepInfo + " (" + pct + "%)");
+  }
+}
+
+async function runNativeGenerationJob(startUrl, payload, opts = {}) {
+  const signal = opts.signal || null;
+  const onProgress = typeof opts.onProgress === "function" ? opts.onProgress : null;
+  const started = await api(startUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  const jobId = started && started.job_id;
+  if (!jobId) {
+    throw new Error("Server did not return a generation job ID.");
+  }
+  state.genActiveJobId = jobId;
+
+  const sleep = (ms) => new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      const e = new Error("Aborted");
+      e.name = "AbortError";
+      reject(e);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      const e = new Error("Aborted");
+      e.name = "AbortError";
+      reject(e);
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+  let consecutiveErrors = 0;
+  try {
+    while (true) {
+      if (signal && signal.aborted) {
+        const e = new Error("Aborted");
+        e.name = "AbortError";
+        throw e;
+      }
+      let job = null;
+      try {
+        job = await api("/api/native/jobs/" + encodeURIComponent(jobId), { signal });
+        consecutiveErrors = 0;
+      } catch (pollErr) {
+        if (pollErr && pollErr.name === "AbortError") throw pollErr;
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 8) {
+          throw pollErr;
+        }
+        await sleep(750);
+        continue;
+      }
+
+      if (job.status === "queued" || job.status === "running") {
+        if (onProgress && job.progress_info) {
+          onProgress(job.progress_info, job);
+        }
+        await sleep(450);
+        continue;
+      }
+      if (job.status === "completed") {
+        return job.result || {};
+      }
+      if (job.status === "cancelled" || job.cancelled) {
+        return { cancelled: true, message: job.message || "Generation cancelled." };
+      }
+      throw new Error(job.error || job.message || "Plinth Native generation failed.");
+    }
+  } finally {
+    if (state.genActiveJobId === jobId) {
+      state.genActiveJobId = null;
+    }
+  }
+}
+
 async function runForgeGenerate(customPayload = null, labelPrefix = "") {
   if (state.genGenerating) return;
   const payload = customPayload || readGeneratePayload();
@@ -3088,9 +3225,11 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
   $("genProgressText").textContent = labelPrefix || "Starting generation…";
   $("genProgressPct").textContent = "0%";
   $("genProgressBar").style.width = "0%";
-  startForgeProgressPolling();
 
   const isNative = state.activeEngine === "native";
+  if (!isNative) {
+    startForgeProgressPolling();
+  }
   if (isNative) {
     payload.checkpoint = $("genModelSelect") ? $("genModelSelect").value : "";
     payload.vae = $("genVaeSelect") ? $("genVaeSelect").value : "";
@@ -3110,12 +3249,17 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
   if (previewWrapInit) previewWrapInit.classList.add("hidden");
 
   try {
-    const res = await api(isNative ? "/api/native/txt2img" : "/api/forge/txt2img", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
+    const res = isNative
+      ? await runNativeGenerationJob("/api/native/txt2img/jobs", payload, {
+          signal: controller.signal,
+          onProgress: (prog) => applyGenProgressSnapshot(prog),
+        })
+      : await api("/api/forge/txt2img", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
 
     if (res && res.cancelled) {
       showToast("Generation stopped.");
@@ -3342,7 +3486,7 @@ function startCardHiresProgress(item) {
   const poll = async () => {
     if (!item.hiresBusy) return;
     try {
-      const p = await api("/api/forge/progress");
+      const p = await api(state.activeEngine === "native" ? "/api/native/progress" : "/api/forge/progress");
       item.hiresProgress = Math.round((Number(p.progress) || 0) * 100);
       const card = document.querySelector('.gen-card[data-item-id="' + item.id + '"]');
       if (card) {
@@ -3422,9 +3566,11 @@ async function applyHiresFixToGalleryItem(item) {
   $("genProgressPct").textContent = "0%";
   $("genProgressBar").style.width = "0%";
   renderGenGallery();
-  startCardHiresProgress(item);
 
   const isNativeHr = state.activeEngine === "native";
+  if (!isNativeHr) {
+    startCardHiresProgress(item);
+  }
   try {
     const imageData = await imageSrcToDataUrl(sourceUrl);
     const hrClipRaw = $("genClipSkip") ? $("genClipSkip").value : "2";
@@ -3465,12 +3611,29 @@ async function applyHiresFixToGalleryItem(item) {
           hr_cfg: hrCfg > 0 ? hrCfg : null,
           params: item.params,
         };
-    const res = await api(isNativeHr ? "/api/native/hires-fix" : "/api/forge/hires-fix", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(hrBody),
-      signal: hrController.signal,
-    });
+    const res = isNativeHr
+      ? await runNativeGenerationJob("/api/native/hires-fix/jobs", hrBody, {
+          signal: hrController.signal,
+          onProgress: (p) => {
+            if (!p) return;
+            const pct = Math.round((Number(p.progress) || 0) * 100);
+            item.hiresProgress = pct;
+            const card = document.querySelector('.gen-card[data-item-id="' + item.id + '"]');
+            if (card) {
+              const fill = card.querySelector(".gen-card-hires-overlay .progress-fill");
+              if (fill) fill.style.width = pct + "%";
+            }
+            $("genProgressBar").style.width = pct + "%";
+            $("genProgressPct").textContent = pct + "%";
+            if (p.message) $("genProgressText").textContent = p.message;
+          },
+        })
+      : await api("/api/forge/hires-fix", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(hrBody),
+          signal: hrController.signal,
+        });
     if (res && res.cancelled) {
       showToast("Hires Fix stopped.");
       return;
@@ -4037,7 +4200,11 @@ function wirePlinthEvents() {
         stopBtn.textContent = "Stopping…";
       }
       try {
-        const url = state.activeEngine === "native" ? "/api/native/interrupt" : "/api/forge/interrupt";
+        const url = state.activeEngine === "native"
+          ? (state.genActiveJobId
+              ? "/api/native/jobs/" + encodeURIComponent(state.genActiveJobId) + "/cancel"
+              : "/api/native/interrupt")
+          : "/api/forge/interrupt";
         await api(url, { method: "POST" });
         showToast("Stopping generation…");
       } catch (err) {

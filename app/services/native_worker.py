@@ -1306,8 +1306,24 @@ class NativeWorker:
             print(f"[native_worker] LoRA unfuse_lora warning: {exc}", file=sys.stderr, flush=True)
         self.loras_fused = False
 
+    @staticmethod
+    def _reset_torch_dynamo() -> None:
+        try:
+            import torch
+
+            dynamo = getattr(torch, "_dynamo", None)
+            if dynamo is not None and hasattr(dynamo, "reset"):
+                dynamo.reset()
+        except Exception:
+            pass
+
     def _sync_torch_compile(self, enable: bool) -> None:
-        """Opt-in torch.compile(pipe.unet, mode='reduce-overhead') on CUDA with clean reset."""
+        """Opt-in torch.compile(pipe.unet, mode='default', dynamic=True) on CUDA with clean reset.
+
+        Uses mode='default' with dynamic=True (no CUDA graphs) and keeps img2img_pipe.unet eager so
+        shape changes across Hires Fix, Face Detailer, and multi-image batches never stall, deadlock,
+        or trigger repeated 30-60s CUDA-graph recaptures.
+        """
         if self.pipe is None:
             return
         want = bool(enable)
@@ -1321,6 +1337,7 @@ class NativeWorker:
                     pass
                 self._uncompiled_unet = None
                 self.unet_compiled = False
+                self._reset_torch_dynamo()
             return
         if self.unet_compiled:
             return
@@ -1343,10 +1360,12 @@ class NativeWorker:
                 }
             )
             self._uncompiled_unet = unet
-            compiled = torch.compile(unet, mode="reduce-overhead")
+            compiled = torch.compile(unet, mode="default", dynamic=True)
             self.pipe.unet = compiled
+            # Keep img2img_pipe on eager UNet so Hires Fix / Face Detailer resolution changes
+            # never trigger extra 30-60s recompilations.
             if self.img2img_pipe is not None:
-                self.img2img_pipe.unet = compiled
+                self.img2img_pipe.unet = unet
             self.unet_compiled = True
         except Exception as exc:
             self._uncompiled_unet = None
@@ -1362,8 +1381,11 @@ class NativeWorker:
                     self.img2img_pipe.unet = self._uncompiled_unet
             except Exception:
                 pass
+        was_compiled = self.unet_compiled
         self._uncompiled_unet = None
         self.unet_compiled = False
+        if was_compiled:
+            self._reset_torch_dynamo()
         self._unfuse_loras_if_needed()
 
         # Explicitly detach any loaded LoRA / PEFT adapters before dropping pipeline refs
