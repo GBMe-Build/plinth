@@ -2718,6 +2718,27 @@ body.lightbox-open { overflow: hidden; }
 }
 .gen-sampling-4, .form-row-2, .form-row-3, .form-row-4 { align-items: end; }
 .gen-sampling-4 > .field, .form-row-2 > .field, .form-row-3 > .field, .form-row-4 > .field { min-width: 0; }
+.gen-compile-row {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.gen-compile-row .checkbox-label {
+  align-items: flex-start;
+  line-height: 1.35;
+}
+.gen-compile-row .checkbox-label input[type="checkbox"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+.gen-compile-note {
+  margin: 0;
+  padding-left: 22px;
+  line-height: 1.35;
+}
 
 /* Trainer Step 1: 4 compact goal chips + inline Civitai key */
 .goal-grid.goal-chips-row {

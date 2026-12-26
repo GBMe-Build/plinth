@@ -287,6 +287,13 @@
                   <input type="number" id="genDistilledCfg" value="3.5" step="0.5" min="0" max="30" />
                 </label>
               </div>
+              <div class="gen-compile-row">
+                <label class="checkbox-label" for="genTorchCompile">
+                  <input type="checkbox" id="genTorchCompile" />
+                  <span>Compile model for speed <span class="muted">(torch.compile)</span></span>
+                </label>
+                <p class="muted small gen-compile-note">Faster runs at a fixed resolution (e.g., 832×1152). Adds a 30–60s warmup on the first generation.</p>
+              </div>
             </div>
           </details>
 
