@@ -5,3 +5,5 @@ pydantic>=2.9.0
 httpx>=0.27.0
 Pillow>=10.4.0
 pytest>=8.3.0
+# spandrel upscaler architectures (DAT/DAT2, HAT, ...) import einops; installed into native_extras by runpod/start.sh
+einops>=0.7.0

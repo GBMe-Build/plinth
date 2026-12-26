@@ -111,6 +111,35 @@ if [ -n "$MISSING_CORE" ]; then
   uv pip install --python "$NATIVE_PY" $MISSING_CORE || "$NATIVE_PY" -m pip install --no-cache-dir $MISSING_CORE || true
 fi
 
+# spandrel is installed with --no-deps, so its own runtime dependencies are NOT pulled in.
+# Importing spandrel registers every architecture, and several (DAT/DAT2, HAT, CRAFT, ...) import
+# einops; LaMa/RestoreFormer import torchvision; descriptors import typing_extensions.
+# Ensure these are importable by the GPU Python (fast no-op when already present); any missing
+# ones go into native_extras with --no-deps so torch/torchvision in the GPU Python are never changed.
+MISSING_SPANDREL_DEPS="$(PYTHONPATH="/workspace/plinth/native_extras${PYTHONPATH:+:$PYTHONPATH}" "$NATIVE_PY" - <<'PY'
+import importlib
+missing = []
+for mod, pip_name in [
+    ("einops", "einops"),
+    ("torchvision", "torchvision"),
+    ("typing_extensions", "typing_extensions"),
+    ("safetensors", "safetensors"),
+    ("numpy", "numpy"),
+]:
+    try:
+        importlib.import_module(mod)
+    except Exception:
+        missing.append(pip_name)
+print(" ".join(missing))
+PY
+)"
+
+if [ -n "$MISSING_SPANDREL_DEPS" ]; then
+  echo "[Plinth] Installing missing spandrel upscaler deps into /workspace/plinth/native_extras: $MISSING_SPANDREL_DEPS"
+  mkdir -p /workspace/plinth/native_extras
+  "$NATIVE_PY" -m pip install --no-cache-dir --no-deps --target /workspace/plinth/native_extras $MISSING_SPANDREL_DEPS >/dev/null 2>&1 ||     uv pip install --python "$NATIVE_PY" --no-deps --target /workspace/plinth/native_extras $MISSING_SPANDREL_DEPS >/dev/null 2>&1 ||     echo "[Plinth] WARNING: could not install spandrel deps: $MISSING_SPANDREL_DEPS"
+fi
+
 # --no-deps keeps torch/diffusers/transformers from being duplicated into native_extras.
 # Compel's only lightweight non-torch dependency is pyparsing, so install it explicitly alongside compel.
 if ! PYTHONPATH="/workspace/plinth/native_extras" "$NATIVE_PY" -c "import compel, pyparsing, spandrel, peft" 2>/dev/null; then
@@ -121,6 +150,10 @@ fi
 # Make sure pyparsing is present even if compel itself was already importable from the GPU Python.
 if ! PYTHONPATH="/workspace/plinth/native_extras" "$NATIVE_PY" -c "import pyparsing" 2>/dev/null; then
   "$NATIVE_PY" -m pip install --no-cache-dir --no-deps --target /workspace/plinth/native_extras pyparsing >/dev/null 2>&1 || true
+fi
+if ! PYTHONPATH="/workspace/plinth/native_extras" "$NATIVE_PY" -c "import spandrel" 2>/tmp/plinth_spandrel_import.err; then
+  echo "[Plinth] WARNING: spandrel is not importable; Upscale and spandrel upscalers will fail. Reason:"
+  tail -n 3 /tmp/plinth_spandrel_import.err 2>/dev/null || true
 fi
 if ! PYTHONPATH="/workspace/plinth/native_extras" "$NATIVE_PY" -c "import compel" 2>/tmp/plinth_compel_import.err; then
   echo "[Plinth] WARNING: Compel is not importable; Generate will use the Diffusers prompt encoder. Reason:"
