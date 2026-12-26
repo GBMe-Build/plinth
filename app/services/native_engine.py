@@ -243,12 +243,18 @@ class NativeEngineManager:
         self._state = "idle"
         return self._proc
 
-    def _send_command(self, cmd: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    def _send_command(
+        self,
+        cmd: str,
+        payload: Optional[dict[str, Any]] = None,
+        *,
+        progress_cb: Optional[Any] = None,
+    ) -> dict[str, Any]:
         req_id = uuid.uuid4().hex[:10]
         req = {"id": req_id, "cmd": cmd, **(payload or {})}
 
         with self._io_lock:
-            if cmd in ("txt2img", "hires_fix"):
+            if cmd in ("txt2img", "hires_fix", "upscale"):
                 self._clear_cancel_flag()
             with self._lock:
                 proc = self._ensure_worker_started_locked()
@@ -287,6 +293,11 @@ class NativeEngineManager:
                         )
                         if msg.get("preview"):
                             self._progress["preview"] = msg["preview"]
+                    if progress_cb is not None:
+                        try:
+                            progress_cb(msg)
+                        except Exception:
+                            pass
                     continue
 
                 if mtype == "response" and msg.get("id") == req_id:
@@ -857,6 +868,82 @@ class NativeEngineManager:
                 "module_paths": mod_paths,
                 "resolved_loras": resolved_loras,
             }
+        except InterruptedError:
+            self._clear_cancel_flag()
+            with self._lock:
+                self._state = "idle" if (self._proc and self._proc.poll() is None) else "stopped"
+                self._progress["active"] = False
+                self._progress["phase"] = "idle"
+                self._progress["message"] = "Cancelled."
+            raise
+        except Exception as exc:
+            self._clear_cancel_flag()
+            with self._lock:
+                self._state = "idle" if (self._proc and self._proc.poll() is None) else "stopped"
+                self._progress["active"] = False
+                self._progress["phase"] = "idle"
+                self._last_error = str(exc)
+            raise
+
+
+    def upscale(
+        self,
+        payload: dict[str, Any],
+        *,
+        progress_cb: Optional[Any] = None,
+    ) -> dict[str, Any]:
+        gpu_coordinator.acquire("native")
+        detail_strength = max(0.0, min(0.6, float(payload.get("detail_strength") or 0.0)))
+        detail_ckpt_raw = str(payload.get("detail_checkpoint") or "auto").strip()
+        detail_ckpt_path = ""
+        if detail_strength > 0.0:
+            if detail_ckpt_raw.lower() in ("", "auto"):
+                with self._lock:
+                    loaded = self._loaded_checkpoint
+                if loaded and Path(loaded).is_file():
+                    detail_ckpt_path = loaded
+                else:
+                    detail_ckpt_path = str(self.resolve_checkpoint_path(""))
+            else:
+                detail_ckpt_path = str(self.resolve_checkpoint_path(detail_ckpt_raw))
+
+        with self._lock:
+            self._state = "generating"
+            self._last_error = None
+            self._progress = {
+                "active": True,
+                "phase": "preparing",
+                "current_step": 0,
+                "total_steps": 1,
+                "percent": 2.0,
+                "message": "Preparing…",
+                "preview": None,
+            }
+
+        try:
+            req = {
+                "image_path": payload.get("image_path"),
+                "image_b64": payload.get("image_b64"),
+                "output_path": payload.get("output_path"),
+                "upscaler_model": payload.get("upscaler_model") or "Lanczos",
+                "scale": float(payload.get("scale", 2.0)),
+                "detail_strength": detail_strength,
+                "detail_checkpoint_path": detail_ckpt_path,
+                "tile_size": int(payload.get("tile_size") or 512),
+                "tile_overlap": int(payload.get("tile_overlap") or 64),
+                "output_format": payload.get("output_format") or "png",
+                "jpg_quality": int(payload.get("jpg_quality") or 95),
+                "upscaler_dirs": self._upscaler_dirs(),
+            }
+            resp = self._send_command("upscale", req, progress_cb=progress_cb)
+            result = resp.get("result") or {}
+            with self._lock:
+                if detail_ckpt_path:
+                    self._loaded_checkpoint = detail_ckpt_path
+                self._state = "idle"
+                self._progress["active"] = False
+                self._progress["percent"] = 100.0
+            return result
         except InterruptedError:
             self._clear_cancel_flag()
             with self._lock:

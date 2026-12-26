@@ -323,7 +323,7 @@ def _upload_error(exc: Exception) -> HTTPException:
 def api_download_local_model(category: str, filename: str) -> FileResponse:
     """Stream a local model file from disk to the browser as an attachment."""
     try:
-        target = resolve_safe_model_path(category, filename)
+        target = resolve_safe_model_path(category, filename, search_aliases=True)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not target.is_file():

@@ -362,37 +362,260 @@ def _detect_faces_boxes(img: Image.Image, padding: int = 48, max_faces: int = 3)
     return boxes, f"Face Detailer refined {len(boxes)} face(s)."
 
 
-def _upscale_image(
-    img: Image.Image,
-    upscaler_name: str,
-    target_w: int,
-    target_h: int,
-    upscaler_dirs: list[Path],
-) -> Image.Image:
-    """Upscale a PIL image via spandrel (if an ESRGAN/upscaler model matches) or high-quality Lanczos."""
-    name = (upscaler_name or "Latent").strip()
-    low = name.lower()
-    if low in ("none", "lanczos", "latent", "latent (bicubic)", "latent (nearest)", ""):
-        resample = Image.Resampling.BICUBIC if "bicubic" in low else Image.Resampling.LANCZOS
-        return img.resize((target_w, target_h), resample)
+def compute_tile_grid(
+    width: int,
+    height: int,
+    tile_size: int = 512,
+    tile_overlap: int = 64,
+) -> list[tuple[int, int, int, int]]:
+    """Compute overlapping (x0, y0, x1, y1) tile boxes covering width x height."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    ts = max(64, int(tile_size))
+    ov = max(0, min(int(tile_overlap), ts // 2 - 1 if ts >= 4 else 0))
 
-    # Search for matching model file in upscaler directories
-    model_path: Optional[Path] = None
+    def _axis_starts(length: int) -> list[int]:
+        if length <= ts:
+            return [0]
+        step = max(1, ts - ov)
+        starts: list[int] = []
+        pos = 0
+        while pos + ts < length:
+            starts.append(pos)
+            pos += step
+        last = max(0, length - ts)
+        if not starts or starts[-1] != last:
+            starts.append(last)
+        return starts
+
+    xs = _axis_starts(w)
+    ys = _axis_starts(h)
+    tiles: list[tuple[int, int, int, int]] = []
+    for y0 in ys:
+        y1 = min(h, y0 + ts)
+        for x0 in xs:
+            x1 = min(w, x0 + ts)
+            tiles.append((x0, y0, x1, y1))
+    return tiles
+
+
+def make_feather_mask(
+    width: int,
+    height: int,
+    *,
+    fade_left: int = 0,
+    fade_top: int = 0,
+    fade_right: int = 0,
+    fade_bottom: int = 0,
+) -> Any:
+    """Create a 2D raised-cosine feather mask in (0, 1] for seamless tile blending.
+
+    Returns a float32 numpy ndarray when numpy is available, else a list of rows of floats.
+    """
+    import math
+
+    fl = min(max(0, int(fade_left)), width // 2)
+    fr = min(max(0, int(fade_right)), width // 2)
+    ft = min(max(0, int(fade_top)), height // 2)
+    fb = min(max(0, int(fade_bottom)), height // 2)
+
+    try:
+        import numpy as np
+
+        wx = np.ones(width, dtype=np.float32)
+        wy = np.ones(height, dtype=np.float32)
+
+        def _ramp(n: int) -> Any:
+            t = (np.arange(n, dtype=np.float32) + 0.5) / float(n)
+            return 0.5 - 0.5 * np.cos(np.pi * t)
+
+        if fl > 0:
+            wx[:fl] *= _ramp(fl)
+        if fr > 0:
+            wx[width - fr :] *= _ramp(fr)[::-1]
+        if ft > 0:
+            wy[:ft] *= _ramp(ft)
+        if fb > 0:
+            wy[height - fb :] *= _ramp(fb)[::-1]
+
+        return np.maximum(wy[:, None] * wx[None, :], 1e-4)
+    except ImportError:
+        wx_py = [1.0] * width
+        wy_py = [1.0] * height
+
+        def _ramp_py(n: int) -> list[float]:
+            return [0.5 - 0.5 * math.cos(math.pi * ((i + 0.5) / float(n))) for i in range(n)]
+
+        if fl > 0:
+            r = _ramp_py(fl)
+            for i in range(fl):
+                wx_py[i] *= r[i]
+        if fr > 0:
+            r = _ramp_py(fr)[::-1]
+            for i in range(fr):
+                wx_py[width - fr + i] *= r[i]
+        if ft > 0:
+            r = _ramp_py(ft)
+            for i in range(ft):
+                wy_py[i] *= r[i]
+        if fb > 0:
+            r = _ramp_py(fb)[::-1]
+            for i in range(fb):
+                wy_py[height - fb + i] *= r[i]
+
+        return [[max(wy_py[y] * wx_py[x], 1e-4) for x in range(width)] for y in range(height)]
+
+
+def run_tiled_upscale(
+    img: Image.Image,
+    tile_fn: Any,
+    *,
+    tile_size: int = 512,
+    tile_overlap: int = 64,
+    progress_cb: Optional[Any] = None,
+    cancel_check: Optional[Any] = None,
+) -> tuple[Image.Image, float]:
+    """Run a per-tile upscaling callable with overlap and feathered seam blending.
+
+    Returns (blended_pil_image, detected_native_scale).
+    """
+    try:
+        import numpy as np
+    except ImportError:
+        np = None  # type: ignore[assignment]
+
+    rgb = img.convert("RGB")
+    src_w, src_h = rgb.size
+    tiles = compute_tile_grid(src_w, src_h, tile_size=tile_size, tile_overlap=tile_overlap)
+    total = len(tiles)
+
+    acc: Any = None
+    wsum: Any = None
+    native_scale = 1.0
+    out_w = src_w
+    out_h = src_h
+
+    for idx, (x0, y0, x1, y1) in enumerate(tiles, start=1):
+        if cancel_check is not None and cancel_check():
+            raise GenerationCancelled("Upscaling cancelled by user.")
+        crop = rgb.crop((x0, y0, x1, y1))
+        out_tile = tile_fn(crop)
+        if not isinstance(out_tile, Image.Image):
+            raise RuntimeError("Tile function must return a PIL Image.")
+        out_tile = out_tile.convert("RGB")
+
+        if acc is None:
+            in_tw = max(1, x1 - x0)
+            in_th = max(1, y1 - y0)
+            scale_x = out_tile.width / float(in_tw)
+            scale_y = out_tile.height / float(in_th)
+            native_scale = (scale_x + scale_y) * 0.5
+            out_w = max(1, int(round(src_w * scale_x)))
+            out_h = max(1, int(round(src_h * scale_y)))
+            if np is not None:
+                acc = np.zeros((out_h, out_w, 3), dtype=np.float32)
+                wsum = np.zeros((out_h, out_w, 1), dtype=np.float32)
+            else:
+                acc = [0.0] * (out_h * out_w * 3)
+                wsum = [0.0] * (out_h * out_w)
+
+        ox0 = int(round(x0 * (out_w / float(src_w))))
+        oy0 = int(round(y0 * (out_h / float(src_h))))
+        ox1 = int(round(x1 * (out_w / float(src_w))))
+        oy1 = int(round(y1 * (out_h / float(src_h))))
+        expected_w = max(1, ox1 - ox0)
+        expected_h = max(1, oy1 - oy0)
+        if out_tile.size != (expected_w, expected_h):
+            out_tile = out_tile.resize((expected_w, expected_h), Image.Resampling.LANCZOS)
+
+        ov_out_x = int(round(tile_overlap * (out_w / float(src_w))))
+        ov_out_y = int(round(tile_overlap * (out_h / float(src_h))))
+        mask = make_feather_mask(
+            expected_w,
+            expected_h,
+            fade_left=ov_out_x if x0 > 0 else 0,
+            fade_top=ov_out_y if y0 > 0 else 0,
+            fade_right=ov_out_x if x1 < src_w else 0,
+            fade_bottom=ov_out_y if y1 < src_h else 0,
+        )
+        if np is not None:
+            tile_arr = np.asarray(out_tile, dtype=np.float32)
+            acc[oy0:oy1, ox0:ox1] += tile_arr * mask[:, :, None]
+            wsum[oy0:oy1, ox0:ox1] += mask[:, :, None]
+        else:
+            raw_bytes = out_tile.tobytes()
+            for ty in range(expected_h):
+                m_row = mask[ty]
+                dst_row = (oy0 + ty) * out_w + ox0
+                src_row = ty * expected_w
+                for tx in range(expected_w):
+                    w = m_row[tx]
+                    di = dst_row + tx
+                    si = (src_row + tx) * 3
+                    acc[di * 3] += raw_bytes[si] * w
+                    acc[di * 3 + 1] += raw_bytes[si + 1] * w
+                    acc[di * 3 + 2] += raw_bytes[si + 2] * w
+                    wsum[di] += w
+
+        if progress_cb is not None:
+            progress_cb(idx, total)
+
+    if acc is None or wsum is None:
+        return rgb, 1.0
+
+    if np is not None:
+        blended = np.clip(acc / np.maximum(wsum, 1e-6), 0.0, 255.0).round().astype(np.uint8)
+        return Image.fromarray(blended, mode="RGB"), native_scale
+
+    out_bytes = bytearray(out_h * out_w * 3)
+    for i in range(out_h * out_w):
+        inv = 1.0 / max(wsum[i], 1e-6)
+        b3 = i * 3
+        out_bytes[b3] = max(0, min(255, int(round(acc[b3] * inv))))
+        out_bytes[b3 + 1] = max(0, min(255, int(round(acc[b3 + 1] * inv))))
+        out_bytes[b3 + 2] = max(0, min(255, int(round(acc[b3 + 2] * inv))))
+    return Image.frombytes("RGB", (out_w, out_h), bytes(out_bytes)), native_scale
+
+
+def _find_upscaler_model_path(upscaler_name: str, upscaler_dirs: list[Path]) -> Optional[Path]:
+    low = (upscaler_name or "").strip().lower()
+    if not low:
+        return None
     for d in upscaler_dirs:
         if not d.is_dir():
             continue
         for f in d.iterdir():
             if f.is_file() and f.suffix.lower() in (".pth", ".pt", ".safetensors", ".ckpt"):
                 if f.stem.lower() == low or f.name.lower() == low:
-                    model_path = f
-                    break
-        if model_path:
-            break
+                    return f
+    return None
+
+
+def _upscale_image(
+    img: Image.Image,
+    upscaler_name: str,
+    target_w: int,
+    target_h: int,
+    upscaler_dirs: list[Path],
+    *,
+    tile_size: int = 512,
+    tile_overlap: int = 64,
+    progress_cb: Optional[Any] = None,
+    cancel_check: Optional[Any] = None,
+) -> Image.Image:
+    """Upscale a PIL image via tiled spandrel inference + feathered seam blending, with Lanczos fallback."""
+    name = (upscaler_name or "Latent").strip()
+    low = name.lower()
+    if low in ("none", "lanczos", "latent", "latent (bicubic)", "latent (nearest)", ""):
+        resample = Image.Resampling.BICUBIC if "bicubic" in low else Image.Resampling.LANCZOS
+        if progress_cb is not None:
+            progress_cb(1, 1)
+        return img.resize((target_w, target_h), resample)
+
+    model_path = _find_upscaler_model_path(name, upscaler_dirs)
 
     if model_path is not None:
         model_desc: Any = None
-        tensor: Any = None
-        out: Any = None
         torch_mod: Any = None
         try:
             import numpy as np
@@ -403,15 +626,32 @@ def _upscale_image(
             device = "cuda" if torch.cuda.is_available() else "cpu"
             model_desc = spandrel.ModelLoader().load_from_file(str(model_path))
             model_desc.to(device).eval()
-            arr = np.array(img.convert("RGB")).astype(np.float32) / 255.0
-            tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device)
-            with torch.inference_mode():
-                out = model_desc(tensor).clamp(0, 1)
-            out_np = (out.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255.0).round().astype(np.uint8)
-            up_img = Image.fromarray(out_np, mode="RGB")
+
+            def _run_tile(tile_pil: Image.Image) -> Image.Image:
+                arr = np.asarray(tile_pil.convert("RGB"), dtype=np.float32) / 255.0
+                tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device)
+                out: Any = None
+                try:
+                    with torch.inference_mode():
+                        out = model_desc(tensor).clamp(0, 1)
+                    out_np = (out.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255.0).round().astype(np.uint8)
+                    return Image.fromarray(out_np, mode="RGB")
+                finally:
+                    del tensor, out
+
+            up_img, _native_scale = run_tiled_upscale(
+                img,
+                _run_tile,
+                tile_size=tile_size,
+                tile_overlap=tile_overlap,
+                progress_cb=progress_cb,
+                cancel_check=cancel_check,
+            )
             if up_img.size != (target_w, target_h):
                 up_img = up_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
             return up_img
+        except GenerationCancelled:
+            raise
         except Exception as exc:
             print(f"[native_worker] spandrel upscale fallback to Lanczos: {exc}", file=sys.stderr)
         finally:
@@ -420,13 +660,16 @@ def _upscale_image(
                     model_desc.to("cpu")
             except Exception:
                 pass
-            del model_desc, tensor, out
+            del model_desc
+            gc.collect()
             if torch_mod is not None and torch_mod.cuda.is_available():
                 try:
                     torch_mod.cuda.empty_cache()
                 except Exception:
                     pass
 
+    if progress_cb is not None:
+        progress_cb(1, 1)
     return img.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
 
@@ -1233,6 +1476,238 @@ class NativeWorker:
             "notes": list(self.lora_warnings),
         }
 
+    def handle_upscale(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Standalone Topaz-style tiled upscaling with optional tiled SDXL/Pony fine-detail pass."""
+        self._clear_cancel()
+        image_path = req.get("image_path")
+        output_path = req.get("output_path")
+        if image_path:
+            src_img = Image.open(str(image_path)).convert("RGB")
+        elif req.get("image_b64"):
+            raw_b64 = str(req["image_b64"])
+            if "," in raw_b64 and raw_b64.startswith("data:"):
+                raw_b64 = raw_b64.split(",", 1)[1]
+            src_img = Image.open(io.BytesIO(base64.b64decode(raw_b64))).convert("RGB")
+        else:
+            raise ValueError("image_path or image_b64 is required.")
+
+        src_w, src_h = src_img.size
+        scale = max(1.0, min(4.0, float(req.get("scale", 2.0))))
+        target_w = max(1, int(round(src_w * scale)))
+        target_h = max(1, int(round(src_h * scale)))
+        upscaler_name = str(req.get("upscaler_model") or "Lanczos").strip()
+        upscaler_dirs = [Path(p) for p in (req.get("upscaler_dirs") or [])]
+        tile_size = max(128, min(2048, int(req.get("tile_size") or 512)))
+        tile_overlap = max(0, min(tile_size // 2 - 1, int(req.get("tile_overlap") or 64)))
+        detail_strength = max(0.0, min(0.6, float(req.get("detail_strength") or 0.0)))
+        detail_ckpt = str(req.get("detail_checkpoint_path") or "").strip()
+        output_format = str(req.get("output_format") or "png").strip().lower()
+        if output_format == "jpeg":
+            output_format = "jpg"
+        if output_format not in ("png", "jpg", "webp"):
+            output_format = "png"
+        jpg_quality = max(50, min(100, int(req.get("jpg_quality") or 95)))
+
+        emit(
+            {
+                "type": "progress",
+                "phase": "preparing",
+                "current_step": 0,
+                "total_steps": 1,
+                "percent": 3.0,
+                "message": "Preparing…",
+            }
+        )
+
+        up_img: Any = None
+        out_img: Any = None
+        used_detail = False
+        try:
+            up_span = 52.0 if detail_strength > 0 else 88.0
+
+            def _up_progress(cur: int, tot: int) -> None:
+                pct = 5.0 + (cur / max(1, tot)) * up_span
+                emit(
+                    {
+                        "type": "progress",
+                        "phase": "upscaling",
+                        "current_step": cur,
+                        "total_steps": tot,
+                        "percent": round(pct, 1),
+                        "message": f"Upscaling tiles ({cur}/{tot})…",
+                    }
+                )
+
+            up_img = _upscale_image(
+                src_img,
+                upscaler_name,
+                target_w,
+                target_h,
+                upscaler_dirs,
+                tile_size=tile_size,
+                tile_overlap=tile_overlap,
+                progress_cb=_up_progress,
+                cancel_check=self._is_cancelled,
+            )
+            src_img = None
+
+            if self._is_cancelled():
+                raise GenerationCancelled("Upscaling cancelled by user.")
+
+            if detail_strength > 0.0:
+                import torch
+
+                ckpt_to_load = detail_ckpt or self.loaded_checkpoint or ""
+                if not ckpt_to_load:
+                    raise RuntimeError(
+                        "Fine Detail requires a checkpoint. Load one in Generate or choose a Detail checkpoint under Advanced."
+                    )
+                emit(
+                    {
+                        "type": "progress",
+                        "phase": "detailing",
+                        "current_step": 0,
+                        "total_steps": 1,
+                        "percent": 58.0,
+                        "message": "Loading checkpoint for fine detail…",
+                    }
+                )
+                self._ensure_loaded(
+                    ckpt_to_load,
+                    vae_path=req.get("vae_path"),
+                    module_paths=req.get("module_paths") or [],
+                )
+                self._sync_loras([])
+                self.pipe.scheduler = _build_scheduler(self.pipe, "Euler a", "Karras")
+                self.img2img_pipe.scheduler = self.pipe.scheduler
+
+                detail_prompt = (
+                    "high resolution photograph, natural skin texture, fine hair and fabric detail, "
+                    "sharp focus, realistic lighting"
+                )
+                detail_neg = (
+                    "blurry, artifacts, oversaturated, plastic skin, deformed, altered face, watermark"
+                )
+                cond_kwargs = self._encode_prompts(detail_prompt, detail_neg, 2)
+                diff_steps, _actual_steps = compute_hires_steps(20, 12, detail_strength)
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+                base_seed = resolve_seed(req.get("seed", 42))
+
+                detail_tile_size = max(512, min(1024, round_to_8(max(tile_size, 768))))
+                detail_overlap = max(64, min(detail_tile_size // 4, round_to_8(max(tile_overlap, 96))))
+                tile_idx_box = [0]
+
+                def _detail_tile(tile_pil: Image.Image) -> Image.Image:
+                    if self._is_cancelled():
+                        raise GenerationCancelled("Upscaling cancelled by user.")
+                    tw, th = tile_pil.size
+                    rw = max(64, round_to_8(tw))
+                    rh = max(64, round_to_8(th))
+                    work = tile_pil if (rw == tw and rh == th) else tile_pil.resize((rw, rh), Image.Resampling.LANCZOS)
+                    gen = torch.Generator(device=device).manual_seed(base_seed + tile_idx_box[0])
+                    tile_idx_box[0] += 1
+                    kwargs: dict[str, Any] = {
+                        **cond_kwargs,
+                        "image": work,
+                        "strength": detail_strength,
+                        "num_inference_steps": diff_steps,
+                        "guidance_scale": 3.5,
+                        "generator": gen,
+                    }
+                    if self.arch == "sdxl":
+                        kwargs["original_size"] = (rh, rw)
+                        kwargs["target_size"] = (rh, rw)
+                        kwargs["crops_coords_top_left"] = (0, 0)
+                    with torch.inference_mode():
+                        refined = self.img2img_pipe(**kwargs).images[0]
+                    if refined.size != (tw, th):
+                        refined = refined.resize((tw, th), Image.Resampling.LANCZOS)
+                    return refined
+
+                def _detail_progress(cur: int, tot: int) -> None:
+                    pct = 60.0 + (cur / max(1, tot)) * 33.0
+                    emit(
+                        {
+                            "type": "progress",
+                            "phase": "detailing",
+                            "current_step": cur,
+                            "total_steps": tot,
+                            "percent": round(pct, 1),
+                            "message": f"Adding subtle detail ({cur}/{tot})…",
+                        }
+                    )
+
+                out_img, _ = run_tiled_upscale(
+                    up_img,
+                    _detail_tile,
+                    tile_size=detail_tile_size,
+                    tile_overlap=detail_overlap,
+                    progress_cb=_detail_progress,
+                    cancel_check=self._is_cancelled,
+                )
+                used_detail = True
+            else:
+                out_img = up_img
+
+            emit(
+                {
+                    "type": "progress",
+                    "phase": "saving",
+                    "current_step": 1,
+                    "total_steps": 1,
+                    "percent": 96.0,
+                    "message": "Saving…",
+                }
+            )
+
+            buf = io.BytesIO()
+            params_text = (
+                f"Upscaled with {upscaler_name}, Scale: {scale:.2f}x, "
+                f"Size: {target_w}x{target_h}, Detail: {detail_strength:.2f}"
+            )
+            if output_format == "png":
+                out_bytes = embed_png_parameters(out_img, params_text)
+            elif output_format == "jpg":
+                out_img.convert("RGB").save(buf, format="JPEG", quality=jpg_quality, subsampling=0, optimize=True)
+                out_bytes = buf.getvalue()
+            else:
+                out_img.convert("RGB").save(buf, format="WEBP", quality=jpg_quality, method=4)
+                out_bytes = buf.getvalue()
+
+            if output_path:
+                out_p = Path(str(output_path))
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                tmp_p = out_p.with_suffix(out_p.suffix + ".part")
+                tmp_p.write_bytes(out_bytes)
+                tmp_p.replace(out_p)
+                result_payload: dict[str, Any] = {"output_path": str(out_p)}
+            else:
+                result_payload = {"image_b64": base64.b64encode(out_bytes).decode("ascii")}
+
+            result_payload.update(
+                {
+                    "source_width": src_w,
+                    "source_height": src_h,
+                    "output_width": out_img.width,
+                    "output_height": out_img.height,
+                    "upscaler_model": upscaler_name,
+                    "scale": scale,
+                    "detail_strength": detail_strength,
+                    "used_detail": used_detail,
+                    "detail_checkpoint": Path(self.loaded_checkpoint).name if (used_detail and self.loaded_checkpoint) else "",
+                    "output_format": output_format,
+                    "size_bytes": len(out_bytes),
+                    "parameters_text": params_text,
+                }
+            )
+            return result_payload
+        finally:
+            src_img = None
+            up_img = None
+            out_img = None
+            self._restore_vae_dtype()
+            self._release_cuda_memory(full=True)
+
     def serve_forever(self) -> None:
         emit({"type": "ready", "vram": _vram_stats_mb()})
         for line in sys.stdin:
@@ -1284,6 +1759,9 @@ class NativeWorker:
                     emit({"type": "response", "id": req_id, "ok": True, "result": res, "vram": _vram_stats_mb()})
                 elif cmd == "hires_fix":
                     res = self.handle_hires_fix(msg)
+                    emit({"type": "response", "id": req_id, "ok": True, "result": res, "vram": _vram_stats_mb()})
+                elif cmd == "upscale":
+                    res = self.handle_upscale(msg)
                     emit({"type": "response", "id": req_id, "ok": True, "result": res, "vram": _vram_stats_mb()})
                 elif cmd == "unload":
                     self._unload()

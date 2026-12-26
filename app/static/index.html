@@ -126,6 +126,7 @@
         <button type="button" class="subview-tab" data-gen-subview="grid" aria-pressed="false">Epoch × Weight Grid</button>
         <button type="button" class="subview-tab" data-gen-subview="stress" aria-pressed="false">Prompt Stress-Test</button>
         <button type="button" class="subview-tab" data-gen-subview="gallery" aria-pressed="false">Gallery History</button>
+        <button type="button" class="subview-tab" data-gen-subview="upscale" aria-pressed="false">Upscale</button>
       </div>
 
       <div class="gen-layout" id="genSubView-single">
@@ -512,6 +513,203 @@
 
           <div id="persGalleryGrid" class="gen-gallery" style="margin-top: 14px;"></div>
           <div id="persGalleryPagination" class="pers-gallery-pagination hidden" style="margin-top: 14px;"></div>
+        </div>
+      </div>
+      <!-- Sub-View 5: Topaz-style Photo Upscale -->
+      <div id="genSubView-upscale" class="gen-layout gen-subview-panel hidden">
+        <!-- Left Column: Upscale Controls -->
+        <div class="stack gen-controls-col">
+          <!-- 1. Source Photo Dropzone -->
+          <div class="card">
+            <div class="card-head-row">
+              <h2 class="card-title">Source Photo</h2>
+              <span id="upscaleSourceBadge" class="badge cobalt hidden">From Generate</span>
+            </div>
+            <div id="upscaleDropZone" class="upscale-dropzone" tabindex="0" role="button" aria-label="Upload or drop a photo to upscale">
+              <div id="upscaleDropEmpty" class="upscale-drop-empty">
+                <strong>Drop a photo here, click to browse, or paste (Ctrl/Cmd+V)</strong>
+                <span class="muted small">PNG, JPG, or WebP</span>
+              </div>
+              <div id="upscaleDropLoaded" class="upscale-loaded-row hidden">
+                <img id="upscaleSourceThumb" class="upscale-thumb" alt="Source thumbnail" />
+                <div class="upscale-loaded-meta">
+                  <div id="upscaleSourceName" class="upscale-filename">photo.png</div>
+                  <div id="upscaleDimsLine" class="muted small">0×0 → 0×0</div>
+                  <div class="upscale-pills-row">
+                    <span id="upscaleMpPill" class="badge slate">0.0 MP</span>
+                  </div>
+                </div>
+                <div class="upscale-loaded-actions">
+                  <button type="button" id="upscaleReplaceBtn" class="btn secondary sm">Replace</button>
+                  <button type="button" id="upscaleRemoveBtn" class="btn ghost sm">Remove</button>
+                </div>
+              </div>
+            </div>
+            <input type="file" id="upscaleFileInput" accept="image/png,image/jpeg,image/webp" hidden />
+          </div>
+
+          <!-- 2. Upscaler Model + 3. Scale + 4. Fine Detail -->
+          <div class="card">
+            <div class="field">
+              <span>Upscaler Model</span>
+              <select id="upscaleModelSelect"></select>
+            </div>
+            <div id="upscaleNoModelEmpty" class="empty-state-actionable upscale-inline-empty hidden">
+              <h3>No upscaler installed</h3>
+              <p>Install an upscaler model (such as 4x-UltraSharp) to run photo upscaling.</p>
+              <div class="empty-state-actions">
+                <button type="button" id="upscaleGetModelBtn" class="btn primary sm">Get an Upscaler →</button>
+              </div>
+            </div>
+
+            <div class="field" style="margin-top: 12px;">
+              <span>Scale</span>
+              <div class="segmented" id="upscaleScaleSeg" role="group" aria-label="Upscale factor">
+                <button type="button" class="seg-btn active" data-scale="2">2×</button>
+                <button type="button" class="seg-btn" data-scale="4">4×</button>
+                <button type="button" class="seg-btn" data-scale="custom">Custom</button>
+              </div>
+              <div id="upscaleCustomScaleWrap" class="upscale-custom-scale hidden" style="margin-top: 8px;">
+                <label class="field compact">
+                  <span>Custom Scale (1.0–4.0)</span>
+                  <input type="number" id="upscaleCustomScaleInput" min="1.0" max="4.0" step="0.1" value="2.5" />
+                </label>
+              </div>
+            </div>
+
+            <div class="field" style="margin-top: 14px;">
+              <div class="upscale-slider-head">
+                <span>Add Fine Detail</span>
+                <strong id="upscaleDetailVal" class="mono small">0.00</strong>
+              </div>
+              <input type="range" id="upscaleDetailSlider" min="0" max="0.6" step="0.05" value="0" />
+              <small id="upscaleDetailHint" class="hint">Pure upscale (no diffusion)</small>
+            </div>
+          </div>
+
+          <!-- 5. Advanced Accordion -->
+          <details class="card gen-accordion" id="upscaleAdvancedAccordion">
+            <summary class="gen-accordion-head">
+              <span class="gen-accordion-title-wrap">
+                <span class="gen-accordion-chevron" aria-hidden="true">▸</span>
+                <span class="card-title" style="margin: 0;">Advanced</span>
+              </span>
+              <span id="upscaleAdvancedSummary" class="gen-accordion-summary">Checkpoint: Auto · Tile 512 / 64 · PNG</span>
+            </summary>
+            <div class="gen-accordion-body">
+              <label class="field">
+                <span>Detail Checkpoint</span>
+                <select id="upscaleDetailCkptSelect" disabled>
+                  <option value="auto">Auto (current Generate checkpoint)</option>
+                </select>
+              </label>
+
+              <div class="form-row-2" style="margin-top: 10px;">
+                <label class="field compact">
+                  <span>Tile Size</span>
+                  <select id="upscaleTileSizeSelect">
+                    <option value="512" selected>512 px</option>
+                    <option value="768">768 px</option>
+                    <option value="1024">1024 px</option>
+                  </select>
+                </label>
+                <label class="field compact">
+                  <span>Tile Overlap</span>
+                  <select id="upscaleTileOverlapSelect">
+                    <option value="32">32 px</option>
+                    <option value="64" selected>64 px</option>
+                    <option value="128">128 px</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="form-row-2" style="margin-top: 10px;">
+                <label class="field compact">
+                  <span>Output Format</span>
+                  <select id="upscaleFormatSelect">
+                    <option value="png" selected>PNG</option>
+                    <option value="jpg">JPG</option>
+                    <option value="webp">WebP</option>
+                  </select>
+                </label>
+                <label class="field compact hidden" id="upscaleJpgQualityWrap">
+                  <span>JPG Quality</span>
+                  <input type="number" id="upscaleJpgQualityInput" min="50" max="100" step="1" value="95" />
+                </label>
+              </div>
+            </div>
+          </details>
+
+          <!-- 6. Action Row -->
+          <div class="card upscale-action-card">
+            <div class="upscale-action-row">
+              <button type="button" id="upscaleRunBtn" class="btn primary lg" disabled>Upscale Photo</button>
+              <button type="button" id="upscaleCancelBtn" class="btn danger lg hidden">Cancel</button>
+            </div>
+            <p id="upscaleDisabledHelper" class="muted small" style="margin-top: 6px;">Add a photo to upscale.</p>
+          </div>
+        </div>
+
+        <!-- Right Column: Result & Interactive Before/After Comparison -->
+        <div class="stack gen-output-col">
+          <div class="card upscale-result-card">
+            <div class="card-head-row upscale-result-head">
+              <div class="segmented" id="upscaleViewModeSeg" role="group" aria-label="Comparison view mode">
+                <button type="button" class="seg-btn active" data-mode="split">Split</button>
+                <button type="button" class="seg-btn" data-mode="before">Before</button>
+                <button type="button" class="seg-btn" data-mode="after">After</button>
+              </div>
+              <div class="upscale-view-tools">
+                <button type="button" id="upscaleZoomToggleBtn" class="btn ghost sm" disabled>Fit</button>
+                <button type="button" id="upscaleFullscreenBtn" class="btn ghost sm" disabled>Fullscreen</button>
+              </div>
+            </div>
+
+            <div id="upscaleCompareStage" class="upscale-compare-stage" style="--split: 50%;">
+              <!-- Empty State -->
+              <div id="upscaleResultEmpty" class="empty-state-actionable upscale-result-empty">
+                <h3>Ready to upscale</h3>
+                <p>Drop a photo on the left or click <strong>Send to Upscale</strong> from any generated image or Gallery card.</p>
+              </div>
+
+              <!-- Interactive Before/After Viewport -->
+              <div id="upscaleCompareViewport" class="upscale-compare-viewport hidden" tabindex="0" role="slider" aria-label="Before and after comparison slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+                <img id="upscaleAfterImg" class="upscale-compare-img upscale-after-img" alt="Upscaled result" draggable="false" />
+                <div id="upscaleBeforeLayer" class="upscale-before-layer">
+                  <img id="upscaleBeforeImg" class="upscale-compare-img upscale-before-img" alt="Original photo" draggable="false" />
+                </div>
+                <span id="upscalePillBefore" class="upscale-corner-pill left">Before</span>
+                <span id="upscalePillAfter" class="upscale-corner-pill right">After</span>
+                <div id="upscaleDivider" class="upscale-divider" aria-hidden="true">
+                  <div class="upscale-handle">⇄</div>
+                </div>
+              </div>
+
+              <!-- Loading Overlay -->
+              <div id="upscaleLoadingOverlay" class="upscale-loading-overlay hidden" role="status" aria-live="polite">
+                <div class="upscale-loading-strip">
+                  <div class="upscale-loading-meta">
+                    <span id="upscaleProgressStage">Preparing…</span>
+                    <span id="upscaleProgressStats" class="mono small">0% · 0.0s</span>
+                  </div>
+                  <div class="progress-track lg">
+                    <div id="upscaleProgressFill" class="progress-fill" style="width: 0%;"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Footer -->
+            <div id="upscaleResultFooter" class="upscale-result-footer hidden">
+              <div class="upscale-footer-actions">
+                <a id="upscaleDownloadBtn" class="btn primary sm" href="#" download>Download PNG</a>
+                <button type="button" id="upscaleSaveGalleryBtn" class="btn secondary sm">Save to Gallery</button>
+                <button type="button" id="upscaleSendPngInfoBtn" class="btn secondary sm">Send to PNG Info</button>
+                <button type="button" id="upscaleAgainBtn" class="btn ghost sm">Upscale Again</button>
+              </div>
+              <div id="upscaleResultMeta" class="muted small"></div>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -1767,6 +1965,7 @@
                 <option value="LORA">LoRA</option>
                 <option value="VAE">VAE</option>
                 <option value="TextualInversion">Embedding (TI)</option>
+                <option value="Upscaler">Upscaler</option>
               </select>
               <select id="civitaiBaseFilter" aria-label="Base Model" title="Base Model">
                 <option value="">All Bases</option>
@@ -1808,6 +2007,7 @@
               <button type="button" class="chip" data-cat="vae">VAEs</button>
               <button type="button" class="chip" data-cat="text_encoder">Text Encoders</button>
               <button type="button" class="chip" data-cat="embeddings">Embeddings</button>
+              <button type="button" class="chip" data-cat="upscalers">Upscalers</button>
             </div>
             <div class="installed-search-wrap">
               <input type="text" id="installedSearchInput" placeholder="Filter local models, triggers, notes…" autocomplete="off" />
@@ -1823,6 +2023,7 @@
                 <option value="vae">VAEs</option>
                 <option value="text_encoder">Text Encoders</option>
                 <option value="embeddings">Embeddings</option>
+                <option value="upscalers">Upscalers</option>
               </select>
             </label>
             <button type="button" id="modelUploadBtn" class="btn secondary sm" title="Upload a local .safetensors / .pt / .bin model in chunks (safe for multi-GB files)">Upload Model…</button>
@@ -1887,6 +2088,7 @@
                     <option value="vae">VAEs (/models/vae)</option>
                     <option value="text_encoder">Text Encoders (/models/text_encoder)</option>
                     <option value="embeddings">Embeddings (/models/embeddings)</option>
+                    <option value="upscalers">Upscalers (/models/upscalers)</option>
                   </select>
                 </label>
                 <label class="field compact">
@@ -2004,6 +2206,7 @@
         <a id="lightboxDownloadBtn" class="btn ghost sm" href="#" download>Download</a>
         <button type="button" class="btn primary sm" id="lightboxHiresBtn">Apply Hires Fix</button>
         <button type="button" class="btn secondary sm" id="lightboxPngInfoBtn">Send to PNG Info</button>
+        <button type="button" class="btn secondary sm" id="lightboxUpscaleBtn">Send to Upscale</button>
       </div>
     </div>
   </div>
@@ -2012,6 +2215,7 @@
   <script src="/static/merge.js"></script>
   <script src="/static/models.js"></script>
   <script src="/static/native.js"></script>
+  <script src="/static/upscale.js"></script>
 
   <!-- Pod Dataset Snapshots Modal -->
   <div id="podDatasetsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Pod Dataset Snapshots">

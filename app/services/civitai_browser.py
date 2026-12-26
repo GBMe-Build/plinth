@@ -134,6 +134,8 @@ def infer_destination_folder(
         return "embeddings"
     if TEXT_ENCODER_NAME_RE.search(combined_name) and ctype not in {"lora", "locon", "dora"}:
         return "text_encoder"
+    if ctype == "upscaler":
+        return "upscalers"
     if ctype == "vae":
         return "vae"
     if ctype == "checkpoint":

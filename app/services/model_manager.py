@@ -41,16 +41,18 @@ from app.services.civitai_browser import (
 from app.services.safetensors_io import inspect_safetensors
 from app.state import session_secrets
 
-VALID_CATEGORIES = ("checkpoints", "loras", "vae", "text_encoder", "embeddings")
+VALID_CATEGORIES = ("checkpoints", "loras", "vae", "text_encoder", "embeddings", "upscalers")
 CATEGORY_LABELS = {
     "checkpoints": "Checkpoints",
     "loras": "LoRAs",
     "vae": "VAEs",
     "text_encoder": "Text Encoders",
     "embeddings": "Embeddings",
+    "upscalers": "Upscalers",
 }
 
 ALLOWED_MODEL_EXTENSIONS = {".safetensors", ".pt", ".bin"}
+UPSCALER_MODEL_EXTENSIONS = {".safetensors", ".pth", ".pt"}
 FORBIDDEN_EXTENSIONS = {
     ".ckpt",
     ".pickle",
@@ -87,6 +89,13 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def allowed_extensions_for(category: str) -> set[str]:
+    cat = (category or "").strip().lower()
+    if cat == "upscalers":
+        return set(UPSCALER_MODEL_EXTENSIONS)
+    return set(ALLOWED_MODEL_EXTENSIONS)
+
+
 def get_category_dir(category: str) -> Path:
     cat = (category or "").strip().lower()
     if cat not in VALID_CATEGORIES:
@@ -96,8 +105,20 @@ def get_category_dir(category: str) -> Path:
     return d
 
 
-def resolve_safe_model_path(category: str, filename: str) -> Path:
-    """Resolve filename strictly inside the category's model directory."""
+def get_category_search_dirs(category: str) -> list[Path]:
+    """Return primary and any legacy/alias directories for listing/finding local models."""
+    cat = (category or "").strip().lower()
+    primary = get_category_dir(cat)
+    dirs = [primary]
+    if cat == "upscalers":
+        esrgan_dir = get_paths()["models"] / "ESRGAN"
+        if esrgan_dir.resolve() != primary.resolve():
+            dirs.append(esrgan_dir)
+    return dirs
+
+
+def resolve_safe_model_path(category: str, filename: str, *, search_aliases: bool = False) -> Path:
+    """Resolve filename strictly inside the category's model directory (and alias dirs if requested)."""
     if not filename or "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
         raise ValueError("Invalid model filename.")
     if filename.startswith("."):
@@ -106,6 +127,16 @@ def resolve_safe_model_path(category: str, filename: str) -> Path:
     target = (base_dir / filename).resolve()
     if target.parent != base_dir:
         raise ValueError("Path traversal rejected.")
+    if search_aliases and not target.exists():
+        for alias_dir in get_category_search_dirs(category)[1:]:
+            if not alias_dir.is_dir():
+                continue
+            alias_resolved = alias_dir.resolve()
+            cand = (alias_resolved / filename).resolve()
+            if cand.parent != alias_resolved:
+                raise ValueError("Path traversal rejected.")
+            if cand.exists() and cand.is_file():
+                return cand
     return target
 
 
@@ -157,7 +188,8 @@ def sanitize_model_filename(
     if ext in FORBIDDEN_EXTENSIONS:
         raise ValueError(f"Unsupported or unsafe model file extension: {ext}")
 
-    if ext not in ALLOWED_MODEL_EXTENSIONS:
+    allowed_exts = allowed_extensions_for(category)
+    if ext not in allowed_exts:
         if category == "embeddings" and ext == ".pt":
             ext = ".pt"
         else:
@@ -1643,16 +1675,25 @@ class ModelManager:
         counts: dict[str, int] = {c: 0 for c in VALID_CATEGORIES}
 
         for cat in VALID_CATEGORIES:
-            cat_dir = get_category_dir(cat)
-            if not cat_dir.exists():
-                continue
-            for p in sorted(cat_dir.iterdir(), key=lambda x: x.name.lower()):
-                if not p.is_file() or p.name.startswith("."):
+            cat_allowed = allowed_extensions_for(cat)
+            seen_names: set[str] = set()
+            found_files: list[Path] = []
+            for cat_dir in get_category_search_dirs(cat):
+                if not cat_dir.is_dir():
                     continue
-                if p.name.endswith(".plinth.json") or ".preview." in p.name.lower():
-                    continue
-                if p.suffix.lower() not in ALLOWED_MODEL_EXTENSIONS and p.suffix.lower() != ".ckpt":
-                    continue
+                for p in sorted(cat_dir.iterdir(), key=lambda x: x.name.lower()):
+                    if not p.is_file() or p.name.startswith("."):
+                        continue
+                    if p.name.endswith(".plinth.json") or ".preview." in p.name.lower():
+                        continue
+                    if p.suffix.lower() not in cat_allowed and p.suffix.lower() != ".ckpt":
+                        continue
+                    key = p.name.lower()
+                    if key in seen_names:
+                        continue
+                    seen_names.add(key)
+                    found_files.append(p)
+            for p in sorted(found_files, key=lambda x: x.name.lower()):
                 counts[cat] += 1
                 if cat not in cats:
                     continue
@@ -1714,7 +1755,7 @@ class ModelManager:
         }
 
     def get_preview_path(self, category: str, filename: str) -> Optional[Path]:
-        target = resolve_safe_model_path(category, filename)
+        target = resolve_safe_model_path(category, filename, search_aliases=True)
         if not target.exists():
             return None
         return _find_preview_for(target)
@@ -1731,7 +1772,7 @@ class ModelManager:
         base_model: Optional[str] = None,
         model_name: Optional[str] = None,
     ) -> dict[str, Any]:
-        target = resolve_safe_model_path(category, filename)
+        target = resolve_safe_model_path(category, filename, search_aliases=True)
         if not target.exists() or not target.is_file():
             raise FileNotFoundError(f"Model not found: {category}/{filename}")
 
@@ -1754,7 +1795,7 @@ class ModelManager:
         return sidecar
 
     def delete_local_model(self, category: str, filename: str) -> dict[str, Any]:
-        target = resolve_safe_model_path(category, filename)
+        target = resolve_safe_model_path(category, filename, search_aliases=True)
         if not target.exists() or not target.is_file():
             raise FileNotFoundError(f"Model not found: {category}/{filename}")
 
@@ -1790,7 +1831,7 @@ class ModelManager:
 
     def identify_local_model(self, category: str, filename: str) -> dict[str, Any]:
         """Compute SHA256 of a local model and look it up on CivitAI by-hash to populate its sidecar."""
-        target = resolve_safe_model_path(category, filename)
+        target = resolve_safe_model_path(category, filename, search_aliases=True)
         if not target.exists() or not target.is_file():
             raise FileNotFoundError(f"Model not found: {category}/{filename}")
 
@@ -1962,9 +2003,10 @@ class ChunkedUploadManager:
         ext = Path(raw).suffix.lower()
         if ext in FORBIDDEN_EXTENSIONS:
             raise ValueError(f"Unsupported or unsafe model file extension: {ext}")
-        if ext not in ALLOWED_MODEL_EXTENSIONS:
+        allowed_exts = allowed_extensions_for(cat)
+        if ext not in allowed_exts:
             raise ValueError(
-                "Only " + ", ".join(sorted(ALLOWED_MODEL_EXTENSIONS)) + " model files can be uploaded."
+                "Only " + ", ".join(sorted(allowed_exts)) + " model files can be uploaded."
             )
         safe_name = sanitize_model_filename(raw, category=cat)
         if safe_name.startswith("."):

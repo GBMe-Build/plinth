@@ -3341,7 +3341,22 @@ function renderGenGallery() {
     dlLink.download = item.filename || clientFallbackFilename(item.seed, item.isHires);
     dlLink.textContent = "Save PNG";
 
+    const upBtn = document.createElement("button");
+    upBtn.type = "button";
+    upBtn.className = "btn secondary sm";
+    upBtn.textContent = "Send to Upscale";
+    upBtn.onclick = () => {
+      if (window.PlinthUpscale && typeof window.PlinthUpscale.sendToUpscale === "function") {
+        window.PlinthUpscale.sendToUpscale({
+          url: item.dataUrl,
+          filename: item.filename || clientFallbackFilename(item.seed, item.isHires),
+          origin: "generate",
+        });
+      }
+    };
+
     actions.appendChild(hrBtn);
+    actions.appendChild(upBtn);
     actions.appendChild(seedBtn);
     actions.appendChild(dlLink);
 
@@ -4636,6 +4651,20 @@ function initLightboxAndPresets() {
     if (e.target === lb) closeLightbox();
   };
   $("lightboxPngInfoBtn").onclick = sendLightboxToPngInfo;
+  if ($("lightboxUpscaleBtn")) {
+    $("lightboxUpscaleBtn").onclick = () => {
+      const item = currentLightboxItem();
+      if (!item) return;
+      closeLightbox();
+      if (window.PlinthUpscale && typeof window.PlinthUpscale.sendToUpscale === "function") {
+        window.PlinthUpscale.sendToUpscale({
+          url: item.dataUrl,
+          filename: item.filename || (item.galleryItem && item.galleryItem.filename) || clientFallbackFilename(item.seed, false),
+          origin: item.source === "persistent-gallery" ? "gallery" : "generate",
+        });
+      }
+    };
+  }
   $("lightboxHiresBtn").onclick = applyLightboxHiresFix;
   document.addEventListener("keydown", (e) => {
     if (!state.lightbox) return;
@@ -4799,6 +4828,7 @@ window.PlinthGen = {
   applyHiresFixToGalleryItem,
   renderGenActiveLoras: renderActiveLoraChips,
   openLightbox: typeof openLightbox === "function" ? openLightbox : null,
+  inspectPngInfoFile: typeof inspectPngInfoFile === "function" ? inspectPngInfoFile : null,
 };
 
 
