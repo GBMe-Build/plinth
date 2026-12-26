@@ -230,6 +230,9 @@ body {
 
 /* Forms */
 .field { display: flex; flex-direction: column; gap: 5px; font-size: 13px; }
+.installed-upload-row .field {
+  flex-direction: row;
+}
 .field > span { font-weight: 600; color: var(--text); }
 .field.compact { gap: 4px; }
 
@@ -2447,6 +2450,9 @@ body.lightbox-open { overflow: hidden; }
     padding-right: 6px;
     scrollbar-gutter: stable;
   }
+  .gen-controls-col > * {
+    flex-shrink: 0;
+  }
   .gen-output-col {
     position: sticky;
     top: 84px;
@@ -2705,6 +2711,10 @@ body.lightbox-open { overflow: hidden; }
 @media (max-width: 640px) {
   .gen-sampling-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+.gen-sampling-4 .field > span {
+  white-space: nowrap;
+  font-size: 12px;
+}
 
 /* Trainer Step 1: 4 compact goal chips + inline Civitai key */
 .goal-grid.goal-chips-row {
@@ -2906,15 +2916,17 @@ a.btn:focus-visible {
   overflow: hidden;
 }
 .gen-accordion > summary.gen-accordion-head {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
   gap: 10px;
   padding: 12px 16px;
   cursor: pointer;
   list-style: none;
   user-select: none;
-  flex-wrap: wrap;
+}
+#upscaleAdvancedAccordion > summary.gen-accordion-head {
+  grid-template-columns: auto minmax(0, 1fr);
 }
 .gen-accordion > summary.gen-accordion-head::-webkit-details-marker {
   display: none;
@@ -2935,14 +2947,14 @@ a.btn:focus-visible {
   transform: rotate(180deg);
 }
 .gen-accordion-summary {
-  margin-left: auto;
+  min-width: 0;
+  margin-left: 0;
   text-align: right;
   font-size: 12px;
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 100%;
 }
 .gen-accordion-body {
   padding: 0 16px 14px;

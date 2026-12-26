@@ -475,6 +475,7 @@
           const pill = document.createElement("span");
           pill.className = "model-card-tag";
           pill.textContent = t;
+          pill.title = t == null ? "" : String(t);
           tagsRow.appendChild(pill);
         });
         body.appendChild(tagsRow);
