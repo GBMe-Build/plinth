@@ -17,6 +17,11 @@ from app.routes_merge import record_generate_active_state
 from app.services.eval_lab import DEFAULT_STRESS_PROMPTS, eval_lab_manager
 from app.services.forge_proxy import ForgeOfflineError, forge_request
 from app.services.gallery_store import gallery_store
+from app.services.generation_jobs import (
+    build_hires_fix_response,
+    build_txt2img_response,
+    generation_job_manager,
+)
 from app.services.gpu_coordinator import GpuBusyError, gpu_coordinator
 from app.services.native_engine import NATIVE_SAMPLERS, NATIVE_SCHEDULERS, native_engine
 from app.services.native_prompt import extract_loras_and_clean_prompt
@@ -155,81 +160,19 @@ async def api_native_txt2img(payload: dict[str, Any] = Body(...)) -> dict[str, A
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Plinth Native generation failed: {exc}") from exc
 
-    images = res.get("images") or []
-    all_seeds = res.get("all_seeds") or [res.get("seed", 0)]
-    infotexts = res.get("infotexts") or []
-    clean_prompt, merged_loras = extract_loras_and_clean_prompt(
-        payload.get("prompt", ""),
-        extra_loras=payload.get("loras") or [],
-    )
-    ckpt_name = Path(res.get("checkpoint_path") or ckpt or "").name
+    return build_txt2img_response(payload, res, ckpt=str(ckpt), vae=str(vae), mods=mods)
 
-    gallery_entries: list[dict[str, Any]] = []
-    for i, b64 in enumerate(images):
-        used_seed = int(all_seeds[i]) if i < len(all_seeds) else int(all_seeds[0])
-        params_text = infotexts[i] if i < len(infotexts) else ""
-        img_bytes = base64.b64decode(b64)
-        recipe = {
-            "checkpoint": ckpt_name,
-            "vae": Path(res["vae_path"]).name if res.get("vae_path") else (vae if str(vae).lower() not in ("automatic", "none") else ""),
-            "modules": [Path(m).name for m in (res.get("module_paths") or mods)],
-            "prompt": clean_prompt,
-            "negative_prompt": payload.get("negative_prompt", ""),
-            "loras": merged_loras,
-            "sampler_name": payload.get("sampler_name") or "Euler a",
-            "scheduler": payload.get("scheduler") or "Automatic",
-            "steps": int(payload.get("steps", 28)),
-            "cfg_scale": float(payload.get("cfg_scale", 6.5)),
-            "clip_skip": int(payload.get("clip_skip") or ov.get("CLIP_stop_at_last_layers") or 2),
-            "width": int(payload.get("width", 832)),
-            "height": int(payload.get("height", 1152)),
-            "seed": used_seed,
-            "enable_hr": bool(payload.get("enable_hr", False)),
-            "hr_scale": float(payload.get("hr_scale", 1.5)),
-            "hr_upscaler": payload.get("hr_upscaler") or "Latent",
-            "hr_second_pass_steps": int(payload.get("hr_second_pass_steps", 0)),
-            "denoising_strength": float(payload.get("denoising_strength", 0.35)),
-            "hr_cfg": float(payload.get("hr_cfg") or 0),
-            "enable_face_detailer": bool(payload.get("enable_face_detailer", False)),
-            "face_denoise": float(payload.get("face_denoise", 0.4)),
-            "face_steps": int(payload.get("face_steps", 16)),
-            "face_padding": int(payload.get("face_padding", 48)),
-            "face_max_faces": int(payload.get("face_max_faces", 3)),
-            "torch_compile": bool(payload.get("torch_compile", False)),
-        }
-        saved = gallery_store.save_item(
-            image_bytes=img_bytes,
-            recipe=recipe,
-            engine="native",
-            label="Hires Fix" if recipe["enable_hr"] else "Generated",
-            parameters_text=params_text,
-        )
-        gallery_entries.append(
-            {
-                "id": saved["id"],
-                "filename": saved["filename"],
-                "url": saved["url"],
-                "thumb_url": saved.get("thumb_url") or f"/api/gallery/thumb/{saved['filename']}",
-                "width": saved["width"],
-                "height": saved["height"],
-                "seed": used_seed,
-            }
-        )
 
-    parsed_info = {
-        "seed": all_seeds[0] if all_seeds else 0,
-        "all_seeds": all_seeds,
-        "infotexts": infotexts,
-        "engine": "native",
-        "notes": res.get("notes") or [],
-    }
-    return {
-        "images": images,
-        "info": json.dumps(parsed_info),
-        "parsed_info": parsed_info,
-        "gallery": gallery_entries,
-        "engine": "native",
-    }
+@router.post("/api/native/txt2img/jobs")
+def api_native_txt2img_job_start(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        return generation_job_manager.start_txt2img(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except GpuBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.post("/api/native/hires-fix")
@@ -255,74 +198,35 @@ async def api_native_hires_fix(body: dict[str, Any] = Body(...)) -> dict[str, An
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Plinth Native Hires Fix failed: {exc}") from exc
 
-    images = res.get("images") or []
-    used_seed = int(res.get("seed", body.get("seed", 0)))
-    infotexts = res.get("infotexts") or []
-    clean_prompt, merged_loras = extract_loras_and_clean_prompt(
-        body.get("prompt", ""),
-        extra_loras=body.get("loras") or [],
-    )
-    ckpt_name = Path(res.get("checkpoint_path") or body.get("checkpoint") or "").name
+    return build_hires_fix_response(body, res)
 
-    gallery_entries: list[dict[str, Any]] = []
-    for i, b64 in enumerate(images):
-        img_bytes = base64.b64decode(b64)
-        recipe = {
-            "checkpoint": ckpt_name,
-            "vae": Path(res["vae_path"]).name if res.get("vae_path") else "",
-            "modules": [Path(m).name for m in (res.get("module_paths") or [])],
-            "prompt": clean_prompt,
-            "negative_prompt": body.get("negative_prompt", ""),
-            "loras": merged_loras,
-            "sampler_name": body.get("sampler_name") or "Euler a",
-            "scheduler": body.get("scheduler") or "Automatic",
-            "steps": int(body.get("steps", 28)),
-            "cfg_scale": float(body.get("cfg_scale", 6.5)),
-            "clip_skip": int(body.get("clip_skip", 2)),
-            "width": int(res.get("target_width") or body.get("width", 832)),
-            "height": int(res.get("target_height") or body.get("height", 1152)),
-            "seed": used_seed,
-            "enable_hr": True,
-            "hr_scale": float(body.get("hr_scale", 1.5)),
-            "hr_upscaler": body.get("hr_upscaler") or "Latent",
-            "hr_second_pass_steps": int(body.get("hr_second_pass_steps", 0)),
-            "denoising_strength": float(body.get("denoising_strength", 0.35)),
-            "hr_cfg": float(body.get("hr_cfg") or 0),
-        }
-        saved = gallery_store.save_item(
-            image_bytes=img_bytes,
-            recipe=recipe,
-            engine="native",
-            label="Hires Fix",
-            parameters_text=infotexts[i] if i < len(infotexts) else "",
-        )
-        gallery_entries.append(
-            {
-                "id": saved["id"],
-                "filename": saved["filename"],
-                "url": saved["url"],
-                "width": saved["width"],
-                "height": saved["height"],
-                "seed": used_seed,
-            }
-        )
 
-    parsed_info = {
-        "seed": used_seed,
-        "all_seeds": [used_seed],
-        "infotexts": infotexts,
-        "engine": "native",
-        "notes": res.get("notes") or [],
-    }
-    return {
-        "images": images,
-        "info": json.dumps(parsed_info),
-        "parsed_info": parsed_info,
-        "gallery": gallery_entries,
-        "target_width": res.get("target_width"),
-        "target_height": res.get("target_height"),
-        "engine": "native",
-    }
+@router.post("/api/native/hires-fix/jobs")
+def api_native_hires_fix_job_start(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        return generation_job_manager.start_hires_fix(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except GpuBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/api/native/jobs/{job_id}")
+def api_native_job_get(job_id: str) -> dict[str, Any]:
+    job = generation_job_manager.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Generation job not found.")
+    return job
+
+
+@router.post("/api/native/jobs/{job_id}/cancel")
+def api_native_job_cancel(job_id: str) -> dict[str, Any]:
+    job = generation_job_manager.cancel_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Generation job not found.")
+    return job
 
 
 @router.get("/api/native/progress")

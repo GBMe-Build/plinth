@@ -617,14 +617,16 @@ def test_gallery_webp_thumbnail_generation_caching_api_and_cleanup(tmp_path: Pat
 
 
 def test_torch_compile_default_off_and_toggle_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
-    compile_calls: list[tuple[Any, str]] = []
+    compile_calls: list[tuple[Any, str, Any]] = []
+    dynamo_resets: list[bool] = []
 
-    def fake_compile(mod: Any, mode: str = "default") -> Any:
-        compile_calls.append((mod, mode))
+    def fake_compile(mod: Any, mode: str = "default", dynamic: Any = None) -> Any:
+        compile_calls.append((mod, mode, dynamic))
         return types.SimpleNamespace(is_compiled=True, wrapped=mod)
 
     fake_torch = _make_fake_cuda_torch(free_gb=32, total_gb=48)
     fake_torch.compile = fake_compile  # type: ignore[attr-defined]
+    fake_torch._dynamo = types.SimpleNamespace(reset=lambda: dynamo_resets.append(True))  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
 
     worker = NativeWorker(cancel_flag_path="")
@@ -638,15 +640,17 @@ def test_torch_compile_default_off_and_toggle_lifecycle(monkeypatch: pytest.Monk
     assert worker.pipe.unet is orig_unet
     assert compile_calls == []
 
-    # Opt-in True -> compiles with reduce-overhead and shares with img2img_pipe
+    # Opt-in True -> compiles pipe.unet with mode="default", dynamic=True (no CUDA graphs)
+    # and keeps img2img_pipe.unet eager so Hires Fix / Face Detailer shape changes never stall
     worker._sync_torch_compile(True)
     assert worker.unet_compiled is True
     assert getattr(worker.pipe.unet, "is_compiled", False) is True
-    assert worker.img2img_pipe.unet is worker.pipe.unet
-    assert len(compile_calls) == 1 and compile_calls[0][1] == "reduce-overhead"
+    assert worker.img2img_pipe.unet is orig_unet
+    assert len(compile_calls) == 1 and compile_calls[0][1] == "default" and compile_calls[0][2] is True
 
-    # Toggle off -> restores original eager UNet cleanly
+    # Toggle off -> restores original eager UNet and resets dynamo cache cleanly
     worker._sync_torch_compile(False)
     assert worker.unet_compiled is False
     assert worker.pipe.unet is orig_unet
     assert worker.img2img_pipe.unet is orig_unet
+    assert len(dynamo_resets) == 1

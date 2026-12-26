@@ -665,9 +665,14 @@
       fd.append("jpg_quality", String(upState.jpgQuality || 95));
 
       const res = await fetch("/api/upscale/jobs", { method: "POST", body: fd });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.job) {
-        throw new Error(data.detail || "Could not start upscale job.");
+      const ct = res.headers.get("content-type") || "";
+      const data = ct.includes("application/json") ? await res.json().catch(() => ({})) : await res.text();
+      if (!res.ok || !data || typeof data !== "object" || !data.job) {
+        const raw = (data && typeof data === "object" ? data.detail : String(data || ""));
+        const msg = typeof window.formatHttpErrorMessage === "function"
+          ? window.formatHttpErrorMessage(res.status, raw, "Could not start upscale job.")
+          : (raw || "Could not start upscale job.");
+        throw new Error(msg);
       }
       upState.activeJobId = data.job.job_id;
       pollActiveJob();
@@ -689,9 +694,14 @@
       if (upState.activeJobId !== jobId) return;
       try {
         const res = await fetch("/api/upscale/jobs/" + encodeURIComponent(jobId));
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.job) {
-          throw new Error(data.detail || "Lost connection to upscale job.");
+        const ct = res.headers.get("content-type") || "";
+        const data = ct.includes("application/json") ? await res.json().catch(() => ({})) : await res.text();
+        if (!res.ok || !data || typeof data !== "object" || !data.job) {
+          const raw = (data && typeof data === "object" ? data.detail : String(data || ""));
+          const msg = typeof window.formatHttpErrorMessage === "function"
+            ? window.formatHttpErrorMessage(res.status, raw, "Lost connection to upscale job.")
+            : (raw || "Lost connection to upscale job.");
+          throw new Error(msg);
         }
         const job = data.job;
         if (job.status === "running") {

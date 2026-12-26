@@ -29,9 +29,15 @@
 
   async function apiJson(url, opts = {}) {
     const res = await fetch(url, opts);
-    const data = await res.json().catch(() => ({}));
+    const contentType = res.headers.get("content-type") || "";
+    const isJson = contentType.includes("application/json");
+    const data = isJson ? await res.json().catch(() => ({})) : await res.text();
     if (!res.ok) {
-      throw new Error(data.detail || data.error || ("HTTP " + res.status));
+      const raw = (data && typeof data === "object" ? (data.detail || data.error || "") : String(data || ""));
+      const msg = typeof window.formatHttpErrorMessage === "function"
+        ? window.formatHttpErrorMessage(res.status, raw, "HTTP " + res.status)
+        : (raw || ("HTTP " + res.status));
+      throw new Error(msg);
     }
     return data;
   }
