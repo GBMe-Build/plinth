@@ -921,16 +921,34 @@ def _upscale_image(
     except Exception as exc:
         raise RuntimeError(f"Upscaler '{name}' failed: {exc}") from exc
     finally:
+        # Drop the per-tile closure first: it holds the only other reference to model_desc.
+        _run_tile = None  # type: ignore[assignment]
         try:
-            if model_desc is not None and hasattr(model_desc, "to"):
-                model_desc.to("cpu")
+            if model_desc is not None:
+                inner = getattr(model_desc, "model", None)
+                if inner is not None and hasattr(inner, "to"):
+                    try:
+                        inner.to("cpu")
+                    except Exception:
+                        pass
+                if hasattr(model_desc, "to"):
+                    model_desc.to("cpu")
         except Exception:
             pass
-        del model_desc
+        model_desc = None
+        gc.collect()
         gc.collect()
         if torch_mod is not None and torch_mod.cuda.is_available():
             try:
+                torch_mod.cuda.synchronize()
+            except Exception:
+                pass
+            try:
                 torch_mod.cuda.empty_cache()
+            except Exception:
+                pass
+            try:
+                torch_mod.cuda.ipc_collect()
             except Exception:
                 pass
 
@@ -1738,6 +1756,62 @@ class NativeWorker:
             "notes": list(self.lora_warnings),
         }
 
+    def _offload_pipeline_for_upscaler(self) -> bool:
+        """Move a resident SDXL/Pony pipeline to CPU so tiled spandrel upscaling gets the GPU alone.
+
+        Leaving the checkpoint on CUDA while spandrel runs forces CUDA unified-memory / host-RAM
+        spilling on tight pods, and allocator pressure grows across consecutive upscales.
+        Returns True when the pipeline was moved and must be restored afterwards.
+        """
+        if self.pipe is None:
+            return False
+        try:
+            import torch
+
+            if not torch.cuda.is_available():
+                return False
+        except Exception:
+            return False
+        try:
+            dev = getattr(self.pipe, "device", None)
+            dev_type = getattr(dev, "type", None) or str(dev or "")
+            if str(dev_type).startswith("cpu"):
+                return False
+        except Exception:
+            pass
+        moved = False
+        try:
+            self.pipe.to("cpu")
+            moved = True
+        except Exception:
+            moved = False
+        if self.img2img_pipe is not None and self.img2img_pipe is not self.pipe:
+            try:
+                self.img2img_pipe.to("cpu")
+            except Exception:
+                pass
+        if moved:
+            self._release_cuda_memory(full=True)
+        return moved
+
+    def _restore_pipeline_after_upscaler(self, was_offloaded: bool) -> None:
+        """Move a pipeline offloaded for spandrel back onto CUDA (Generate expects it resident)."""
+        if not was_offloaded or self.pipe is None:
+            return
+        try:
+            import torch
+
+            if not torch.cuda.is_available():
+                return
+            self.pipe.to("cuda")
+            if self.img2img_pipe is not None and self.img2img_pipe is not self.pipe:
+                try:
+                    self.img2img_pipe.to("cuda")
+                except Exception:
+                    pass
+        except Exception as exc:
+            print(f"[native_worker] Could not restore pipeline to CUDA after upscale: {exc}", file=sys.stderr)
+
     def handle_upscale(self, req: dict[str, Any]) -> dict[str, Any]:
         """Standalone Topaz-style tiled upscaling with optional tiled SDXL/Pony fine-detail pass."""
         self._clear_cancel()
@@ -1785,7 +1859,10 @@ class NativeWorker:
         out_img: Any = None
         used_detail = False
         detail_warning = ""
+        pipeline_offloaded = False
         try:
+            # Give spandrel the GPU alone; a resident Generate checkpoint is restored afterwards.
+            pipeline_offloaded = self._offload_pipeline_for_upscaler()
             up_span = 52.0 if detail_strength > 0 else 88.0
 
             def _up_progress(cur: int, tot: int) -> None:
@@ -1820,6 +1897,10 @@ class NativeWorker:
             if detail_strength > 0.0:
                 import math
                 import torch
+
+                # The detail pass needs the checkpoint on the GPU again.
+                self._restore_pipeline_after_upscaler(pipeline_offloaded)
+                pipeline_offloaded = False
 
                 ckpt_to_load = detail_ckpt or self.loaded_checkpoint or ""
                 if not ckpt_to_load:
@@ -2004,6 +2085,7 @@ class NativeWorker:
             src_img = None
             up_img = None
             out_img = None
+            self._restore_pipeline_after_upscaler(pipeline_offloaded)
             self._restore_vae_dtype()
             self._release_cuda_memory(full=True)
 

@@ -777,13 +777,21 @@
   }
 
   async function upscaleResultAgain() {
+    // Re-run the ORIGINAL source photo, never the already-upscaled result. Feeding the
+    // result back in multiplies the pixel count by scale^2 on every click (4x -> 16x area),
+    // which made each successive upscale progressively slower.
     const job = upState.lastResult;
-    if (!job || !job.result_url) return;
+    if (!job) return;
+    const url = job.source_url || "";
+    if (!url) {
+      toast("Original photo is no longer available. Upload it again to upscale.");
+      return;
+    }
     await sendToUpscale({
-      url: job.result_url,
-      filename: job.download_filename || "upscaled.png",
+      url,
+      filename: job.original_filename || "photo.png",
       origin: "",
-      sourcePath: job.result_url,
+      sourcePath: url,
     });
   }
 
