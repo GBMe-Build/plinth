@@ -578,3 +578,38 @@ def test_auto_detail_checkpoint_errors_when_no_checkpoint_loaded(
     assert "Pony/anime" in _detect_detail_checkpoint_warning("/workspace/models/checkpoints/ponyDiffusionV6XL.safetensors")
     assert "Pony/anime" in _detect_detail_checkpoint_warning("/workspace/models/checkpoints/illustriousXL_v10.safetensors")
     assert _detect_detail_checkpoint_warning("/workspace/models/checkpoints/RealTastic_Pro_V2.safetensors") == ""
+
+
+def test_spandrel_upscaler_runtime_deps_are_declared_and_installed_on_runpod() -> None:
+    """spandrel is installed with --no-deps into native_extras, so einops (imported while spandrel
+    registers DAT/DAT2, HAT, CRAFT, ...) must be declared and ensured by the RunPod startup script."""
+    root = Path(__file__).resolve().parents[1]
+    req_lines = [
+        line.split("#", 1)[0].strip().lower()
+        for line in (root / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(line.startswith("einops") for line in req_lines), "einops missing from requirements.txt"
+
+    start = (root / "runpod" / "start.sh").read_text(encoding="utf-8")
+    assert "MISSING_SPANDREL_DEPS" in start
+    for mod in ("einops", "torchvision", "typing_extensions"):
+        assert f'("{mod}", "{mod}")' in start, f"{mod} not checked by runpod/start.sh"
+    assert "--target /workspace/plinth/native_extras $MISSING_SPANDREL_DEPS" in start
+
+
+def test_spandrel_architectures_import_when_available() -> None:
+    """When spandrel + torch are installed (GPU runtime), the curated upscaler architectures import."""
+    pytest.importorskip("torch")
+    pytest.importorskip("spandrel")
+    import importlib
+
+    for mod in (
+        "spandrel.architectures.DAT",
+        "spandrel.architectures.HAT",
+        "spandrel.architectures.PLKSR",
+        "spandrel.architectures.ESRGAN",
+    ):
+        importlib.import_module(mod)
+    import spandrel
+
+    assert hasattr(spandrel, "ModelLoader")
