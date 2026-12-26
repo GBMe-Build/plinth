@@ -27,6 +27,8 @@
     downloadPollTimer: null,
     lastCompletedIds: new Set(),
     downloadsBaselined: false,
+    downloadJobs: [],
+    recommendedUpscalers: [],
   };
 
   function toast(msg) {
@@ -124,13 +126,15 @@
       btn.setAttribute("aria-selected", active ? "true" : "false");
     });
     const browsePanel = $("models-panel-browse");
+    const hfPanel = $("models-panel-huggingface");
     const installedPanel = $("models-panel-installed");
     if (browsePanel) browsePanel.classList.toggle("active", tab === "browse");
+    if (hfPanel) hfPanel.classList.toggle("active", tab === "huggingface");
     if (installedPanel) installedPanel.classList.toggle("active", tab === "installed");
 
     if (tab === "installed") {
       loadInstalledModels();
-    } else if (!modelsState.hasLoadedBrowse) {
+    } else if (tab === "browse" && !modelsState.hasLoadedBrowse) {
       runCivitaiSearch(false);
     }
   }
@@ -594,8 +598,12 @@
       const data = await mApi("/api/models/downloads");
       const jobs = Array.isArray(data.jobs) ? data.jobs : [];
       const activeCount = Number(data.active_count) || 0;
+      modelsState.downloadJobs = jobs;
       renderDownloadsBar(jobs, activeCount);
       updateDownloadTopbarPill(jobs, activeCount);
+      if (modelsState.activeSubTab === "installed" && modelsState.installedCategory === "upscalers") {
+        renderRecommendedUpscalers();
+      }
 
       // Detect newly completed downloads -> refresh local library & notify
       let anyNewComplete = false;
@@ -621,6 +629,12 @@
             Promise.resolve(window.refreshMergeModels()).catch(() => {});
           } catch {}
         }
+        if (window.PlinthUpscale && typeof window.PlinthUpscale.refreshUpscalers === "function") {
+          try {
+            Promise.resolve(window.PlinthUpscale.refreshUpscalers()).catch(() => {});
+          } catch {}
+        }
+        loadRecommendedUpscalers();
       }
       modelsState.downloadsBaselined = true;
       return activeCount;
@@ -786,6 +800,233 @@
   }
 
   /* ----------------------------------------------------------------------
+     HUGGING FACE DIRECT DOWNLOAD & RECOMMENDED UPSCALERS
+     ---------------------------------------------------------------------- */
+  async function startHuggingFaceFormDownload(e) {
+    if (e) e.preventDefault();
+    const urlInput = $("hfUrlInput");
+    const repoInput = $("hfRepoInput");
+    const fileInput = $("hfFilenameInput");
+    const revInput = $("hfRevisionInput");
+    const catSel = $("hfCategorySelect");
+    const saveInput = $("hfSaveNameInput");
+    const tokenInput = $("hfTokenInput");
+    const btn = $("hfDownloadBtn");
+    const statusEl = $("hfFormStatus");
+
+    const url = urlInput ? urlInput.value.trim() : "";
+    const repo_id = repoInput ? repoInput.value.trim() : "";
+    const filename = fileInput ? fileInput.value.trim() : "";
+    const revision = (revInput ? revInput.value.trim() : "") || "main";
+    const category = (catSel ? catSel.value : "checkpoints") || "checkpoints";
+    const save_filename = saveInput ? saveInput.value.trim() : "";
+    const hf_token = tokenInput ? tokenInput.value.trim() : "";
+
+    if (!url && (!repo_id || !filename)) {
+      if (statusEl) statusEl.textContent = "Paste a Hugging Face file URL, or enter both Repo ID and File Path.";
+      return;
+    }
+
+    if (btn) btn.disabled = true;
+    if (statusEl) statusEl.textContent = "Starting download…";
+    try {
+      const payload = {
+        url: url || null,
+        repo_id: repo_id || null,
+        filename: filename || null,
+        revision,
+        category,
+        save_filename: save_filename || null,
+        hf_token: hf_token || null,
+      };
+      const job = await mApi("/api/models/huggingface/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (tokenInput) tokenInput.value = "";
+      if (statusEl) statusEl.textContent = "Queued " + (job.filename || "model") + " → " + category + ".";
+      toast("Started downloading " + (job.filename || "model") + " from Hugging Face → " + category);
+      await pollDownloads();
+      startDownloadWatch();
+    } catch (err) {
+      if (statusEl) statusEl.textContent = err.message || "Could not start download.";
+      toast("Hugging Face download failed: " + err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function findActiveJobForUpscaler(item) {
+    const jobs = modelsState.downloadJobs || [];
+    const targetUrl = (item.download_url || "").toLowerCase();
+    const targetFile = (item.filename || "").toLowerCase();
+    return jobs.find((j) => {
+      if (!["queued", "downloading", "verifying"].includes(j.status)) return false;
+      const ju = (j.download_url || "").toLowerCase();
+      const jf = (j.filename || "").toLowerCase();
+      return (targetUrl && ju === targetUrl) || (targetFile && jf === targetFile && j.category === "upscalers");
+    });
+  }
+
+  async function startRecommendedUpscalerDownload(item, btnEl) {
+    if (!item || !item.download_url) return;
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = "Starting…";
+    }
+    try {
+      await mApi("/api/models/huggingface/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: item.download_url,
+          category: "upscalers",
+          save_filename: item.filename,
+          model_name: item.name,
+          expected_size_bytes: item.size_bytes || 0,
+        }),
+      });
+      toast("Downloading " + item.name + " → models/upscalers/");
+      await pollDownloads();
+      startDownloadWatch();
+    } catch (err) {
+      toast("Could not download " + item.name + ": " + err.message);
+      renderRecommendedUpscalers();
+    }
+  }
+
+  async function loadRecommendedUpscalers() {
+    try {
+      const data = await mApi("/api/models/upscalers/recommended");
+      modelsState.recommendedUpscalers = Array.isArray(data.items) ? data.items : [];
+      renderRecommendedUpscalers();
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  function renderRecommendedUpscalers() {
+    const wrap = $("recommendedUpscalersSection");
+    if (!wrap) return;
+    const show = modelsState.installedCategory === "upscalers";
+    wrap.classList.toggle("hidden", !show);
+    if (!show) return;
+
+    const items = modelsState.recommendedUpscalers || [];
+    wrap.innerHTML = "";
+
+    const head = document.createElement("div");
+    head.className = "recommended-upscalers-head";
+    const titleWrap = document.createElement("div");
+    const h = document.createElement("h3");
+    h.className = "card-title";
+    h.style.margin = "0";
+    h.textContent = "Recommended Photo Upscalers";
+    const sub = document.createElement("p");
+    sub.className = "muted small";
+    sub.style.margin = "2px 0 0";
+    sub.textContent = "One-click downloads from Hugging Face into models/upscalers/.";
+    titleWrap.appendChild(h);
+    titleWrap.appendChild(sub);
+
+    const hfBtn = document.createElement("button");
+    hfBtn.type = "button";
+    hfBtn.className = "btn ghost sm";
+    hfBtn.textContent = "Download custom HF URL →";
+    hfBtn.onclick = () => {
+      const catSel = $("hfCategorySelect");
+      if (catSel) catSel.value = "upscalers";
+      setModelsSubTab("huggingface");
+    };
+
+    head.appendChild(titleWrap);
+    head.appendChild(hfBtn);
+    wrap.appendChild(head);
+
+    if (!items.length) {
+      const loading = document.createElement("div");
+      loading.className = "muted small";
+      loading.textContent = "Loading recommended upscalers…";
+      wrap.appendChild(loading);
+      return;
+    }
+
+    const grid = document.createElement("div");
+    grid.className = "recommended-upscalers-grid";
+
+    items.forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "recommended-upscaler-row";
+
+      const info = document.createElement("div");
+      info.className = "recommended-upscaler-info";
+
+      const nameRow = document.createElement("div");
+      nameRow.className = "recommended-upscaler-title";
+      const strong = document.createElement("strong");
+      strong.textContent = item.name;
+      nameRow.appendChild(strong);
+      if (item.architecture) {
+        const arch = document.createElement("span");
+        arch.className = "badge slate";
+        arch.textContent = item.architecture;
+        nameRow.appendChild(arch);
+      }
+      if (item.size_bytes) {
+        const sz = document.createElement("span");
+        sz.className = "muted small";
+        sz.textContent = formatBytes(item.size_bytes);
+        nameRow.appendChild(sz);
+      }
+
+      const desc = document.createElement("div");
+      desc.className = "muted small";
+      desc.textContent = item.description || item.filename;
+
+      info.appendChild(nameRow);
+      info.appendChild(desc);
+
+      const actionWrap = document.createElement("div");
+      actionWrap.className = "recommended-upscaler-action";
+
+      const activeJob = findActiveJobForUpscaler(item);
+      if (item.installed) {
+        const doneBadge = document.createElement("span");
+        doneBadge.className = "badge emerald";
+        doneBadge.textContent = "Installed ✓";
+        actionWrap.appendChild(doneBadge);
+      } else if (activeJob) {
+        const pct = Math.round(Number(activeJob.percent) || 0);
+        const progBtn = document.createElement("button");
+        progBtn.type = "button";
+        progBtn.className = "btn secondary sm";
+        progBtn.disabled = true;
+        progBtn.textContent =
+          activeJob.status === "verifying"
+            ? "Verifying…"
+            : pct > 0
+              ? "Downloading… " + pct + "%"
+              : "Downloading…";
+        actionWrap.appendChild(progBtn);
+      } else {
+        const dlBtn = document.createElement("button");
+        dlBtn.type = "button";
+        dlBtn.className = "btn primary sm";
+        dlBtn.textContent = "Download";
+        dlBtn.onclick = () => startRecommendedUpscalerDownload(item, dlBtn);
+        actionWrap.appendChild(dlBtn);
+      }
+
+      row.appendChild(info);
+      row.appendChild(actionWrap);
+      grid.appendChild(row);
+    });
+
+    wrap.appendChild(grid);
+  }
+
+  /* ----------------------------------------------------------------------
      INSTALLED MODELS LIBRARY
      ---------------------------------------------------------------------- */
   async function loadInstalledModels() {
@@ -799,6 +1040,11 @@
       const badge = $("modelsInstalledTotalBadge");
       if (badge) badge.textContent = String(data.total || 0);
       updateCategoryPillCounts(data.total || 0, data.counts || {});
+      if (modelsState.installedCategory === "upscalers") {
+        loadRecommendedUpscalers();
+      } else {
+        renderRecommendedUpscalers();
+      }
       renderInstalledGrid();
     } catch (err) {
       toast("Could not load installed models: " + err.message);
@@ -840,20 +1086,7 @@
 
       if (modelsState.installedCategory === "upscalers") {
         heading.textContent = "No upscalers installed yet";
-        desc.textContent = "Recommended photo upscalers (.pth or .safetensors):";
-        const recList = document.createElement("ul");
-        recList.className = "upscale-recommended-list";
-        [
-          "4x-UltraSharp",
-          "4x-NMKD-Superscale / 4x-NMKD-Siax",
-          "RealESRGAN_x4plus",
-          "4x-RealWebPhoto",
-          "SwinIR / HAT",
-        ].forEach((name) => {
-          const li = document.createElement("li");
-          li.textContent = name;
-          recList.appendChild(li);
-        });
+        desc.textContent = "Click Download on any recommended upscaler above, paste a Hugging Face link, or upload a local .pth / .safetensors file.";
         const uploadBtn = document.createElement("button");
         uploadBtn.type = "button";
         uploadBtn.className = "btn primary sm";
@@ -867,16 +1100,25 @@
           const inp = $("modelUploadInput");
           if (inp) inp.click();
         };
+        const hfBtn = document.createElement("button");
+        hfBtn.type = "button";
+        hfBtn.className = "btn secondary sm";
+        hfBtn.textContent = "Hugging Face URL";
+        hfBtn.onclick = () => {
+          const catSel = $("hfCategorySelect");
+          if (catSel) catSel.value = "upscalers";
+          setModelsSubTab("huggingface");
+        };
         const browseBtn = document.createElement("button");
         browseBtn.type = "button";
-        browseBtn.className = "btn secondary sm";
+        browseBtn.className = "btn ghost sm";
         browseBtn.textContent = "Browse CivitAI";
         browseBtn.onclick = () => setModelsSubTab("browse");
         actions.appendChild(uploadBtn);
+        actions.appendChild(hfBtn);
         actions.appendChild(browseBtn);
         empty.appendChild(heading);
         empty.appendChild(desc);
-        empty.appendChild(recList);
         empty.appendChild(actions);
       } else {
         heading.textContent = "No installed models match this view";
@@ -1272,6 +1514,9 @@
       toast("Uploaded " + done.filename + " → " + done.category + " (" + formatBytes(done.size_bytes) + ")");
       await loadInstalledModels();
       if (typeof window.refreshLocalModels === "function") window.refreshLocalModels();
+      if (window.PlinthUpscale && typeof window.PlinthUpscale.refreshUpscalers === "function") {
+        Promise.resolve(window.PlinthUpscale.refreshUpscalers()).catch(() => {});
+      }
       setTimeout(() => setUploadProgress("", 0, false), 2500);
     } catch (err) {
       await cancelServerUpload(uploadState.uploadId);
@@ -1394,6 +1639,11 @@
         e.preventDefault();
         runCivitaiSearch(false);
       };
+    }
+
+    const hfForm = $("hfDownloadForm");
+    if (hfForm) {
+      hfForm.onsubmit = startHuggingFaceFormDownload;
     }
 
     ["civitaiTypeFilter", "civitaiBaseFilter", "civitaiSortFilter", "civitaiNsfwToggle"].forEach((id) => {
