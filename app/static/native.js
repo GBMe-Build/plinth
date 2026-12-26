@@ -175,6 +175,9 @@
           upSel.value = prevU;
         }
       }
+      if (window.PlinthUpscale && typeof window.PlinthUpscale.refreshUpscalers === "function") {
+        window.PlinthUpscale.refreshUpscalers(data);
+      }
 
       const sampSel = $("genSamplerSelect");
       if (sampSel && Array.isArray(data.samplers) && data.samplers.length) {
@@ -270,7 +273,7 @@
         btn.setAttribute("aria-pressed", active ? "true" : "false");
       });
     }
-    ["single", "grid", "stress", "gallery"].forEach((name) => {
+    ["single", "grid", "stress", "gallery", "upscale"].forEach((name) => {
       const panel = $("genSubView-" + name);
       if (panel) panel.classList.toggle("hidden", name !== viewName);
     });
@@ -289,6 +292,10 @@
         loadEvalLoraOptions();
         if (viewName === "stress" && !nativeState.stressDefaultsLoaded) {
           loadStressDefaults();
+        }
+      } else if (viewName === "upscale") {
+        if (window.PlinthUpscale && typeof window.PlinthUpscale.refreshUpscalers === "function") {
+          window.PlinthUpscale.refreshUpscalers();
         }
       }
     }
@@ -400,6 +407,21 @@
         }
       };
 
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.className = "btn secondary sm";
+      upBtn.textContent = "Send to Upscale";
+      upBtn.onclick = () => {
+        if (window.PlinthUpscale && typeof window.PlinthUpscale.sendToUpscale === "function") {
+          window.PlinthUpscale.sendToUpscale({
+            url: item.url,
+            sourcePath: item.url,
+            filename: item.filename || "gallery_photo.png",
+            origin: "gallery",
+          });
+        }
+      };
+
       const dl = document.createElement("a");
       dl.className = "btn ghost sm";
       dl.href = item.url + "?download=1";
@@ -420,7 +442,7 @@
         }
       };
 
-      actions.append(reuseBtn, dl, delBtn);
+      actions.append(reuseBtn, upBtn, dl, delBtn);
       body.append(meta, promptPrev, actions);
       card.append(imgWrap, body);
       grid.appendChild(card);

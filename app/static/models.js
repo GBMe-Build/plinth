@@ -90,6 +90,32 @@
   /* ----------------------------------------------------------------------
      SUB-TAB NAVIGATION
      ---------------------------------------------------------------------- */
+  function syncUploadAcceptForCategory() {
+    const catSel = $("modelUploadCategory");
+    const inp = $("modelUploadInput");
+    if (!catSel || !inp) return;
+    inp.accept = catSel.value === "upscalers" ? ".safetensors,.pth,.pt" : ".safetensors,.pt,.bin";
+  }
+
+  window.openModelsCategory = function (category) {
+    if (typeof window.setWorkspaceMode === "function") window.setWorkspaceMode("models");
+    setModelsSubTab("installed");
+    const cat = String(category || "");
+    modelsState.installedCategory = cat;
+    const pills = $("installedCategoryPills");
+    if (pills) {
+      pills.querySelectorAll(".chip").forEach((b) => {
+        b.classList.toggle("active", (b.dataset.cat || "") === cat);
+      });
+    }
+    const catSel = $("modelUploadCategory");
+    if (catSel && cat && Array.from(catSel.options).some((o) => o.value === cat)) {
+      catSel.value = cat;
+      syncUploadAcceptForCategory();
+    }
+    loadInstalledModels();
+  };
+
   function setModelsSubTab(tab) {
     modelsState.activeSubTab = tab;
     document.querySelectorAll(".models-subtab-btn").forEach((btn) => {
@@ -789,6 +815,7 @@
       vae: "VAEs",
       text_encoder: "Text Encoders",
       embeddings: "Embeddings",
+      upscalers: "Upscalers",
     };
     wrap.querySelectorAll(".chip").forEach((btn) => {
       const cat = btn.dataset.cat || "";
@@ -807,29 +834,72 @@
       empty.className = "card empty-state-actionable";
       empty.style.gridColumn = "1 / -1";
       const heading = document.createElement("h3");
-      heading.textContent = "No installed models match this view";
       const desc = document.createElement("p");
-      desc.textContent = "Download checkpoints, LoRAs, or VAEs directly from CivitAI, or upload a local .safetensors file from your computer.";
       const actions = document.createElement("div");
       actions.className = "empty-state-actions";
-      const browseBtn = document.createElement("button");
-      browseBtn.type = "button";
-      browseBtn.className = "btn primary sm";
-      browseBtn.textContent = "Browse CivitAI";
-      browseBtn.onclick = () => setModelsSubTab("browse");
-      const uploadBtn = document.createElement("button");
-      uploadBtn.type = "button";
-      uploadBtn.className = "btn secondary sm";
-      uploadBtn.textContent = "Upload Model…";
-      uploadBtn.onclick = () => {
-        const inp = $("modelUploadInput");
-        if (inp) inp.click();
-      };
-      actions.appendChild(browseBtn);
-      actions.appendChild(uploadBtn);
-      empty.appendChild(heading);
-      empty.appendChild(desc);
-      empty.appendChild(actions);
+
+      if (modelsState.installedCategory === "upscalers") {
+        heading.textContent = "No upscalers installed yet";
+        desc.textContent = "Recommended photo upscalers (.pth or .safetensors):";
+        const recList = document.createElement("ul");
+        recList.className = "upscale-recommended-list";
+        [
+          "4x-UltraSharp",
+          "4x-NMKD-Superscale / 4x-NMKD-Siax",
+          "RealESRGAN_x4plus",
+          "4x-RealWebPhoto",
+          "SwinIR / HAT",
+        ].forEach((name) => {
+          const li = document.createElement("li");
+          li.textContent = name;
+          recList.appendChild(li);
+        });
+        const uploadBtn = document.createElement("button");
+        uploadBtn.type = "button";
+        uploadBtn.className = "btn primary sm";
+        uploadBtn.textContent = "Upload Upscaler…";
+        uploadBtn.onclick = () => {
+          const catSel = $("modelUploadCategory");
+          if (catSel) {
+            catSel.value = "upscalers";
+            syncUploadAcceptForCategory();
+          }
+          const inp = $("modelUploadInput");
+          if (inp) inp.click();
+        };
+        const browseBtn = document.createElement("button");
+        browseBtn.type = "button";
+        browseBtn.className = "btn secondary sm";
+        browseBtn.textContent = "Browse CivitAI";
+        browseBtn.onclick = () => setModelsSubTab("browse");
+        actions.appendChild(uploadBtn);
+        actions.appendChild(browseBtn);
+        empty.appendChild(heading);
+        empty.appendChild(desc);
+        empty.appendChild(recList);
+        empty.appendChild(actions);
+      } else {
+        heading.textContent = "No installed models match this view";
+        desc.textContent = "Download checkpoints, LoRAs, or VAEs directly from CivitAI, or upload a local .safetensors file from your computer.";
+        const browseBtn = document.createElement("button");
+        browseBtn.type = "button";
+        browseBtn.className = "btn primary sm";
+        browseBtn.textContent = "Browse CivitAI";
+        browseBtn.onclick = () => setModelsSubTab("browse");
+        const uploadBtn = document.createElement("button");
+        uploadBtn.type = "button";
+        uploadBtn.className = "btn secondary sm";
+        uploadBtn.textContent = "Upload Model…";
+        uploadBtn.onclick = () => {
+          const inp = $("modelUploadInput");
+          if (inp) inp.click();
+        };
+        actions.appendChild(browseBtn);
+        actions.appendChild(uploadBtn);
+        empty.appendChild(heading);
+        empty.appendChild(desc);
+        empty.appendChild(actions);
+      }
       grid.appendChild(empty);
       return;
     }
@@ -914,7 +984,27 @@
       const actions = document.createElement("div");
       actions.className = "model-card-actions";
 
-      if (["checkpoints", "loras", "vae", "text_encoder"].includes(item.category)) {
+      if (item.category === "upscalers") {
+        const useUpBtn = document.createElement("button");
+        useUpBtn.type = "button";
+        useUpBtn.className = "btn primary sm";
+        useUpBtn.textContent = "Use in Upscale";
+        useUpBtn.onclick = async () => {
+          if (typeof window.setWorkspaceMode === "function") window.setWorkspaceMode("generate");
+          if (window.PlinthNative && typeof window.PlinthNative.switchGenSubView === "function") {
+            window.PlinthNative.switchGenSubView("upscale");
+          }
+          if (window.PlinthUpscale) {
+            if (typeof window.PlinthUpscale.refreshUpscalers === "function") {
+              await window.PlinthUpscale.refreshUpscalers();
+            }
+            if (typeof window.PlinthUpscale.selectUpscaler === "function") {
+              window.PlinthUpscale.selectUpscaler(item.filename || item.name);
+            }
+          }
+        };
+        actions.appendChild(useUpBtn);
+      } else if (["checkpoints", "loras", "vae", "text_encoder"].includes(item.category)) {
         const useBtn = document.createElement("button");
         useBtn.type = "button";
         useBtn.className = "btn primary sm";
@@ -1346,6 +1436,10 @@
     }
 
     if ($("installedRefreshBtn")) $("installedRefreshBtn").onclick = () => loadInstalledModels();
+    if ($("modelUploadCategory")) {
+      $("modelUploadCategory").onchange = syncUploadAcceptForCategory;
+      syncUploadAcceptForCategory();
+    }
     if ($("modelUploadBtn")) $("modelUploadBtn").onclick = () => $("modelUploadInput") && $("modelUploadInput").click();
     if ($("modelUploadInput")) {
       $("modelUploadInput").onchange = (e) => {
