@@ -728,7 +728,7 @@ class ModelManager:
             tok = self._hf_tokens.get(job_id, "")
         if tok:
             return tok
-        return (os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN") or "").strip()
+        return (session_secrets.get_hf_token() or "").strip()
 
     def _auth_headers_for_url(self, job_id: str, url: str) -> dict[str, str]:
         """Build request headers, attaching host-scoped auth tokens only to their own hosts."""

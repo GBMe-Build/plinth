@@ -16,6 +16,10 @@ from app.services.civitai_browser import (
     fetch_and_cache_thumbnail,
     parse_civitai_lookup,
 )
+from app.services.hf_browser import (
+    HuggingFaceApiError,
+    hf_browser,
+)
 from app.services.model_manager import (
     VALID_CATEGORIES,
     UploadConflictError,
@@ -147,6 +151,44 @@ def api_civitai_thumb(url: str = Query(..., min_length=8)) -> FileResponse:
         raise HTTPException(status_code=404, detail="Preview thumbnail unavailable.")
     media_type, _ = mimetypes.guess_type(str(cached))
     return FileResponse(path=str(cached), media_type=media_type or "image/jpeg")
+
+
+# ----------------------------------------------------------------------
+# HUGGING FACE BROWSE & DETAIL
+# ----------------------------------------------------------------------
+
+
+@router.get("/api/huggingface/search")
+def api_huggingface_search(
+    query: str = "",
+    type: str = "",
+    base: str = "",
+    sort: str = "downloads",
+    limit: int = 20,
+    cursor: Optional[str] = None,
+) -> dict[str, Any]:
+    try:
+        return hf_browser.search_models(
+            query=query,
+            model_type=type,
+            base=base,
+            sort=sort,
+            limit=limit,
+            cursor=cursor,
+        )
+    except HuggingFaceApiError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@router.get("/api/huggingface/models/{repo_id:path}")
+def api_huggingface_model_detail(
+    repo_id: str,
+    revision: str = Query("main"),
+) -> dict[str, Any]:
+    try:
+        return hf_browser.get_model_detail(repo_id, revision=revision)
+    except HuggingFaceApiError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
 # ----------------------------------------------------------------------

@@ -28,7 +28,15 @@
     lastCompletedIds: new Set(),
     downloadsBaselined: false,
     downloadJobs: [],
+    downloadsExpanded: false,
     recommendedUpscalers: [],
+    hfItems: [],
+    hfNextCursor: null,
+    hfSearching: false,
+    hasLoadedHfBrowse: false,
+    hfTokenConfigured: false,
+    hfTokenSource: "none",
+    hfDetail: null,
   };
 
   function toast(msg) {
@@ -136,6 +144,11 @@
       loadInstalledModels();
     } else if (tab === "browse" && !modelsState.hasLoadedBrowse) {
       runCivitaiSearch(false);
+    } else if (tab === "huggingface") {
+      refreshHfTokenStatus();
+      if (!modelsState.hasLoadedHfBrowse) {
+        runHfSearch(false);
+      }
     }
   }
 
@@ -196,6 +209,522 @@
           toast("Failed to clear API key: " + err.message);
         }
       };
+    }
+  }
+
+
+  /* ----------------------------------------------------------------------
+     SESSION HUGGING FACE TOKEN POPOVER
+     ---------------------------------------------------------------------- */
+  function updateHfTokenBadge(configured, source) {
+    modelsState.hfTokenConfigured = Boolean(configured);
+    modelsState.hfTokenSource = source || (configured ? "session" : "none");
+    const badge = $("hfTokenStatus");
+    if (badge) {
+      if (modelsState.hfTokenConfigured) {
+        badge.textContent = modelsState.hfTokenSource === "env" ? "Env Token" : "Active in RAM";
+        badge.className = "badge emerald";
+      } else {
+        badge.textContent = "Public Mode";
+        badge.className = "badge slate";
+      }
+    }
+    // If HF detail modal is open, refresh gated warning / download button state
+    if (modelsState.hfDetail && $("hfDetailModal") && !$("hfDetailModal").classList.contains("hidden")) {
+      updateHfDetailGatedState(modelsState.hfDetail);
+    }
+  }
+
+  async function refreshHfTokenStatus() {
+    try {
+      const data = await mApi("/api/session/hf-token");
+      updateHfTokenBadge(Boolean(data.configured), data.source || "none");
+    } catch {
+      // ignore transient errors
+    }
+  }
+
+  function wireHfTokenPopover() {
+    const btn = $("hfTokenBtn");
+    const pop = $("hfTokenPopover");
+    const input = $("hfTokenInput");
+    const saveBtn = $("hfTokenSaveBtn");
+    const clearBtn = $("hfTokenClearBtn");
+    const closeBtn = $("hfTokenCloseBtn");
+    if (!btn || !pop) return;
+
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      pop.classList.toggle("hidden");
+      if (!pop.classList.contains("hidden") && input) input.focus();
+    };
+    if (closeBtn) closeBtn.onclick = () => pop.classList.add("hidden");
+
+    document.addEventListener("click", (e) => {
+      if (!pop.classList.contains("hidden") && !pop.contains(e.target) && e.target !== btn && !btn.contains(e.target)) {
+        pop.classList.add("hidden");
+      }
+    });
+
+    if (saveBtn) {
+      saveBtn.onclick = async () => {
+        const tok = (input && input.value.trim()) || "";
+        if (!tok) return toast("Paste your Hugging Face token first.");
+        try {
+          const res = await mApi("/api/session/hf-token", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: tok }),
+          });
+          if (input) input.value = "";
+          updateHfTokenBadge(Boolean(res.configured), res.source || "session");
+          pop.classList.add("hidden");
+          toast("Hugging Face token stored in session RAM only.");
+        } catch (err) {
+          toast("Failed to save HF token: " + err.message);
+        }
+      };
+    }
+
+    if (clearBtn) {
+      clearBtn.onclick = async () => {
+        try {
+          const res = await mApi("/api/session/hf-token", { method: "DELETE" });
+          if (input) input.value = "";
+          updateHfTokenBadge(Boolean(res.configured), res.source || "none");
+          pop.classList.add("hidden");
+          toast("Hugging Face token cleared from session memory.");
+        } catch (err) {
+          toast("Failed to clear HF token: " + err.message);
+        }
+      };
+    }
+  }
+
+  /* ----------------------------------------------------------------------
+     HUGGING FACE BROWSE & SEARCH
+     ---------------------------------------------------------------------- */
+  function showHfBrowseStatus(msg, isError) {
+    const banner = $("hfStatusBanner");
+    if (!banner) return;
+    if (!msg) {
+      banner.classList.add("hidden");
+      banner.textContent = "";
+      banner.classList.remove("error");
+      return;
+    }
+    banner.textContent = msg;
+    banner.classList.toggle("error", Boolean(isError));
+    banner.classList.remove("hidden");
+  }
+
+  async function runHfSearch(append) {
+    if (modelsState.hfSearching) return;
+    modelsState.hfSearching = true;
+    modelsState.hasLoadedHfBrowse = true;
+
+    const grid = $("hfCardGrid");
+    const btn = $("hfSearchBtn");
+    const loadMoreBtn = $("hfLoadMoreBtn");
+
+    if (!append) {
+      modelsState.hfItems = [];
+      modelsState.hfNextCursor = null;
+      if (grid) {
+        grid.innerHTML = '<div class="models-empty-state">Searching Hugging Face Hub…</div>';
+      }
+    }
+    if (btn) btn.disabled = true;
+    if (loadMoreBtn) loadMoreBtn.disabled = true;
+    showHfBrowseStatus("", false);
+
+    try {
+      const q = ($("hfSearchInput") && $("hfSearchInput").value.trim()) || "";
+      const type = ($("hfTypeFilter") && $("hfTypeFilter").value) || "";
+      const base = ($("hfBaseFilter") && $("hfBaseFilter").value) || "";
+      const sort = ($("hfSortFilter") && $("hfSortFilter").value) || "downloads";
+
+      const params = new URLSearchParams();
+      if (q) params.set("query", q);
+      if (type) params.set("type", type);
+      if (base) params.set("base", base);
+      if (sort) params.set("sort", sort);
+      params.set("limit", "20");
+      if (append && modelsState.hfNextCursor) {
+        params.set("cursor", modelsState.hfNextCursor);
+      }
+
+      const data = await mApi("/api/huggingface/search?" + params.toString());
+      if (typeof data.token_configured === "boolean") {
+        updateHfTokenBadge(data.token_configured, modelsState.hfTokenSource);
+      }
+
+      const newItems = Array.isArray(data.items) ? data.items : [];
+      modelsState.hfItems = append ? modelsState.hfItems.concat(newItems) : newItems;
+      modelsState.hfNextCursor = data.next_cursor || null;
+
+      renderHfGrid();
+
+      if (data.lookup_match && (data.detail || newItems.length === 1)) {
+        openHfDetailModal(data.repo_id || newItems[0].repo_id, data.detail || null);
+      } else if (modelsState.hfItems.length === 0) {
+        if (grid) {
+          grid.innerHTML =
+            '<div class="models-empty-state">No compatible models matched your filters. Try clearing a filter, searching another keyword, or pasting a direct repo URL below.</div>';
+        }
+      }
+    } catch (err) {
+      showHfBrowseStatus("Hugging Face search failed: " + err.message, true);
+      if (!append && grid) {
+        grid.innerHTML = '<div class="models-empty-state">Could not load Hugging Face results.</div>';
+      }
+    } finally {
+      modelsState.hfSearching = false;
+      if (btn) btn.disabled = false;
+      if (loadMoreBtn) loadMoreBtn.disabled = false;
+    }
+  }
+
+  function renderHfGrid() {
+    const grid = $("hfCardGrid");
+    const pagRow = $("hfPaginationRow");
+    if (!grid) return;
+    grid.innerHTML = "";
+
+    modelsState.hfItems.forEach((m) => {
+      const card = document.createElement("article");
+      card.className = "model-gallery-card clickable";
+      card.onclick = () => openHfDetailModal(m.repo_id, null);
+
+      const thumbWrap = document.createElement("div");
+      thumbWrap.className = "model-card-thumb-wrap";
+
+      const addPlaceholder = () => {
+        const ph = document.createElement("div");
+        ph.className = "model-card-thumb-placeholder";
+        ph.textContent = m.type || "Model";
+        thumbWrap.appendChild(ph);
+      };
+
+      if (m.preview_url && !m.gated) {
+        const img = document.createElement("img");
+        img.loading = "lazy";
+        img.referrerPolicy = "no-referrer";
+        img.alt = m.title || m.repo_id || "Model preview";
+        img.src = m.preview_url;
+        img.onerror = () => {
+          img.remove();
+          addPlaceholder();
+        };
+        thumbWrap.appendChild(img);
+      } else {
+        addPlaceholder();
+      }
+
+      const overlay = document.createElement("div");
+      overlay.className = "model-card-badges-overlay";
+
+      const leftBadges = document.createElement("div");
+      const typePill = document.createElement("span");
+      typePill.className = "model-card-pill";
+      typePill.textContent = m.type || "Model";
+      leftBadges.appendChild(typePill);
+      overlay.appendChild(leftBadges);
+
+      const rightBadges = document.createElement("div");
+      if (m.base_model) {
+        const basePill = document.createElement("span");
+        basePill.className = "model-card-pill base";
+        basePill.textContent = m.base_model;
+        rightBadges.appendChild(basePill);
+      }
+      if (m.gated) {
+        const gatedPill = document.createElement("span");
+        gatedPill.className = "model-card-pill gated";
+        gatedPill.textContent = "🔒 Gated";
+        gatedPill.style.marginLeft = "4px";
+        rightBadges.appendChild(gatedPill);
+      }
+      overlay.appendChild(rightBadges);
+      thumbWrap.appendChild(overlay);
+      card.appendChild(thumbWrap);
+
+      const body = document.createElement("div");
+      body.className = "model-card-body";
+
+      const title = document.createElement("div");
+      title.className = "model-card-title";
+      title.title = m.repo_id || m.title || "";
+      title.textContent = m.title || m.repo_id || "Untitled";
+      body.appendChild(title);
+
+      const meta = document.createElement("div");
+      meta.className = "model-card-meta";
+      const authorSpan = document.createElement("span");
+      authorSpan.textContent = "by " + (m.author || "Unknown");
+      const statsSpan = document.createElement("span");
+      statsSpan.textContent = "↓ " + formatNumber(m.downloads || 0) + " · ♥ " + formatNumber(m.likes || 0);
+      meta.appendChild(authorSpan);
+      meta.appendChild(statsSpan);
+      body.appendChild(meta);
+
+      if (Array.isArray(m.tags) && m.tags.length > 0) {
+        const tagsRow = document.createElement("div");
+        tagsRow.className = "model-card-tags";
+        m.tags.slice(0, 3).forEach((t) => {
+          const pill = document.createElement("span");
+          pill.className = "model-card-tag";
+          pill.textContent = t;
+          tagsRow.appendChild(pill);
+        });
+        body.appendChild(tagsRow);
+      }
+
+      card.appendChild(body);
+      grid.appendChild(card);
+    });
+
+    if (pagRow) {
+      pagRow.classList.toggle("hidden", !modelsState.hfNextCursor || modelsState.hfItems.length === 0);
+    }
+  }
+
+  /* ----------------------------------------------------------------------
+     HUGGING FACE DETAIL / FILE-PICKER MODAL
+     ---------------------------------------------------------------------- */
+  function closeHfDetailModal() {
+    const modal = $("hfDetailModal");
+    if (modal) modal.classList.add("hidden");
+  }
+
+  function updateHfDetailGatedState(detail) {
+    const warn = $("hfDetailGatedWarning");
+    const dlBtn = $("hfDetailDownloadBtn");
+    const blocked = Boolean(detail && detail.gated && !modelsState.hfTokenConfigured);
+    if (warn) warn.classList.toggle("hidden", !blocked);
+    if (dlBtn) {
+      const noFiles = !detail || !Array.isArray(detail.files) || detail.files.length === 0;
+      dlBtn.disabled = blocked || noFiles;
+    }
+  }
+
+  function renderHfDetailModal(detail) {
+    modelsState.hfDetail = detail;
+    if (typeof detail.token_configured === "boolean") {
+      updateHfTokenBadge(detail.token_configured, modelsState.hfTokenSource);
+    }
+
+    if ($("hfDetailTitle")) $("hfDetailTitle").textContent = detail.title || detail.repo_id;
+    if ($("hfDetailSub")) {
+      $("hfDetailSub").textContent =
+        detail.repo_id +
+        " · by " + (detail.author || "Unknown") +
+        " · ↓ " + formatNumber(detail.downloads || 0) +
+        " · ♥ " + formatNumber(detail.likes || 0);
+    }
+    if ($("hfDetailExternalLink")) {
+      $("hfDetailExternalLink").href = detail.hf_url || ("https://huggingface.co/" + detail.repo_id);
+    }
+
+    const heroWrap = $("hfDetailHeroWrap");
+    if (heroWrap) {
+      heroWrap.innerHTML = "";
+      if (detail.preview_url && !detail.gated) {
+        const img = document.createElement("img");
+        img.id = "hfDetailHero";
+        img.alt = detail.title || "Model preview";
+        img.referrerPolicy = "no-referrer";
+        img.src = detail.preview_url;
+        img.onerror = () => {
+          heroWrap.innerHTML = '<div class="model-card-thumb-placeholder">' + (detail.type || "Model") + "</div>";
+        };
+        heroWrap.appendChild(img);
+      } else {
+        const ph = document.createElement("div");
+        ph.className = "model-card-thumb-placeholder";
+        ph.textContent = detail.type || "Model";
+        heroWrap.appendChild(ph);
+      }
+    }
+
+    const badges = $("hfDetailBadges");
+    if (badges) {
+      badges.innerHTML = "";
+      const addBadge = (text, cls) => {
+        const sp = document.createElement("span");
+        sp.className = "badge " + cls;
+        sp.textContent = text;
+        badges.appendChild(sp);
+      };
+      if (detail.type) addBadge(detail.type, "primary");
+      if (detail.base_model) addBadge(detail.base_model, "cobalt");
+      if (detail.gated) addBadge("🔒 Gated", "amber");
+    }
+
+    // Revision select
+    const revSel = $("hfDetailRevisionSelect");
+    if (revSel) {
+      revSel.innerHTML = "";
+      const revs = Array.isArray(detail.revisions) && detail.revisions.length ? detail.revisions : ["main"];
+      revs.forEach((r) => {
+        const opt = document.createElement("option");
+        opt.value = r;
+        opt.textContent = r;
+        revSel.appendChild(opt);
+      });
+      revSel.value = detail.revision || "main";
+      revSel.onchange = () => openHfDetailModal(detail.repo_id, null, revSel.value);
+    }
+
+    // File select
+    const fileSel = $("hfDetailFileSelect");
+    const fileMeta = $("hfDetailFileMeta");
+    const filenameInput = $("hfDetailFilename");
+    const files = Array.isArray(detail.files) ? detail.files : [];
+
+    const syncSelectedFileMeta = () => {
+      const idx = fileSel ? Number(fileSel.value) || 0 : 0;
+      const f = files[idx];
+      if (!f) {
+        if (fileMeta) fileMeta.textContent = "No compatible downloadable weight files found in this repo.";
+        if (filenameInput) filenameInput.value = "";
+        return;
+      }
+      if (fileMeta) {
+        fileMeta.textContent =
+          f.path + (f.size_bytes > 0 ? " · " + formatBytes(f.size_bytes) : "") + (f.recommended ? " · Recommended" : "");
+      }
+      if (filenameInput) filenameInput.value = f.filename || "";
+    };
+
+    if (fileSel) {
+      fileSel.innerHTML = "";
+      if (!files.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "No compatible weight files (.safetensors / .pth)";
+        fileSel.appendChild(opt);
+      } else {
+        files.forEach((f, idx) => {
+          const opt = document.createElement("option");
+          opt.value = String(idx);
+          const sz = f.size_bytes > 0 ? " (" + formatBytes(f.size_bytes) + ")" : "";
+          opt.textContent = (f.recommended ? "★ " : "") + f.path + sz;
+          fileSel.appendChild(opt);
+        });
+        fileSel.value = "0";
+      }
+      fileSel.onchange = syncSelectedFileMeta;
+    }
+    syncSelectedFileMeta();
+
+    // Destination category select
+    const destSel = $("hfDetailDestSelect");
+    if (destSel && detail.inferred_category) {
+      if (Array.from(destSel.options).some((o) => o.value === detail.inferred_category)) {
+        destSel.value = detail.inferred_category;
+      }
+    }
+
+    // Trigger words
+    const trigWrap = $("hfDetailTriggersWrap");
+    const trigList = $("hfDetailTriggersList");
+    const trigCopyBtn = $("hfDetailCopyTriggersBtn");
+    const triggers = Array.isArray(detail.trigger_words) ? detail.trigger_words : [];
+    if (trigWrap && trigList) {
+      if (triggers.length > 0) {
+        trigWrap.classList.remove("hidden");
+        trigList.innerHTML = "";
+        triggers.forEach((tw) => {
+          const pill = document.createElement("button");
+          pill.type = "button";
+          pill.className = "trigger-pill";
+          pill.textContent = tw;
+          pill.title = "Click to copy";
+          pill.onclick = () => copyText(tw, "trigger word");
+          trigList.appendChild(pill);
+        });
+        if (trigCopyBtn) {
+          trigCopyBtn.onclick = () => copyText(triggers.join(", "), "all trigger words");
+        }
+      } else {
+        trigWrap.classList.add("hidden");
+        trigList.innerHTML = "";
+      }
+    }
+
+    updateHfDetailGatedState(detail);
+  }
+
+  async function openHfDetailModal(repoId, preloadedDetail, revision) {
+    const modal = $("hfDetailModal");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+
+    if (preloadedDetail) {
+      renderHfDetailModal(preloadedDetail);
+      return;
+    }
+
+    if ($("hfDetailTitle")) $("hfDetailTitle").textContent = repoId || "Loading…";
+    if ($("hfDetailSub")) $("hfDetailSub").textContent = "Fetching repository files and sizes…";
+    if ($("hfDetailDownloadBtn")) $("hfDetailDownloadBtn").disabled = true;
+    if ($("hfDetailFileSelect")) $("hfDetailFileSelect").innerHTML = "<option>Loading files…</option>";
+
+    try {
+      const rev = revision || "main";
+      const encodedRepo = repoId.split("/").map(encodeURIComponent).join("/");
+      const detail = await mApi("/api/huggingface/models/" + encodedRepo + "?revision=" + encodeURIComponent(rev));
+      renderHfDetailModal(detail);
+    } catch (err) {
+      if ($("hfDetailSub")) $("hfDetailSub").textContent = "Failed to load model details: " + err.message;
+      toast("Failed to load Hugging Face model: " + err.message);
+    }
+  }
+
+  async function startHfDetailDownload() {
+    const detail = modelsState.hfDetail;
+    if (!detail) return;
+    const files = Array.isArray(detail.files) ? detail.files : [];
+    const fileSel = $("hfDetailFileSelect");
+    const idx = fileSel ? Number(fileSel.value) || 0 : 0;
+    const f = files[idx];
+    if (!f) return toast("Select a file to download first.");
+
+    const category = ($("hfDetailDestSelect") && $("hfDetailDestSelect").value) || detail.inferred_category || "checkpoints";
+    const revision = ($("hfDetailRevisionSelect") && $("hfDetailRevisionSelect").value) || detail.revision || "main";
+    const saveFilename = ($("hfDetailFilename") && $("hfDetailFilename").value.trim()) || f.filename;
+    const dlBtn = $("hfDetailDownloadBtn");
+
+    if (dlBtn) {
+      dlBtn.disabled = true;
+      dlBtn.textContent = "Starting…";
+    }
+    try {
+      const job = await mApi("/api/models/huggingface/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repo_id: detail.repo_id,
+          filename: f.path,
+          revision,
+          category,
+          save_filename: saveFilename || null,
+          model_name: detail.title || detail.repo_id,
+          expected_size_bytes: Number(f.size_bytes) || 0,
+        }),
+      });
+      toast("Started downloading " + (job.filename || saveFilename) + " → " + category);
+      closeHfDetailModal();
+      await pollDownloads();
+      startDownloadWatch();
+    } catch (err) {
+      toast("Hugging Face download failed: " + err.message);
+    } finally {
+      if (dlBtn) {
+        dlBtn.disabled = false;
+        dlBtn.textContent = "Download Model";
+      }
     }
   }
 
@@ -657,25 +1186,144 @@
     }
   }
 
+  function buildJobActionButtons(job) {
+    const frag = document.createDocumentFragment();
+    const st = job.status || "queued";
+    if (["queued", "downloading", "verifying"].includes(st)) {
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn secondary sm";
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.onclick = async () => {
+        await mApi("/api/models/downloads/" + encodeURIComponent(job.job_id) + "/cancel", { method: "POST" });
+        pollDownloads();
+      };
+      frag.appendChild(cancelBtn);
+    } else {
+      if (st === "cancelled" || st === "error") {
+        const resumeBtn = document.createElement("button");
+        resumeBtn.type = "button";
+        resumeBtn.className = "btn primary sm";
+        resumeBtn.textContent = "Resume";
+        resumeBtn.onclick = async () => {
+          await mApi("/api/models/downloads/" + encodeURIComponent(job.job_id) + "/resume", { method: "POST" });
+          pollDownloads();
+          startDownloadWatch();
+        };
+        frag.appendChild(resumeBtn);
+      }
+      const dismissBtn = document.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "btn ghost sm";
+      dismissBtn.textContent = "Dismiss";
+      dismissBtn.onclick = async () => {
+        await mApi("/api/models/downloads/" + encodeURIComponent(job.job_id), { method: "DELETE" });
+        pollDownloads();
+      };
+      frag.appendChild(dismissBtn);
+    }
+    return frag;
+  }
+
   function renderDownloadsBar(jobs, activeCount) {
     const bar = $("modelsDownloadBar");
     const list = $("modelsDownloadList");
+    const featuredEl = $("modelsDownloadFeatured");
     const badge = $("modelsDownloadCountBadge");
+    const toggleBtn = $("modelsDownloadToggleBtn");
+    const refreshBtn = $("modelsDownloadRefreshBtn");
+    const clearFinishedBtn = $("modelsDownloadClearFinishedBtn");
     if (!bar || !list) return;
 
     if (!jobs.length) {
       bar.classList.add("hidden");
+      bar.classList.remove("expanded");
+      modelsState.downloadsExpanded = false;
       list.innerHTML = "";
+      if (featuredEl) featuredEl.innerHTML = "";
       return;
     }
+
     bar.classList.remove("hidden");
+    if (jobs.length <= 1) {
+      modelsState.downloadsExpanded = false;
+    }
+    const expanded = Boolean(modelsState.downloadsExpanded);
+    bar.classList.toggle("expanded", expanded);
+
     if (badge) {
       badge.textContent = activeCount > 0 ? activeCount + " active" : jobs.length + " recent";
       badge.className = "badge " + (activeCount > 0 ? "primary" : "slate");
     }
 
+    const finishedJobs = jobs.filter((j) => !["queued", "downloading", "verifying"].includes(j.status || ""));
+    if (toggleBtn) {
+      toggleBtn.classList.toggle("hidden", jobs.length <= 1);
+      toggleBtn.textContent = expanded ? "Show less ▴" : "Show all (" + jobs.length + ") ▾";
+      toggleBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+    }
+    if (refreshBtn) {
+      refreshBtn.classList.toggle("hidden", !expanded);
+    }
+    if (clearFinishedBtn) {
+      clearFinishedBtn.classList.toggle("hidden", !expanded || finishedJobs.length === 0);
+    }
+
+    // Featured job (newest active queued/downloading/verifying, else jobs[0])
+    const featured = jobs.find((j) => ["queued", "downloading", "verifying"].includes(j.status || "")) || jobs[0];
+    if (featuredEl) {
+      featuredEl.innerHTML = "";
+      featuredEl.classList.toggle("hidden", expanded);
+      if (!expanded && featured) {
+        const st = featured.status || "queued";
+        const isRunning = ["queued", "downloading", "verifying"].includes(st);
+
+        const fn = document.createElement("span");
+        fn.className = "models-download-featured-name";
+        fn.title = featured.filename || featured.model_name || featured.job_id;
+        fn.textContent = featured.filename || featured.model_name || featured.job_id;
+        featuredEl.appendChild(fn);
+
+        const catBadge = document.createElement("span");
+        catBadge.className = "badge slate";
+        catBadge.textContent = featured.category || "models";
+        featuredEl.appendChild(catBadge);
+
+        if (isRunning) {
+          const progWrap = document.createElement("div");
+          progWrap.className = "models-download-featured-prog";
+          const track = document.createElement("div");
+          track.className = "progress-track";
+          const fill = document.createElement("div");
+          fill.className = "progress-fill";
+          fill.style.width = Math.max(0, Math.min(100, Number(featured.percent) || 0)) + "%";
+          track.appendChild(fill);
+          const pct = document.createElement("span");
+          pct.className = "models-download-featured-pct";
+          pct.textContent = Math.round(Number(featured.percent) || 0) + "%";
+          progWrap.appendChild(track);
+          progWrap.appendChild(pct);
+          featuredEl.appendChild(progWrap);
+        } else {
+          const stBadge = document.createElement("span");
+          stBadge.className =
+            "badge " + (st === "completed" ? "emerald" : st === "error" ? "amber" : "slate");
+          stBadge.textContent = st;
+          featuredEl.appendChild(stBadge);
+        }
+
+        const inlineCtrls = document.createElement("div");
+        inlineCtrls.className = "download-job-controls";
+        inlineCtrls.appendChild(buildJobActionButtons(featured));
+        featuredEl.appendChild(inlineCtrls);
+      }
+    }
+
+    list.classList.toggle("hidden", !expanded);
     list.innerHTML = "";
-    jobs.slice(0, 8).forEach((job) => {
+    if (!expanded) return;
+
+    jobs.forEach((job) => {
       const row = document.createElement("div");
       row.className = "download-job-row";
 
@@ -702,39 +1350,7 @@
 
       const controls = document.createElement("div");
       controls.className = "download-job-controls";
-      if (["queued", "downloading", "verifying"].includes(st)) {
-        const cancelBtn = document.createElement("button");
-        cancelBtn.type = "button";
-        cancelBtn.className = "btn secondary sm";
-        cancelBtn.textContent = "Cancel";
-        cancelBtn.onclick = async () => {
-          await mApi("/api/models/downloads/" + encodeURIComponent(job.job_id) + "/cancel", { method: "POST" });
-          pollDownloads();
-        };
-        controls.appendChild(cancelBtn);
-      } else {
-        if (st === "cancelled" || st === "error") {
-          const resumeBtn = document.createElement("button");
-          resumeBtn.type = "button";
-          resumeBtn.className = "btn primary sm";
-          resumeBtn.textContent = "Resume";
-          resumeBtn.onclick = async () => {
-            await mApi("/api/models/downloads/" + encodeURIComponent(job.job_id) + "/resume", { method: "POST" });
-            pollDownloads();
-            startDownloadWatch();
-          };
-          controls.appendChild(resumeBtn);
-        }
-        const dismissBtn = document.createElement("button");
-        dismissBtn.type = "button";
-        dismissBtn.className = "btn ghost sm";
-        dismissBtn.textContent = "Dismiss";
-        dismissBtn.onclick = async () => {
-          await mApi("/api/models/downloads/" + encodeURIComponent(job.job_id), { method: "DELETE" });
-          pollDownloads();
-        };
-        controls.appendChild(dismissBtn);
-      }
+      controls.appendChild(buildJobActionButtons(job));
       top.appendChild(controls);
       row.appendChild(top);
 
@@ -810,7 +1426,6 @@
     const revInput = $("hfRevisionInput");
     const catSel = $("hfCategorySelect");
     const saveInput = $("hfSaveNameInput");
-    const tokenInput = $("hfTokenInput");
     const btn = $("hfDownloadBtn");
     const statusEl = $("hfFormStatus");
 
@@ -820,7 +1435,6 @@
     const revision = (revInput ? revInput.value.trim() : "") || "main";
     const category = (catSel ? catSel.value : "checkpoints") || "checkpoints";
     const save_filename = saveInput ? saveInput.value.trim() : "";
-    const hf_token = tokenInput ? tokenInput.value.trim() : "";
 
     if (!url && (!repo_id || !filename)) {
       if (statusEl) statusEl.textContent = "Paste a Hugging Face file URL, or enter both Repo ID and File Path.";
@@ -837,15 +1451,16 @@
         revision,
         category,
         save_filename: save_filename || null,
-        hf_token: hf_token || null,
       };
       const job = await mApi("/api/models/huggingface/download", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (tokenInput) tokenInput.value = "";
       if (statusEl) statusEl.textContent = "Queued " + (job.filename || "model") + " → " + category + ".";
+      if ($("hfDirectSummaryText")) {
+        $("hfDirectSummaryText").textContent = "Queued " + (job.filename || "model") + " → " + category;
+      }
       toast("Started downloading " + (job.filename || "model") + " from Hugging Face → " + category);
       await pollDownloads();
       startDownloadWatch();
@@ -938,6 +1553,12 @@
       const catSel = $("hfCategorySelect");
       if (catSel) catSel.value = "upscalers";
       setModelsSubTab("huggingface");
+      const drawer = $("hfDirectDownloadDetails");
+      if (drawer) {
+        drawer.open = true;
+        drawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+      if ($("hfUrlInput")) $("hfUrlInput").focus();
     };
 
     head.appendChild(titleWrap);
@@ -1108,6 +1729,12 @@
           const catSel = $("hfCategorySelect");
           if (catSel) catSel.value = "upscalers";
           setModelsSubTab("huggingface");
+          const drawer = $("hfDirectDownloadDetails");
+          if (drawer) {
+            drawer.open = true;
+            drawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }
+          if ($("hfUrlInput")) $("hfUrlInput").focus();
         };
         const browseBtn = document.createElement("button");
         browseBtn.type = "button";
@@ -1628,6 +2255,7 @@
     modelsState.initialized = true;
 
     wireApiKeyPopover();
+    wireHfTokenPopover();
 
     document.querySelectorAll(".models-subtab-btn").forEach((btn) => {
       btn.onclick = () => setModelsSubTab(btn.dataset.modelsTab);
@@ -1645,6 +2273,60 @@
     if (hfForm) {
       hfForm.onsubmit = startHuggingFaceFormDownload;
     }
+
+    const hfSearchForm = $("hfSearchForm");
+    if (hfSearchForm) {
+      hfSearchForm.onsubmit = (e) => {
+        e.preventDefault();
+        runHfSearch(false);
+      };
+    }
+
+    ["hfTypeFilter", "hfBaseFilter", "hfSortFilter"].forEach((id) => {
+      const el = $(id);
+      if (el) el.onchange = () => runHfSearch(false);
+    });
+
+    if ($("hfLoadMoreBtn")) {
+      $("hfLoadMoreBtn").onclick = () => runHfSearch(true);
+    }
+
+    if ($("hfDetailCloseBtn")) $("hfDetailCloseBtn").onclick = closeHfDetailModal;
+    if ($("hfDetailDownloadBtn")) $("hfDetailDownloadBtn").onclick = startHfDetailDownload;
+    if ($("hfDetailModal")) {
+      $("hfDetailModal").onclick = (e) => {
+        if (e.target === $("hfDetailModal")) closeHfDetailModal();
+      };
+    }
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if ($("hfDetailModal") && !$("hfDetailModal").classList.contains("hidden")) {
+          closeHfDetailModal();
+        }
+      }
+    });
+
+    const syncDirectSummary = () => {
+      const sum = $("hfDirectSummaryText");
+      if (!sum) return;
+      const u = ($("hfUrlInput") && $("hfUrlInput").value.trim()) || "";
+      const r = ($("hfRepoInput") && $("hfRepoInput").value.trim()) || "";
+      const f = ($("hfFilenameInput") && $("hfFilenameInput").value.trim()) || "";
+      const cat = ($("hfCategorySelect") && $("hfCategorySelect").value) || "checkpoints";
+      if (u) {
+        sum.textContent = "URL ready → " + cat;
+      } else if (r && f) {
+        sum.textContent = r + "/" + f + " → " + cat;
+      } else {
+        sum.textContent = "Paste any /blob/ or /resolve/ link, or repo + file path";
+      }
+    };
+    ["hfUrlInput", "hfRepoInput", "hfFilenameInput", "hfCategorySelect"].forEach((id) => {
+      const el = $(id);
+      if (el) el.addEventListener("input", syncDirectSummary);
+      if (el && el.tagName === "SELECT") el.addEventListener("change", syncDirectSummary);
+    });
 
     ["civitaiTypeFilter", "civitaiBaseFilter", "civitaiSortFilter", "civitaiNsfwToggle"].forEach((id) => {
       const el = $(id);
@@ -1705,6 +2387,29 @@
     }
 
     if ($("modelsDownloadRefreshBtn")) $("modelsDownloadRefreshBtn").onclick = () => pollDownloads();
+    if ($("modelsDownloadToggleBtn")) {
+      $("modelsDownloadToggleBtn").onclick = () => {
+        modelsState.downloadsExpanded = !modelsState.downloadsExpanded;
+        const activeCount = (modelsState.downloadJobs || []).filter((j) =>
+          ["queued", "downloading", "verifying"].includes(j.status || "")
+        ).length;
+        renderDownloadsBar(modelsState.downloadJobs || [], activeCount);
+      };
+    }
+    if ($("modelsDownloadClearFinishedBtn")) {
+      $("modelsDownloadClearFinishedBtn").onclick = async () => {
+        const finished = (modelsState.downloadJobs || []).filter(
+          (j) => !["queued", "downloading", "verifying"].includes(j.status || "")
+        );
+        if (!finished.length) return;
+        await Promise.all(
+          finished.map((j) =>
+            mApi("/api/models/downloads/" + encodeURIComponent(j.job_id), { method: "DELETE" }).catch(() => null)
+          )
+        );
+        pollDownloads();
+      };
+    }
 
     if ($("localMetaCloseBtn")) $("localMetaCloseBtn").onclick = closeLocalMetaModal;
     if ($("localMetaCancelBtn")) $("localMetaCancelBtn").onclick = closeLocalMetaModal;
@@ -1725,8 +2430,11 @@
     initModelsTab();
     await pollDownloads();
     loadInstalledModels();
+    refreshHfTokenStatus();
     if (modelsState.activeSubTab === "browse" && !modelsState.hasLoadedBrowse) {
       runCivitaiSearch(false);
+    } else if (modelsState.activeSubTab === "huggingface" && !modelsState.hasLoadedHfBrowse) {
+      runHfSearch(false);
     }
   };
 

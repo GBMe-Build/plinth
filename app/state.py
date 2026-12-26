@@ -8,6 +8,7 @@ It is NEVER written to disk, project.json, TOML files, logs, or environment file
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 from datetime import datetime, timezone
@@ -36,6 +37,7 @@ class SessionSecrets:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._civitai_api_key: Optional[str] = None
+        self._hf_token: Optional[str] = None
 
     def set_civitai_key(self, key: str) -> None:
         with self._lock:
@@ -52,6 +54,33 @@ class SessionSecrets:
     def clear_civitai_key(self) -> None:
         with self._lock:
             self._civitai_api_key = None
+
+    # --- Hugging Face session token (RAM-only, falls back to HF_TOKEN env) ---
+
+    def set_hf_token(self, token: str) -> None:
+        with self._lock:
+            self._hf_token = token.strip() or None
+
+    def get_hf_token(self) -> Optional[str]:
+        with self._lock:
+            if self._hf_token:
+                return self._hf_token
+        env_tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN") or "").strip()
+        return env_tok or None
+
+    def get_hf_token_source(self) -> str:
+        with self._lock:
+            if self._hf_token:
+                return "session"
+        env_tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN") or "").strip()
+        return "env" if env_tok else "none"
+
+    def has_hf_token(self) -> bool:
+        return bool(self.get_hf_token())
+
+    def clear_hf_token(self) -> None:
+        with self._lock:
+            self._hf_token = None
 
 
 class ProjectStore:

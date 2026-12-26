@@ -727,7 +727,7 @@
     <section id="step-1" class="step-panel active">
       <div class="page-head">
         <div>
-          <h1 title="Configure what you are training, pick your SDXL or Pony checkpoint, and keep your CivitAI key strictly in session memory.">Project Setup &amp; Base Model</h1>
+          <h1 title="Configure what you are training and pick your SDXL or Pony base checkpoint.">Project Setup &amp; Base Model</h1>
         </div>
       </div>
 
@@ -788,17 +788,8 @@
           </div>
         </div>
 
-        <!-- Right: Session CivitAI Key, Base Model, VAE -->
+        <!-- Right: Base Model & VAE -->
         <div class="stack">
-          <div class="card compact-key-card" title="Held strictly in RAM for this pod session. Never saved to disk, TOML configs, logs, or GitHub.">
-            <div class="inline-form compact-key-row">
-              <span class="card-title" style="white-space:nowrap;">CivitAI Key</span>
-              <span id="civitaiKeyBadge" class="badge slate">Not set</span>
-              <input type="password" id="civitaiApiKey" placeholder="Paste CivitAI API key…" title="Session CivitAI API key — kept in RAM only, never saved to disk" autocomplete="off" />
-              <button type="button" class="btn secondary sm" id="saveKeyBtn">Use</button>
-              <button type="button" class="btn ghost sm" id="clearKeyBtn">Clear</button>
-            </div>
-          </div>
 
           <div class="card">
             <div class="card-head-row">
@@ -843,6 +834,7 @@
                 <div class="row-actions" style="margin-top: 8px;">
                   <button type="button" class="btn primary sm" id="downloadCheckpointBtn">Download Base Model</button>
                 </div>
+                <p class="muted small" style="margin: 8px 0 0;">Public checkpoints download without a key. If CivitAI requires authentication for a gated model, add your session key in <strong>Models → Browse CivitAI</strong>.</p>
               </div>
             </details>
 
@@ -1905,46 +1897,31 @@
     <section id="view-models" class="mode-view">
       <div class="page-head models-page-head">
         <div>
-          <h1 title="Browse and download checkpoints, LoRAs, VAEs, and text encoders from CivitAI, or manage your local model library.">Models</h1>
-        </div>
-        <div class="models-head-actions">
-          <div class="api-key-popover-wrap">
-            <button type="button" id="modelsApiKeyBtn" class="btn secondary sm">
-              <span>CivitAI Key:</span>
-              <span id="modelsApiKeyStatus" class="badge slate">Public Mode</span>
-            </button>
-            <div id="modelsApiKeyPopover" class="api-key-popover hidden" role="dialog" aria-label="Session CivitAI API Key">
-              <div class="api-key-popover-title">Session CivitAI API Key</div>
-              <p class="muted" style="font-size: 12px; margin-bottom: 10px;">
-                Optional. Public browsing &amp; downloads work without a key. Add a key for gated, early-access, or NSFW models. Stored in RAM only — never saved to disk.
-              </p>
-              <input type="password" id="modelsApiKeyInput" placeholder="Paste CivitAI API key…" autocomplete="off" />
-              <div class="api-key-popover-actions">
-                <button type="button" id="modelsApiKeySaveBtn" class="btn primary sm">Save in RAM</button>
-                <button type="button" id="modelsApiKeyClearBtn" class="btn secondary sm">Clear</button>
-                <button type="button" id="modelsApiKeyCloseBtn" class="btn ghost sm">Close</button>
-              </div>
-            </div>
-          </div>
+          <h1 title="Browse and download checkpoints, LoRAs, VAEs, upscalers, and text encoders from CivitAI or Hugging Face, or manage your local model library.">Models</h1>
         </div>
       </div>
 
-      <!-- Active & Recent Downloads Bar -->
+      <!-- Active & Recent Downloads Bar (compact single-row by default, expandable) -->
       <div id="modelsDownloadBar" class="card models-download-bar hidden">
-        <div class="models-download-bar-head">
+        <div id="modelsDownloadCompactRow" class="models-download-compact-row">
           <div class="models-download-bar-title">
             <strong>Downloads</strong>
             <span id="modelsDownloadCountBadge" class="badge primary">0 active</span>
           </div>
-          <button type="button" id="modelsDownloadRefreshBtn" class="btn ghost sm">Refresh</button>
+          <div id="modelsDownloadFeatured" class="models-download-featured"></div>
+          <div class="models-download-bar-actions">
+            <button type="button" id="modelsDownloadClearFinishedBtn" class="btn ghost sm hidden">Clear finished</button>
+            <button type="button" id="modelsDownloadRefreshBtn" class="btn ghost sm hidden">Refresh</button>
+            <button type="button" id="modelsDownloadToggleBtn" class="btn ghost sm hidden" aria-expanded="false">Show all ▾</button>
+          </div>
         </div>
-        <div id="modelsDownloadList" class="models-download-list"></div>
+        <div id="modelsDownloadList" class="models-download-list hidden"></div>
       </div>
 
       <!-- Sub-tab Bar -->
       <div class="models-subtabs" role="tablist" aria-label="Models Sections">
         <button type="button" class="models-subtab-btn active" data-models-tab="browse" role="tab" aria-selected="true">Browse CivitAI</button>
-        <button type="button" class="models-subtab-btn" data-models-tab="huggingface" role="tab" aria-selected="false">Hugging Face</button>
+        <button type="button" class="models-subtab-btn" data-models-tab="huggingface" role="tab" aria-selected="false">Browse Hugging Face</button>
         <button type="button" class="models-subtab-btn" data-models-tab="installed" role="tab" aria-selected="false">Installed Models <span id="modelsInstalledTotalBadge" class="badge slate" style="margin-left: 6px;">0</span></button>
       </div>
 
@@ -1988,6 +1965,24 @@
                 <input type="checkbox" id="civitaiNsfwToggle" />
                 <span>NSFW</span>
               </label>
+              <div class="api-key-popover-wrap toolbar-key-wrap">
+                <button type="button" id="modelsApiKeyBtn" class="btn secondary sm">
+                  <span>CivitAI Key:</span>
+                  <span id="modelsApiKeyStatus" class="badge slate">Public Mode</span>
+                </button>
+                <div id="modelsApiKeyPopover" class="api-key-popover hidden" role="dialog" aria-label="Session CivitAI API Key">
+                  <div class="api-key-popover-title">Session CivitAI API Key</div>
+                  <p class="muted" style="font-size: 12px; margin-bottom: 10px;">
+                    Optional. Public browsing &amp; downloads work without a key. Add a key for gated, early-access, or NSFW models. Stored in RAM only — never saved to disk.
+                  </p>
+                  <input type="password" id="modelsApiKeyInput" placeholder="Paste CivitAI API key…" autocomplete="off" />
+                  <div class="api-key-popover-actions">
+                    <button type="button" id="modelsApiKeySaveBtn" class="btn primary sm">Save in RAM</button>
+                    <button type="button" id="modelsApiKeyClearBtn" class="btn secondary sm">Clear</button>
+                    <button type="button" id="modelsApiKeyCloseBtn" class="btn ghost sm">Close</button>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -2000,72 +1995,135 @@
         </div>
       </div>
 
-      <!-- SUB-TAB 2: HUGGING FACE -->
+      <!-- SUB-TAB 2: BROWSE HUGGING FACE -->
       <div id="models-panel-huggingface" class="models-panel">
-        <div class="card hf-download-card">
-          <div class="card-head-row">
-            <div>
-              <h2 class="card-title" style="margin: 0;">Download from Hugging Face</h2>
-              <p class="muted small" style="margin: 4px 0 0;">Paste any Hugging Face file link (<code>/blob/</code> or <code>/resolve/</code>) or enter a repository ID and filename. Public downloads work without a token.</p>
-            </div>
-          </div>
-
-          <form id="hfDownloadForm" class="hf-download-form" style="margin-top: 14px;">
-            <label class="field">
-              <span>Hugging Face File URL</span>
+        <div class="card models-toolbar-card">
+          <div class="civitai-unified-bar">
+            <form id="hfSearchForm" class="civitai-search-row">
               <input
-                type="url"
-                id="hfUrlInput"
-                placeholder="https://huggingface.co/Kim2091/UltraSharp/blob/main/4x-UltraSharp.pth"
+                type="text"
+                id="hfSearchInput"
+                placeholder="Search Hugging Face models, or paste repo URL / owner/repo…"
                 autocomplete="off"
               />
-            </label>
+              <button type="submit" id="hfSearchBtn" class="btn primary sm">Search</button>
+            </form>
 
-            <div class="hf-or-divider"><span>or enter repo + file directly</span></div>
-
-            <div class="form-row-3">
-              <label class="field">
-                <span>Repo ID</span>
-                <input type="text" id="hfRepoInput" placeholder="owner/repo (e.g. Kim2091/UltraSharp)" autocomplete="off" />
-              </label>
-              <label class="field">
-                <span>File Path in Repo</span>
-                <input type="text" id="hfFilenameInput" placeholder="4x-UltraSharp.pth" autocomplete="off" />
-              </label>
-              <label class="field">
-                <span>Branch / Revision</span>
-                <input type="text" id="hfRevisionInput" value="main" placeholder="main" autocomplete="off" />
-              </label>
+            <div class="civitai-filters-row">
+              <select id="hfTypeFilter" aria-label="Model Type" title="Model Type">
+                <option value="">All Types</option>
+                <option value="Checkpoint">Checkpoint</option>
+                <option value="LoRA">LoRA</option>
+                <option value="VAE">VAE</option>
+                <option value="Upscaler">Upscaler</option>
+                <option value="Embedding">Embedding (TI)</option>
+                <option value="Text Encoder">Text Encoder</option>
+              </select>
+              <select id="hfBaseFilter" aria-label="Base Model" title="Base Model">
+                <option value="">All Bases</option>
+                <option value="SDXL 1.0">SDXL 1.0</option>
+                <option value="Pony">Pony</option>
+                <option value="Illustrious">Illustrious</option>
+                <option value="SD 1.5">SD 1.5</option>
+                <option value="Flux.1 D">Flux.1 D</option>
+              </select>
+              <select id="hfSortFilter" aria-label="Sort Order" title="Sort Order">
+                <option value="downloads">Most Downloaded</option>
+                <option value="likes">Most Liked</option>
+                <option value="createdAt">Newest</option>
+                <option value="lastModified">Recently Updated</option>
+              </select>
+              <div class="api-key-popover-wrap toolbar-key-wrap">
+                <button type="button" id="hfTokenBtn" class="btn secondary sm">
+                  <span>HF Token:</span>
+                  <span id="hfTokenStatus" class="badge slate">Public Mode</span>
+                </button>
+                <div id="hfTokenPopover" class="api-key-popover hidden" role="dialog" aria-label="Session Hugging Face Token">
+                  <div class="api-key-popover-title">Session Hugging Face Token</div>
+                  <p class="muted" style="font-size: 12px; margin-bottom: 10px;">
+                    Optional. Public Hugging Face browsing &amp; downloads work without a token. Add a token for gated or private repos. Stored in RAM only — never saved to disk.
+                  </p>
+                  <input type="password" id="hfTokenInput" placeholder="Paste Hugging Face token (hf_…)…" autocomplete="off" />
+                  <div class="api-key-popover-actions">
+                    <button type="button" id="hfTokenSaveBtn" class="btn primary sm">Save in RAM</button>
+                    <button type="button" id="hfTokenClearBtn" class="btn secondary sm">Clear</button>
+                    <button type="button" id="hfTokenCloseBtn" class="btn ghost sm">Close</button>
+                  </div>
+                </div>
+              </div>
             </div>
-
-            <div class="form-row-3" style="margin-top: 10px;">
-              <label class="field">
-                <span>Save to Category</span>
-                <select id="hfCategorySelect">
-                  <option value="checkpoints">Checkpoints</option>
-                  <option value="loras">LoRAs</option>
-                  <option value="vae">VAEs</option>
-                  <option value="text_encoder">Text Encoders</option>
-                  <option value="embeddings">Embeddings</option>
-                  <option value="upscalers">Upscalers</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Save As Filename (optional)</span>
-                <input type="text" id="hfSaveNameInput" placeholder="Keep original filename" autocomplete="off" />
-              </label>
-              <label class="field">
-                <span>HF Token (optional)</span>
-                <input type="password" id="hfTokenInput" placeholder="Only for private/gated repos (never saved)" autocomplete="off" />
-              </label>
-            </div>
-
-            <div class="row-actions" style="margin-top: 14px; align-items: center; gap: 12px;">
-              <button type="submit" id="hfDownloadBtn" class="btn primary">Download from Hugging Face</button>
-              <span id="hfFormStatus" class="muted small" role="status" aria-live="polite"></span>
-            </div>
-          </form>
+          </div>
         </div>
+
+        <div id="hfStatusBanner" class="models-status-banner hidden"></div>
+        <div id="hfCardGrid" class="models-card-grid"></div>
+
+        <div id="hfPaginationRow" class="models-pagination hidden">
+          <button type="button" id="hfLoadMoreBtn" class="btn secondary">Load More Results</button>
+        </div>
+
+        <!-- Collapsible Direct URL / Repo Download Drawer -->
+        <details class="collapsible-overrides hf-direct-drawer" id="hfDirectDownloadDetails" style="margin-top: 18px;">
+          <summary>
+            <span>Direct URL / Repo Download</span>
+            <span id="hfDirectSummaryText" class="muted small">Paste any /blob/ or /resolve/ link, or repo + file path</span>
+          </summary>
+          <div class="collapsible-overrides-body">
+            <div class="card hf-download-card">
+              <form id="hfDownloadForm" class="hf-download-form">
+                <label class="field">
+                  <span>Hugging Face File URL</span>
+                  <input
+                    type="url"
+                    id="hfUrlInput"
+                    placeholder="https://huggingface.co/Kim2091/UltraSharp/blob/main/4x-UltraSharp.pth"
+                    autocomplete="off"
+                  />
+                </label>
+
+                <div class="hf-or-divider"><span>or enter repo + file directly</span></div>
+
+                <div class="form-row-3">
+                  <label class="field">
+                    <span>Repo ID</span>
+                    <input type="text" id="hfRepoInput" placeholder="owner/repo (e.g. Kim2091/UltraSharp)" autocomplete="off" />
+                  </label>
+                  <label class="field">
+                    <span>File Path in Repo</span>
+                    <input type="text" id="hfFilenameInput" placeholder="4x-UltraSharp.pth" autocomplete="off" />
+                  </label>
+                  <label class="field">
+                    <span>Branch / Revision</span>
+                    <input type="text" id="hfRevisionInput" value="main" placeholder="main" autocomplete="off" />
+                  </label>
+                </div>
+
+                <div class="form-row-2" style="margin-top: 10px;">
+                  <label class="field">
+                    <span>Save to Category</span>
+                    <select id="hfCategorySelect">
+                      <option value="checkpoints">Checkpoints</option>
+                      <option value="loras">LoRAs</option>
+                      <option value="vae">VAEs</option>
+                      <option value="text_encoder">Text Encoders</option>
+                      <option value="embeddings">Embeddings</option>
+                      <option value="upscalers">Upscalers</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Save As Filename (optional)</span>
+                    <input type="text" id="hfSaveNameInput" placeholder="Keep original filename" autocomplete="off" />
+                  </label>
+                </div>
+
+                <div class="row-actions" style="margin-top: 14px; align-items: center; gap: 12px;">
+                  <button type="submit" id="hfDownloadBtn" class="btn primary">Download from Hugging Face</button>
+                  <span id="hfFormStatus" class="muted small" role="status" aria-live="polite"></span>
+                </div>
+              </form>
+            </div>
+          </div>
+        </details>
       </div>
 
             <!-- SUB-TAB 2: INSTALLED MODELS -->
@@ -2191,6 +2249,78 @@
               <div id="civitaiDetailNotesWrap" class="civitai-detail-notes hidden">
                 <div class="civitai-detail-notes-label">Creator Notes</div>
                 <div id="civitaiDetailNotes" class="civitai-detail-notes-body"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+
+    <!-- Hugging Face Model Detail & File Picker Modal -->
+    <div id="hfDetailModal" class="models-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="hfDetailTitle">
+      <div class="models-modal-sheet">
+        <div class="models-modal-head">
+          <div>
+            <h2 id="hfDetailTitle">Hugging Face Model</h2>
+            <div id="hfDetailSub" class="muted" style="font-size: 13px;"></div>
+          </div>
+          <button type="button" id="hfDetailCloseBtn" class="btn ghost sm" aria-label="Close">✕</button>
+        </div>
+        <div class="models-modal-body">
+          <div class="civitai-detail-layout">
+            <div class="civitai-detail-media">
+              <div id="hfDetailHeroWrap" class="civitai-detail-hero-wrap">
+                <img id="hfDetailHero" alt="Model preview" referrerpolicy="no-referrer" />
+              </div>
+            </div>
+
+            <div class="civitai-detail-info">
+              <div class="civitai-detail-badges" id="hfDetailBadges"></div>
+
+              <div id="hfDetailGatedWarning" class="alert amber hidden" role="status" style="margin-bottom: 10px;">
+                This repository is gated on Hugging Face. Add your session HF Token in the Browse Hugging Face toolbar (and accept the license on Hugging Face) to download.
+              </div>
+
+              <label class="field compact">
+                <span>Revision / Branch</span>
+                <select id="hfDetailRevisionSelect"></select>
+              </label>
+
+              <label class="field compact" style="margin-top: 10px;">
+                <span>File</span>
+                <select id="hfDetailFileSelect"></select>
+              </label>
+              <div id="hfDetailFileMeta" class="muted" style="font-size: 12px; margin-top: 4px;"></div>
+
+              <label class="field compact" style="margin-top: 10px;">
+                <span>Destination Folder</span>
+                <select id="hfDetailDestSelect">
+                  <option value="checkpoints">Checkpoints (/models/checkpoints)</option>
+                  <option value="loras">LoRAs (/models/loras)</option>
+                  <option value="vae">VAEs (/models/vae)</option>
+                  <option value="text_encoder">Text Encoders (/models/text_encoder)</option>
+                  <option value="embeddings">Embeddings (/models/embeddings)</option>
+                  <option value="upscalers">Upscalers (/models/upscalers)</option>
+                </select>
+              </label>
+
+              <label class="field compact" style="margin-top: 10px;">
+                <span>Save Filename</span>
+                <input type="text" id="hfDetailFilename" />
+              </label>
+
+              <div id="hfDetailTriggersWrap" class="civitai-detail-triggers hidden">
+                <div class="civitai-detail-triggers-head">
+                  <strong>Trigger Words</strong>
+                  <button type="button" id="hfDetailCopyTriggersBtn" class="btn ghost sm">Copy All</button>
+                </div>
+                <div id="hfDetailTriggersList" class="trigger-pills-wrap"></div>
+              </div>
+
+              <div class="civitai-detail-actions">
+                <button type="button" id="hfDetailDownloadBtn" class="btn primary">Download Model</button>
+                <a id="hfDetailExternalLink" href="#" target="_blank" rel="noopener" class="btn secondary">View on Hugging Face ↗</a>
               </div>
             </div>
           </div>

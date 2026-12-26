@@ -39,6 +39,7 @@ from app.models import (
     BulkCaptionRequest,
     CaptionUpdateRequest,
     CivitaiKeyRequest,
+    HfTokenRequest,
     DownloadCheckpointRequest,
     CaptionModeRequest,
     GenerateCaptionsRequest,
@@ -177,6 +178,7 @@ def api_health() -> dict[str, Any]:
         "gpu": gpu,
         "training_engine": "native",
         "has_civitai_key": session_secrets.has_civitai_key(),
+        "has_hf_token": session_secrets.has_hf_token(),
         "defaults": {
             "checkpoint": DEFAULT_CHECKPOINT,
             "vae": SDXL_FP16_FIX_VAE,
@@ -205,6 +207,45 @@ def clear_civitai_key() -> dict[str, Any]:
 @app.get("/api/session/civitai-key/status")
 def civitai_key_status() -> dict[str, Any]:
     return {"has_key": session_secrets.has_civitai_key()}
+
+
+# ---------------------------------------------------------------------------
+# Session-only Hugging Face Token (in-memory only, NEVER persisted)
+# ---------------------------------------------------------------------------
+
+@app.post("/api/session/hf-token")
+def set_hf_token(body: HfTokenRequest) -> dict[str, Any]:
+    session_secrets.set_hf_token(body.token)
+    configured = session_secrets.has_hf_token()
+    return {
+        "ok": True,
+        "configured": configured,
+        "has_token": configured,
+        "source": session_secrets.get_hf_token_source(),
+    }
+
+
+@app.delete("/api/session/hf-token")
+def clear_hf_token() -> dict[str, Any]:
+    session_secrets.clear_hf_token()
+    configured = session_secrets.has_hf_token()
+    return {
+        "ok": True,
+        "configured": configured,
+        "has_token": configured,
+        "source": session_secrets.get_hf_token_source(),
+    }
+
+
+@app.get("/api/session/hf-token")
+@app.get("/api/session/hf-token/status")
+def hf_token_status() -> dict[str, Any]:
+    configured = session_secrets.has_hf_token()
+    return {
+        "configured": configured,
+        "has_token": configured,
+        "source": session_secrets.get_hf_token_source(),
+    }
 
 
 # ---------------------------------------------------------------------------
