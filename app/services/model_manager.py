@@ -96,6 +96,54 @@ def allowed_extensions_for(category: str) -> set[str]:
     return set(ALLOWED_MODEL_EXTENSIONS)
 
 
+CATEGORY_ALIASES = {
+    "checkpoint": "checkpoints",
+    "lora": "loras",
+    "lycoris": "loras",
+    "locon": "loras",
+    "vaes": "vae",
+    "text_encoders": "text_encoder",
+    "textencoder": "text_encoder",
+    "embedding": "embeddings",
+    "upscaler": "upscalers",
+}
+
+
+def normalize_upload_category(category: str) -> str:
+    """Lower-case an upload destination and map common singular/alias spellings."""
+    cat = (category or "").strip().lower()
+    return CATEGORY_ALIASES.get(cat, cat)
+
+
+def detect_safetensors_category(path: Path, filename: Optional[str] = None) -> Optional[str]:
+    """Return the library category a .safetensors file clearly belongs to, or None.
+
+    ``filename`` is the destination name; upload staging files are named ``<id>.part``,
+    so the suffix check uses the destination name when given.
+
+    Only confident header detections are returned (LoRA/LoKr/DoRA -> loras, standalone
+    VAE -> vae, standalone CLIP-L/CLIP-G -> text_encoder, SDXL/SD1.5 checkpoint ->
+    checkpoints). Unknown layouts (e.g. textual-inversion embeddings, upscalers) return
+    None so the caller's chosen folder is kept.
+    """
+    if Path(filename or path.name).suffix.lower() != ".safetensors":
+        return None
+    try:
+        info = inspect_safetensors(path)
+    except Exception:
+        return None
+    arch = str(info.get("architecture") or "").strip().lower()
+    if info.get("is_lora") or arch == "lora":
+        return "loras"
+    if arch == "vae":
+        return "vae"
+    if arch in {"te1", "te2"}:
+        return "text_encoder"
+    if arch in {"sdxl", "sd15"}:
+        return "checkpoints"
+    return None
+
+
 def get_category_dir(category: str) -> Path:
     cat = (category or "").strip().lower()
     if cat not in VALID_CATEGORIES:
@@ -2251,7 +2299,7 @@ class ChunkedUploadManager:
         size_bytes: int,
         overwrite: bool = False,
     ) -> dict[str, Any]:
-        cat = (category or "").strip().lower()
+        cat = normalize_upload_category(category)
         dest_dir = get_category_dir(cat)  # validates category
         raw = (filename or "").replace("\\", "/").split("/")[-1].strip()
         if not raw:
@@ -2355,20 +2403,28 @@ class ChunkedUploadManager:
                 raise UploadConflictError(
                     f"Upload incomplete: received {received} of {total} bytes.", received_bytes=received
                 )
-            cat = str(meta["category"])
+            requested_cat = str(meta["category"])
+            cat = requested_cat
             safe_name = str(meta["filename"])
-            dest = resolve_safe_model_path(cat, safe_name)
             allow_overwrite = bool(meta.get("overwrite")) if overwrite is None else bool(overwrite)
-            if dest.exists() and not allow_overwrite:
-                raise UploadConflictError(
-                    f"{safe_name} already exists in {cat}. Confirm overwrite to replace it.",
-                    exists=True,
-                )
-            if dest.suffix.lower() == ".safetensors":
+            if Path(safe_name).suffix.lower() == ".safetensors":
                 ok, reason = validate_safetensors_file(part)
                 if not ok:
                     self._remove(part, meta_path)
                     raise ValueError(f"Uploaded file rejected: {reason}")
+                # Route by what the file actually is: a LoRA uploaded while the destination
+                # picker still says "checkpoints" belongs in models/loras, not checkpoints.
+                detected = detect_safetensors_category(part, safe_name)
+                if detected and detected != requested_cat:
+                    cat = detected
+                    safe_name = sanitize_model_filename(safe_name, category=cat)
+            dest = resolve_safe_model_path(cat, safe_name)
+            if dest.exists() and not allow_overwrite:
+                where = cat if cat == requested_cat else f"{cat} (detected as {CATEGORY_LABELS.get(cat, cat)})"
+                raise UploadConflictError(
+                    f"{safe_name} already exists in {where}. Confirm overwrite to replace it.",
+                    exists=True,
+                )
             os.replace(part, dest)
             meta_path.unlink(missing_ok=True)
         self._drop_lock(upload_id)
@@ -2376,6 +2432,8 @@ class ChunkedUploadManager:
         return {
             "ok": True,
             "category": cat,
+            "requested_category": requested_cat,
+            "rerouted": cat != requested_cat,
             "filename": safe_name,
             "path": str(dest),
             "size_bytes": st.st_size,

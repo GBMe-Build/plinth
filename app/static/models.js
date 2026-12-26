@@ -1760,6 +1760,12 @@
         uploadBtn.className = "btn secondary sm";
         uploadBtn.textContent = "Upload Model…";
         uploadBtn.onclick = () => {
+          const catSel = $("modelUploadCategory");
+          const viewCat = modelsState.installedCategory || "";
+          if (catSel && viewCat && Array.from(catSel.options).some((o) => o.value === viewCat)) {
+            catSel.value = viewCat;
+            syncUploadAcceptForCategory();
+          }
           const inp = $("modelUploadInput");
           if (inp) inp.click();
         };
@@ -2138,7 +2144,38 @@
       });
       uploadState.uploadId = null;
       setUploadProgress("Uploaded " + done.filename, 100, true);
-      toast("Uploaded " + done.filename + " → " + done.category + " (" + formatBytes(done.size_bytes) + ")");
+      const uploadCatLabels = {
+        checkpoints: "Checkpoints",
+        loras: "LoRAs",
+        vae: "VAEs",
+        text_encoder: "Text Encoders",
+        embeddings: "Embeddings",
+        upscalers: "Upscalers",
+      };
+      const catLabel = (c) => uploadCatLabels[c] || c;
+      toast(
+        "Uploaded " + done.filename + " → " + catLabel(done.category) + " (" + formatBytes(done.size_bytes) + ")" +
+          (done.rerouted
+            ? " — detected as " + catLabel(done.category) + ", saved there instead of " + catLabel(done.requested_category)
+            : "")
+      );
+      // If the file was saved to a different category than the one being viewed, switch
+      // the view (and the upload destination) so the new model is visible right away.
+      if (
+        done.category &&
+        modelsState.installedCategory &&
+        modelsState.installedCategory !== done.category
+      ) {
+        modelsState.installedCategory = done.category;
+        const pills = $("installedCategoryPills");
+        if (pills) {
+          pills.querySelectorAll(".chip").forEach((b) => b.classList.toggle("active", (b.dataset.cat || "") === done.category));
+        }
+      }
+      if (done.category && catSel && Array.from(catSel.options).some((o) => o.value === done.category)) {
+        catSel.value = done.category;
+        syncUploadAcceptForCategory();
+      }
       await loadInstalledModels();
       if (typeof window.refreshLocalModels === "function") window.refreshLocalModels();
       if (window.PlinthUpscale && typeof window.PlinthUpscale.refreshUpscalers === "function") {
@@ -2349,6 +2386,14 @@
       $("installedCategoryPills").querySelectorAll(".chip").forEach((btn) => {
         btn.onclick = () => {
           modelsState.installedCategory = btn.dataset.cat || "";
+          // Keep the "Upload to" destination in step with the category being viewed,
+          // so uploading while browsing LoRAs targets the LoRA folder.
+          const uploadSel = $("modelUploadCategory");
+          const pillCat = btn.dataset.cat || "";
+          if (uploadSel && pillCat && Array.from(uploadSel.options).some((o) => o.value === pillCat)) {
+            uploadSel.value = pillCat;
+            syncUploadAcceptForCategory();
+          }
           $("installedCategoryPills").querySelectorAll(".chip").forEach((b) => b.classList.remove("active"));
           btn.classList.add("active");
           loadInstalledModels();
