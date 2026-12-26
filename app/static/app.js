@@ -706,7 +706,7 @@ function updateUpscaleUI(img) {
 
   $("cropSizeReadout").textContent =
     "Source crop: " + cropPxW + "×" + cropPxH + " → Target: " + img.target_width + "×" + img.target_height;
-  const banner = $("upscaleWarningBanner");
+  const banner = $("trainerUpscaleWarningBanner");
   if (upscales) {
     banner.classList.remove("hidden");
     $("upscaleWarningText").textContent =
@@ -729,7 +729,7 @@ function renderCropper() {
     $("resetCropBtn").disabled = true;
     if ($("cropDeleteBtn")) $("cropDeleteBtn").disabled = true;
     $("cropZoomSlider").disabled = true;
-    $("upscaleWarningBanner").classList.add("hidden");
+    $("trainerUpscaleWarningBanner").classList.add("hidden");
     $("imageWarningsList").innerHTML = "";
     $("cropperMeta").textContent = "Select a photo on the left to adjust framing";
     updateCropperNav();

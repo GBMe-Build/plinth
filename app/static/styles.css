@@ -2712,9 +2712,12 @@ body.lightbox-open { overflow: hidden; }
   .gen-sampling-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .gen-sampling-4 .field > span {
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
   font-size: 12px;
 }
+.gen-sampling-4, .form-row-2, .form-row-3, .form-row-4 { align-items: end; }
+.gen-sampling-4 > .field, .form-row-2 > .field, .form-row-3 > .field, .form-row-4 > .field { min-width: 0; }
 
 /* Trainer Step 1: 4 compact goal chips + inline Civitai key */
 .goal-grid.goal-chips-row {
@@ -2919,8 +2922,8 @@ a.btn:focus-visible {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 10px;
-  padding: 12px 16px;
+  gap: 6px;
+  padding: 12px 14px;
   cursor: pointer;
   list-style: none;
   user-select: none;
@@ -3524,4 +3527,25 @@ a.btn:focus-visible {
   max-height: 320px;
   overflow-y: auto;
   padding-right: 2px;
+}
+
+/* Full-app UI sweep fixes */
+.form-row-2:has(> .field > #genOverridesDetails[open]) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.merge-presets-compact .merge-preset-load-group > select#mergePresetSelect {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 156px;
+}
+.installed-upload-row label.field > span {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.nav-mode-btn, .training-indicator-pill, .gpu-pill, .brand-sub { white-space: nowrap; }
+.topbar-left, .topbar-right, .primary-nav, .training-indicator-pill { flex-shrink: 0; }
+@media (max-width: 1179px) {
+  .topbar { gap: 10px; padding-left: 16px; padding-right: 16px; }
+  .nav-mode-btn { padding-left: 12px; padding-right: 12px; }
+  .brand-sub { display: none; }
 }
