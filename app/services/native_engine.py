@@ -892,7 +892,7 @@ class NativeEngineManager:
         *,
         progress_cb: Optional[Any] = None,
     ) -> dict[str, Any]:
-        gpu_coordinator.acquire("native")
+        gpu_coordinator.acquire_native(detail=str(payload.get("upscaler_model") or "upscale"))
         detail_strength = max(0.0, min(0.6, float(payload.get("detail_strength") or 0.0)))
         detail_ckpt_raw = str(payload.get("detail_checkpoint") or "auto").strip()
         detail_ckpt_path = ""
