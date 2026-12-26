@@ -613,3 +613,119 @@ def test_spandrel_architectures_import_when_available() -> None:
     import spandrel
 
     assert hasattr(spandrel, "ModelLoader")
+
+
+def test_upscale_again_reuses_original_source_not_upscaled_result() -> None:
+    """'Upscale Again' must reload the original source photo. Feeding the result back in
+    multiplies pixels by scale^2 per click, making each successive upscale slower."""
+    js = (Path(__file__).resolve().parents[1] / "app" / "static" / "upscale.js").read_text(encoding="utf-8")
+    start = js.index("async function upscaleResultAgain()")
+    body = js[start : js.index("\n  }\n", start)]
+    assert "job.source_url" in body
+    assert "job.result_url" not in body
+    assert "sourcePath: url" in body
+
+
+class _FakePipe:
+    def __init__(self, device: str = "cuda:0") -> None:
+        self.device = device
+        self.moves: list[str] = []
+
+    def to(self, device: str) -> "_FakePipe":
+        self.moves.append(str(device))
+        self.device = "cuda:0" if str(device).startswith("cuda") else str(device)
+        return self
+
+
+def test_upscale_offloads_resident_pipeline_and_restores_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A checkpoint left loaded by Generate is moved off the GPU while spandrel runs and put back after."""
+    import sys
+    import types
+
+    from app.services.native_worker import NativeWorker
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: True,
+        synchronize=lambda: None,
+        empty_cache=lambda: None,
+        ipc_collect=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    worker = NativeWorker(cancel_flag_path="")
+    pipe = _FakePipe("cuda:0")
+    worker.pipe = pipe
+    worker.img2img_pipe = pipe
+
+    seen: dict[str, list[str]] = {}
+    def spy_upscale(*args, **kwargs):
+        seen["during"] = list(pipe.moves)
+        img = args[0]
+        return img.resize((args[2], args[3]), Image.Resampling.LANCZOS)
+
+    monkeypatch.setattr("app.services.native_worker._upscale_image", spy_upscale)
+    src = Image.open(io.BytesIO(_make_gradient_png(32, 40))).convert("RGB")
+    buf = io.BytesIO()
+    src.save(buf, format="PNG")
+    import base64
+
+    res = worker.handle_upscale(
+        {
+            "image_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
+            "upscaler_model": "Lanczos",
+            "scale": 2.0,
+            "detail_strength": 0.0,
+        }
+    )
+    assert res["output_width"] == 64 and res["output_height"] == 80
+    assert seen["during"] == ["cpu"], "pipeline should be on CPU while the upscaler runs"
+    assert pipe.moves == ["cpu", "cuda"], "pipeline should be restored to CUDA after the upscale"
+    assert str(pipe.device).startswith("cuda")
+
+
+def test_repeated_upscale_runs_keep_constant_size_and_flat_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Five consecutive upscale jobs through the real job manager + worker handle_upscale:
+    output dimensions stay constant (no compounding) and memory does not grow run over run."""
+    import gc
+    import tracemalloc
+
+    from app.services import native_engine as ne_mod
+    from app.services.native_worker import NativeWorker
+
+    monkeypatch.setenv("STUDIO_WORKSPACE_ROOT", str(tmp_path))
+    worker = NativeWorker(cancel_flag_path=str(tmp_path / "cancel.flag"))
+
+    def inproc_send(cmd, payload=None, *, progress_cb=None):
+        assert cmd == "upscale"
+        return {"ok": True, "result": worker.handle_upscale(dict(payload or {}))}
+
+    monkeypatch.setattr(ne_mod.native_engine, "_send_command", inproc_send)
+
+    src_bytes = _make_gradient_png(96, 128)
+    durations: list[float] = []
+    peaks: list[int] = []
+    dims: list[tuple[int, int]] = []
+    for _ in range(5):
+        gc.collect()
+        tracemalloc.start()
+        t0 = time.perf_counter()
+        job = upscale_job_manager.start_job(
+            image_bytes=src_bytes,
+            original_filename="repeat.png",
+            upscaler_model="Lanczos",
+            scale=2.0,
+        )
+        done = _wait_job(job["job_id"])
+        durations.append(time.perf_counter() - t0)
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        peaks.append(peak)
+        assert done["status"] == "done", done
+        dims.append((done["output_width"], done["output_height"]))
+        assert done["source_url"].endswith("/source")
+
+    assert dims == [(192, 256)] * 5, dims
+    # Later runs must not balloon: allow generous slack for scheduler noise, reject growth trends.
+    assert max(durations[1:]) < max(0.5, durations[0] * 4 + 0.5), durations
+    assert peaks[-1] < peaks[0] * 1.5 + 2_000_000, peaks
