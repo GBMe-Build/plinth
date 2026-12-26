@@ -896,14 +896,18 @@ class NativeEngineManager:
         detail_strength = max(0.0, min(0.6, float(payload.get("detail_strength") or 0.0)))
         detail_ckpt_raw = str(payload.get("detail_checkpoint") or "auto").strip()
         detail_ckpt_path = ""
+        with self._lock:
+            loaded_ckpt = self._loaded_checkpoint
+            loaded_vae = self._loaded_vae
         if detail_strength > 0.0:
             if detail_ckpt_raw.lower() in ("", "auto"):
-                with self._lock:
-                    loaded = self._loaded_checkpoint
-                if loaded and Path(loaded).is_file():
-                    detail_ckpt_path = loaded
+                if loaded_ckpt and Path(loaded_ckpt).is_file():
+                    detail_ckpt_path = loaded_ckpt
                 else:
-                    detail_ckpt_path = str(self.resolve_checkpoint_path(""))
+                    raise ValueError(
+                        "No checkpoint is currently loaded in Generate. "
+                        "Load a checkpoint in Generate or choose a Detail checkpoint under Advanced."
+                    )
             else:
                 detail_ckpt_path = str(self.resolve_checkpoint_path(detail_ckpt_raw))
 
@@ -929,6 +933,7 @@ class NativeEngineManager:
                 "scale": float(payload.get("scale", 2.0)),
                 "detail_strength": detail_strength,
                 "detail_checkpoint_path": detail_ckpt_path,
+                "vae_path": payload.get("vae_path") or loaded_vae,
                 "tile_size": int(payload.get("tile_size") or 512),
                 "tile_overlap": int(payload.get("tile_overlap") or 64),
                 "output_format": payload.get("output_format") or "png",

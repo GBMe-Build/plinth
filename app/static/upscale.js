@@ -175,8 +175,16 @@
           if (prev && filtered.includes(prev)) {
             sel.value = prev;
           } else {
-            const ultra = filtered.find((u) => u.toLowerCase().includes("4x-ultrasharp") || u.toLowerCase().includes("ultrasharp"));
-            sel.value = ultra || filtered[0];
+            const findPref = (needles) =>
+              filtered.find((u) => {
+                const low = u.toLowerCase();
+                return needles.some((n) => low.includes(n));
+              });
+            const preferred =
+              findPref(["4xrealwebphoto_v4_dat2", "realwebphoto"]) ||
+              findPref(["4xnomos2_hq_dat2", "nomos2_hq", "nomos2"]) ||
+              findPref(["4x-ultrasharp", "ultrasharp"]);
+            sel.value = preferred || filtered[0];
           }
         }
       }
@@ -385,13 +393,13 @@
     if (hint) {
       hint.classList.remove("upscale-detail-warn");
       if (val <= 0.001) {
-        hint.textContent = "Pure upscale (no diffusion)";
+        hint.textContent = "Pure upscale (exact original, no diffusion)";
       } else if (val <= 0.25) {
-        hint.textContent = "Subtle texture & detail";
+        hint.textContent = "Locked micro-detail (color & structure preserved)";
       } else if (val <= 0.45) {
-        hint.textContent = "Stronger re-detailing";
+        hint.textContent = "Stronger micro-texture (color & lighting locked)";
       } else {
-        hint.textContent = "May change the photo noticeably";
+        hint.textContent = "Heavy micro-detail (may look over-textured)";
         hint.classList.add("upscale-detail-warn");
       }
     }
@@ -546,9 +554,20 @@
     const saveBtn = $("upscaleSaveGalleryBtn");
     const pngBtn = $("upscaleSendPngInfoBtn");
     const metaEl = $("upscaleResultMeta");
+    const warnEl = $("upscaleWarningBanner");
     if (!footer) return;
 
     footer.classList.remove("hidden");
+    if (warnEl) {
+      const warnText = String(job.warning || "").trim();
+      if (warnText) {
+        warnEl.textContent = warnText;
+        warnEl.classList.remove("hidden");
+      } else {
+        warnEl.textContent = "";
+        warnEl.classList.add("hidden");
+      }
+    }
     const fmt = String(job.output_format || "png").toUpperCase();
     const dims = (job.output_width || 0) + "×" + (job.output_height || 0);
     if (dlBtn) {
@@ -852,7 +871,7 @@
         const statusEl = $("upscaleQuickDownloadStatus");
         if (btn) btn.disabled = true;
         if (statusEl) {
-          statusEl.textContent = "Starting 4x-UltraSharp download from Hugging Face…";
+          statusEl.textContent = "Starting recommended upscaler download from Hugging Face…";
           statusEl.classList.remove("hidden");
         }
         try {

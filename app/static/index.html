@@ -556,9 +556,9 @@
             </div>
             <div id="upscaleNoModelEmpty" class="empty-state-actionable upscale-inline-empty hidden">
               <h3>No upscaler installed</h3>
-              <p>Install an upscaler model (such as 4x-UltraSharp) to run photo upscaling.</p>
+              <p>Install a photo upscaler model (such as 4x-RealWebPhoto v4) to run photo upscaling.</p>
               <div class="empty-state-actions">
-                <button type="button" id="upscaleQuickDownloadBtn" class="btn primary sm">Download 4x-UltraSharp</button>
+                <button type="button" id="upscaleQuickDownloadBtn" class="btn primary sm">Download 4x-RealWebPhoto v4</button>
                 <button type="button" id="upscaleGetModelBtn" class="btn secondary sm">Browse Upscalers →</button>
               </div>
               <div id="upscaleQuickDownloadStatus" class="muted small hidden" role="status" aria-live="polite"></div>
@@ -585,7 +585,7 @@
                 <strong id="upscaleDetailVal" class="mono small">0.00</strong>
               </div>
               <input type="range" id="upscaleDetailSlider" min="0" max="0.6" step="0.05" value="0" />
-              <small id="upscaleDetailHint" class="hint">Pure upscale (no diffusion)</small>
+              <small id="upscaleDetailHint" class="hint">Pure upscale (exact original, no diffusion)</small>
             </div>
           </div>
 
@@ -703,6 +703,7 @@
 
             <!-- Footer -->
             <div id="upscaleResultFooter" class="upscale-result-footer hidden">
+              <div id="upscaleWarningBanner" class="alert amber hidden" role="status" aria-live="polite" style="margin-bottom: 8px;"></div>
               <div class="upscale-footer-actions">
                 <a id="upscaleDownloadBtn" class="btn primary sm" href="#" download>Download PNG</a>
                 <button type="button" id="upscaleSaveGalleryBtn" class="btn secondary sm">Save to Gallery</button>

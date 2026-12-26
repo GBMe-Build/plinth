@@ -352,3 +352,229 @@ def test_upscale_job_runner_uses_real_gpu_coordinator(tmp_path: Path, monkeypatc
     finally:
         gpu_coordinator.register_live_checker("training", lambda: False)
         gpu_coordinator.reset()
+# ---------------------------------------------------------------------------
+# 5. CIE LAB High-Pass Luminance-Only Fidelity Lock
+# ---------------------------------------------------------------------------
+
+
+def _compute_ssim_1d(xs: list[float], ys: list[float], data_range: float = 100.0) -> float:
+    n = len(xs)
+    assert n == len(ys) and n > 0
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    vx = sum((x - mx) ** 2 for x in xs) / n
+    vy = sum((y - my) ** 2 for y in ys) / n
+    cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / n
+    c1 = (0.01 * data_range) ** 2
+    c2 = (0.03 * data_range) ** 2
+    return ((2.0 * mx * my + c1) * (2.0 * cov + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2))
+
+
+def test_lab_highpass_locks_chroma_and_lowpass_luminance_while_transferring_microdetail() -> None:
+    import math
+    from app.services.native_worker import (
+        _gaussian_blur_2d_py,
+        _rgb_pixel_to_lab,
+        apply_lab_highpass_detail,
+    )
+
+    w, h = 96, 96
+    # Base image: smooth portrait-like color/luminance gradient (warm skin tone to cool background)
+    base_bytes = bytearray(w * h * 3)
+    det_bytes = bytearray(w * h * 3)
+    for y in range(h):
+        for x in range(w):
+            r = int(100 + 80 * (x / (w - 1)))
+            g = int(85 + 60 * (y / (h - 1)))
+            b = int(70 + 75 * (1.0 - x / (w - 1)))
+            idx = (y * w + x) * 3
+            base_bytes[idx] = r
+            base_bytes[idx + 1] = g
+            base_bytes[idx + 2] = b
+
+            # Synthetic detail image: HUGE color cast (+45 green, -35 red, +30 blue),
+            # brightness shift (+25), PLUS fine high-frequency micro-texture (+/-14 checkerboard/ripple)
+            hf_ripple = int(round(14.0 * math.sin(x * math.pi * 0.5) * math.cos(y * math.pi * 0.5)))
+            det_bytes[idx] = max(0, min(255, r - 35 + 25 + hf_ripple))
+            det_bytes[idx + 1] = max(0, min(255, g + 45 + 25 + hf_ripple))
+            det_bytes[idx + 2] = max(0, min(255, b + 30 + 25 + hf_ripple))
+
+    base_img = Image.frombytes("RGB", (w, h), bytes(base_bytes))
+    detail_img = Image.frombytes("RGB", (w, h), bytes(det_bytes))
+
+    # detail_strength=0.0 must be an exact pixel no-op
+    noop = apply_lab_highpass_detail(base_img, detail_img, 0.0)
+    assert noop.tobytes() == base_img.tobytes()
+
+    # detail_strength=0.25 locks chroma and low-pass luminance while transferring HF micro-detail
+    out_img = apply_lab_highpass_detail(base_img, detail_img, 0.25)
+    assert out_img.size == base_img.size
+
+    base_px = base_img.tobytes()
+    out_px = out_img.tobytes()
+    L_base, a_base, b_base = [], [], []
+    L_out, a_out, b_out = [], [], []
+    for i in range(w * h):
+        b3 = i * 3
+        lb, ab, bb = _rgb_pixel_to_lab(base_px[b3], base_px[b3 + 1], base_px[b3 + 2])
+        lo, ao, bo = _rgb_pixel_to_lab(out_px[b3], out_px[b3 + 1], out_px[b3 + 2])
+        L_base.append(lb)
+        a_base.append(ab)
+        b_base.append(bb)
+        L_out.append(lo)
+        a_out.append(ao)
+        b_out.append(bo)
+
+    # 1. Chroma (a, b) is locked to base_img (only uint8 RGB rounding tolerance)
+    mean_da = sum(abs(x - y) for x, y in zip(a_base, a_out)) / len(a_base)
+    mean_db = sum(abs(x - y) for x, y in zip(b_base, b_out)) / len(b_base)
+    assert mean_da < 0.6, f"Chroma a drifted: mean_da={mean_da}"
+    assert mean_db < 0.6, f"Chroma b drifted: mean_db={mean_db}"
+
+    # 2. Low-pass luminance (sigma=4px) preserves structure & lighting: SSIM >= 0.995
+    Lb_lp = _gaussian_blur_2d_py(L_base, w, h, 4.0)
+    Lo_lp = _gaussian_blur_2d_py(L_out, w, h, 4.0)
+    ssim_lp = _compute_ssim_1d(Lb_lp, Lo_lp, data_range=100.0)
+    assert ssim_lp >= 0.995, f"Low-pass luminance SSIM too low: {ssim_lp}"
+
+    # 3. High-frequency micro-detail WAS transferred (output differs from base at pixel level)
+    mean_dL = sum(abs(x - y) for x, y in zip(L_base, L_out)) / len(L_base)
+    assert mean_dL > 0.5, f"Expected high-frequency micro-detail transfer, got mean_dL={mean_dL}"
+
+
+# ---------------------------------------------------------------------------
+# 6. Strict spandrel Error Handling (No Silent Lanczos Fallback)
+# ---------------------------------------------------------------------------
+
+
+def test_missing_or_failing_spandrel_model_raises_instead_of_lanczos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+    from app.services.native_worker import _upscale_image
+
+    src = Image.new("RGB", (32, 32), (120, 140, 160))
+
+    # Missing model must raise RuntimeError (never silently return Lanczos)
+    with pytest.raises(RuntimeError, match="not found"):
+        _upscale_image(src, "4xRealWebPhoto_v4_dat2", 64, 64, [tmp_path])
+
+    # Present model file where spandrel fails to load must raise RuntimeError
+    fake_model = tmp_path / "4xRealWebPhoto_v4_dat2.safetensors"
+    fake_model.write_bytes(b"corrupt")
+
+    fake_spandrel = types.ModuleType("spandrel")
+    class _BrokenLoader:
+        def load_from_file(self, path: str) -> Any:
+            raise ValueError("simulated corrupt weights")
+    fake_spandrel.ModelLoader = _BrokenLoader  # type: ignore[attr-defined]
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+    fake_np = types.ModuleType("numpy")
+    monkeypatch.setitem(sys.modules, "spandrel", fake_spandrel)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "numpy", fake_np)
+
+    with pytest.raises(RuntimeError, match="failed"):
+        _upscale_image(src, "4xRealWebPhoto_v4_dat2", 64, 64, [tmp_path])
+
+    # Explicit "Lanczos" still works cleanly
+    out = _upscale_image(src, "Lanczos", 64, 64, [tmp_path])
+    assert out.size == (64, 64)
+
+
+# ---------------------------------------------------------------------------
+# 7. EXIF Orientation Transpose on Upload
+# ---------------------------------------------------------------------------
+
+
+def test_upscale_job_applies_exif_orientation_transpose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.upscale_jobs import UpscaleJobManager
+
+    monkeypatch.setenv("STUDIO_WORKSPACE_ROOT", str(tmp_path))
+
+    # Create a 60x30 JPEG with EXIF Orientation=6 (90 deg CW -> should become 30x60)
+    raw_im = Image.new("RGB", (60, 30), (180, 110, 90))
+    exif = raw_im.getexif()
+    exif[274] = 6  # Orientation tag = Rotate 90 CW
+    buf = io.BytesIO()
+    raw_im.save(buf, format="JPEG", exif=exif.tobytes())
+    jpeg_bytes = buf.getvalue()
+
+    def _fake_upscale(payload: dict[str, Any], *, progress_cb: Any = None) -> dict[str, Any]:
+        with Image.open(payload["image_path"]) as src:
+            assert src.size == (30, 60), f"Expected transposed 30x60, got {src.size}"
+            out = src.resize((60, 120), Image.Resampling.LANCZOS)
+        out.save(payload["output_path"], format="PNG")
+        return {
+            "output_path": payload["output_path"],
+            "output_width": 60,
+            "output_height": 120,
+            "warning": "",
+        }
+
+    monkeypatch.setattr("app.services.upscale_jobs.native_engine.upscale", _fake_upscale)
+    mgr = UpscaleJobManager()
+    job = mgr.start_job(
+        image_bytes=jpeg_bytes,
+        original_filename="rotated.jpg",
+        upscaler_model="Lanczos",
+        scale=2.0,
+    )
+    assert job["source_width"] == 30
+    assert job["source_height"] == 60
+    assert job["output_width"] == 60
+    assert job["output_height"] == 120
+
+    deadline = time.time() + 5.0
+    final_job = job
+    while time.time() < deadline:
+        cur = mgr.get_job(job["job_id"])
+        assert cur is not None
+        final_job = cur
+        if cur["status"] != "running":
+            break
+        time.sleep(0.05)
+    assert final_job["status"] == "done"
+
+
+# ---------------------------------------------------------------------------
+# 8. Auto Detail Checkpoint Guardrail & Pony Checkpoint Warning
+# ---------------------------------------------------------------------------
+
+
+def test_auto_detail_checkpoint_errors_when_no_checkpoint_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.native_engine import NativeEngineManager
+    from app.services.native_worker import _detect_detail_checkpoint_warning
+
+    monkeypatch.setenv("STUDIO_WORKSPACE_ROOT", str(tmp_path))
+    ckpt_dir = tmp_path / "models" / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    # Even though a checkpoint exists on disk, "auto" must NOT silently grab it
+    (ckpt_dir / "ponyDiffusionV6XL.safetensors").write_bytes(b"FAKE")
+
+    mgr = NativeEngineManager()
+    mgr._loaded_checkpoint = None
+    monkeypatch.setattr("app.services.native_engine.gpu_coordinator.acquire_native", lambda **kw: None)
+
+    with pytest.raises(ValueError, match="No checkpoint is currently loaded"):
+        mgr.upscale(
+            {
+                "image_path": str(tmp_path / "in.png"),
+                "output_path": str(tmp_path / "out.png"),
+                "upscaler_model": "Lanczos",
+                "scale": 2.0,
+                "detail_strength": 0.15,
+                "detail_checkpoint": "auto",
+            }
+        )
+
+    # Verify Pony/anime warning detection
+    assert "Pony/anime" in _detect_detail_checkpoint_warning("/workspace/models/checkpoints/ponyDiffusionV6XL.safetensors")
+    assert "Pony/anime" in _detect_detail_checkpoint_warning("/workspace/models/checkpoints/illustriousXL_v10.safetensors")
+    assert _detect_detail_checkpoint_warning("/workspace/models/checkpoints/RealTastic_Pro_V2.safetensors") == ""
