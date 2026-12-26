@@ -46,9 +46,6 @@ class DownloadManager:
         file_id: Optional[str] = None,
         filename: Optional[str] = None,
     ) -> dict[str, Any]:
-        api_key = session_secrets.get_civitai_key()
-        if not api_key:
-            raise ValueError("Civitai API key is required for this session before downloading.")
 
         clean_version = re.sub(r"[^0-9]", "", str(version_id).strip())
         if not clean_version:
@@ -96,9 +93,6 @@ class DownloadManager:
         default_filename: str,
     ) -> None:
         api_key = session_secrets.get_civitai_key()
-        if not api_key:
-            self._update(job_id, status="error", error="Civitai API key cleared before download started.")
-            return
 
         hosts = ["https://civitai.com", "https://civitai.red"]
         query = f"?type=Model&format=SafeTensor"
@@ -107,10 +101,11 @@ class DownloadManager:
             if clean_fid:
                 query += f"&fileId={clean_fid}"
 
-        headers = {
-            "Authorization": f"Bearer {api_key}",
+        headers: dict[str, str] = {
             "User-Agent": "SDXL-LoRA-Studio/1.0",
         }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
 
         last_error = "Download failed"
         for host in hosts:
@@ -197,6 +192,11 @@ class DownloadManager:
         dest_dir.mkdir(parents=True, exist_ok=True)
         with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, read=120.0)) as client:
             with client.stream("GET", url, headers=headers) as resp:
+                if resp.status_code in (401, 403):
+                    raise RuntimeError(
+                        f"HTTP {resp.status_code}: CivitAI rejected this download (gated or requires login). "
+                        "Add your CivitAI API key in Models → Browse CivitAI, then retry."
+                    )
                 if resp.status_code >= 400:
                     raise RuntimeError(f"HTTP {resp.status_code}")
 

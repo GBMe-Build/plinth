@@ -3364,7 +3364,7 @@ a.btn:focus-visible {
 
 /* Hugging Face Direct Download Panel & Recommended Upscalers Strip */
 .hf-download-card {
-  max-width: 920px;
+  width: 100%;
 }
 .hf-or-divider {
   display: flex;
@@ -3423,4 +3423,93 @@ a.btn:focus-visible {
 }
 .recommended-upscaler-action {
   flex-shrink: 0;
+}
+
+
+/* Browse HF & CivitAI toolbar key button alignment */
+.civitai-unified-bar .toolbar-key-wrap {
+  margin-left: auto;
+}
+.model-card-pill.gated {
+  background: rgba(245, 158, 11, 0.92);
+  color: #111827;
+  font-weight: 700;
+}
+.model-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+.model-card-tag {
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Expandable Compact Downloads Bar */
+.models-download-bar {
+  margin-bottom: 16px;
+  padding: 8px 14px;
+}
+.models-download-compact-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 30px;
+  flex-wrap: wrap;
+}
+.models-download-featured {
+  flex: 1 1 260px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.models-download-featured-name {
+  font-weight: 600;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 260px;
+}
+.models-download-featured-prog {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 120px;
+  flex: 0 1 160px;
+}
+.models-download-featured-prog .progress-track {
+  flex: 1;
+  height: 6px;
+}
+.models-download-featured-pct {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.models-download-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.models-download-bar.expanded .models-download-list {
+  margin-top: 10px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding-right: 2px;
 }

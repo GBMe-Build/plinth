@@ -30,6 +30,10 @@ class CivitaiKeyRequest(BaseModel):
     api_key: str = Field(..., min_length=1)
 
 
+class HfTokenRequest(BaseModel):
+    token: str = Field(..., min_length=1)
+
+
 class DownloadCheckpointRequest(BaseModel):
     version_id: str = Field(default="3522815")
     file_id: Optional[str] = Field(default=None)

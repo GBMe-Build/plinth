@@ -245,16 +245,6 @@ async function init() {
 }
 
 function updateCivitaiBadge(hasKey) {
-  const badge = $("civitaiKeyBadge");
-  if (badge) {
-    if (hasKey) {
-      badge.textContent = "Active in RAM";
-      badge.className = "badge emerald";
-    } else {
-      badge.textContent = "Not set";
-      badge.className = "badge slate";
-    }
-  }
   const modelsBadge = $("modelsApiKeyStatus");
   if (modelsBadge) {
     if (hasKey) {
@@ -2034,30 +2024,6 @@ function wireEvents() {
   document.querySelectorAll("#vaeModeGroup .seg-btn").forEach((b) => {
     b.onclick = () => setVaeMode(b.dataset.value);
   });
-
-  $("saveKeyBtn").onclick = async () => {
-    const key = $("civitaiApiKey").value.trim();
-    if (!key) return showToast("Paste your CivitAI API key first.");
-    try {
-      await api("/api/session/civitai-key", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ api_key: key }),
-      });
-      $("civitaiApiKey").value = "";
-      updateCivitaiBadge(true);
-      showToast("CivitAI API key stored in session memory only.");
-    } catch (err) {
-      showToast(err.message);
-    }
-  };
-
-  $("clearKeyBtn").onclick = async () => {
-    await api("/api/session/civitai-key", { method: "DELETE" });
-    $("civitaiApiKey").value = "";
-    updateCivitaiBadge(false);
-    showToast("CivitAI API key cleared from memory.");
-  };
 
   $("downloadCheckpointBtn").onclick = async () => {
     try {
