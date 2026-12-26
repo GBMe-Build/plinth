@@ -20,6 +20,7 @@ from app.services.model_manager import (
     VALID_CATEGORIES,
     UploadConflictError,
     chunked_upload_manager,
+    get_recommended_upscalers,
     model_manager,
     resolve_safe_model_path,
 )
@@ -43,6 +44,18 @@ class StartModelDownloadRequest(BaseModel):
     trigger_words: list[str] = Field(default_factory=list)
     recommended_weight: Optional[float] = None
     preview_url: str = ""
+
+
+class StartHuggingFaceDownloadRequest(BaseModel):
+    url: Optional[str] = None
+    repo_id: Optional[str] = None
+    filename: Optional[str] = None
+    revision: str = Field(default="main")
+    category: str = Field(default="checkpoints")
+    save_filename: Optional[str] = None
+    model_name: str = ""
+    expected_size_bytes: int = 0
+    hf_token: Optional[str] = None
 
 
 class UpdateModelMetadataRequest(BaseModel):
@@ -169,6 +182,34 @@ def api_start_model_download(body: StartModelDownloadRequest) -> dict[str, Any]:
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/api/models/huggingface/download")
+def api_start_huggingface_download(body: StartHuggingFaceDownloadRequest) -> dict[str, Any]:
+    if body.category.strip().lower() not in VALID_CATEGORIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid destination folder: {body.category!r}. Must be one of {', '.join(VALID_CATEGORIES)}.",
+        )
+    try:
+        return model_manager.start_huggingface_download(
+            url=body.url,
+            repo_id=body.repo_id,
+            filename=body.filename,
+            revision=body.revision,
+            category=body.category,
+            save_filename=body.save_filename,
+            model_name=body.model_name,
+            expected_size_bytes=body.expected_size_bytes,
+            hf_token=body.hf_token,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/api/models/upscalers/recommended")
+def api_list_recommended_upscalers() -> dict[str, Any]:
+    return {"items": get_recommended_upscalers()}
 
 
 @router.get("/api/models/downloads")

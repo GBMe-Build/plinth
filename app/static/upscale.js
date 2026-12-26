@@ -846,6 +846,66 @@
       };
     }
 
+    if ($("upscaleQuickDownloadBtn")) {
+      $("upscaleQuickDownloadBtn").onclick = async () => {
+        const btn = $("upscaleQuickDownloadBtn");
+        const statusEl = $("upscaleQuickDownloadStatus");
+        if (btn) btn.disabled = true;
+        if (statusEl) {
+          statusEl.textContent = "Starting 4x-UltraSharp download from Hugging Face…";
+          statusEl.classList.remove("hidden");
+        }
+        try {
+          const rec = await uApi("/api/models/upscalers/recommended");
+          const items = Array.isArray(rec.items) ? rec.items : [];
+          const pick = items.find((x) => x.recommended_default) || items[0];
+          if (!pick) throw new Error("No recommended upscaler available.");
+          const job = await uApi("/api/models/huggingface/download", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              url: pick.download_url,
+              category: "upscalers",
+              save_filename: pick.filename,
+              model_name: pick.name,
+              expected_size_bytes: pick.size_bytes || 0,
+            }),
+          });
+          toast("Downloading " + pick.name + "…");
+          const poll = async () => {
+            const st = await uApi("/api/models/downloads/" + encodeURIComponent(job.job_id));
+            if (st.status === "completed") {
+              if (statusEl) statusEl.classList.add("hidden");
+              if (btn) btn.disabled = false;
+              await refreshUpscalers();
+              toast(pick.name + " installed and ready!");
+              return;
+            }
+            if (st.status === "error" || st.status === "cancelled") {
+              if (statusEl) statusEl.textContent = st.error || "Download stopped.";
+              if (btn) btn.disabled = false;
+              return;
+            }
+            const pct = Math.round(Number(st.percent) || 0);
+            if (statusEl) {
+              statusEl.textContent =
+                st.status === "verifying"
+                  ? "Verifying " + pick.name + "…"
+                  : "Downloading " + pick.name + (pct > 0 ? "… " + pct + "%" : "…");
+            }
+            setTimeout(poll, 1200);
+          };
+          setTimeout(poll, 800);
+        } catch (err) {
+          if (statusEl) {
+            statusEl.textContent = err.message || "Could not start download.";
+            statusEl.classList.remove("hidden");
+          }
+          if (btn) btn.disabled = false;
+        }
+      };
+    }
+
     const scaleSeg = $("upscaleScaleSeg");
     if (scaleSeg) {
       scaleSeg.querySelectorAll(".seg-btn").forEach((btn) => {

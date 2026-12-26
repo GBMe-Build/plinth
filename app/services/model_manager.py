@@ -26,7 +26,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 import httpx
 
@@ -234,6 +234,181 @@ def _looks_like_html_or_json(chunk: bytes) -> bool:
 def _is_civitai_auth_host(url: str) -> bool:
     host = (urlparse(url).hostname or "").lower()
     return host in CIVITAI_ALLOWED_AUTH_HOSTS
+
+
+HUGGINGFACE_HOSTS = {"huggingface.co", "www.huggingface.co", "hf.co"}
+_HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_HF_REV_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
+
+
+def _is_huggingface_host(url: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.scheme.lower() == "https" and (parsed.hostname or "").lower() in HUGGINGFACE_HOSTS
+
+
+def normalize_huggingface_download(
+    *,
+    url: Optional[str] = None,
+    repo_id: Optional[str] = None,
+    filename: Optional[str] = None,
+    revision: Optional[str] = None,
+) -> dict[str, str]:
+    """Validate and normalize a Hugging Face file URL or (repo_id, filename) into a canonical /resolve/ URL."""
+    raw_url = (url or "").strip()
+    if raw_url:
+        parsed = urlparse(raw_url)
+        if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() not in HUGGINGFACE_HOSTS:
+            raise ValueError(
+                "Only HTTPS Hugging Face URLs (https://huggingface.co/... or https://hf.co/...) are supported."
+            )
+        parts = [p for p in parsed.path.split("/") if p != ""]
+        if any(p in (".", "..") or ".." in unquote(p) for p in parts):
+            raise ValueError("Invalid path traversal in Hugging Face URL.")
+        if len(parts) < 5:
+            raise ValueError(
+                "Hugging Face URL must point to a file (e.g. https://huggingface.co/owner/repo/blob/main/file.safetensors)."
+            )
+        owner, repo, mode, rev = parts[0], parts[1], parts[2].lower(), parts[3]
+        if mode not in ("resolve", "blob", "raw"):
+            raise ValueError(
+                "Hugging Face URL must be a file /blob/ or /resolve/ link (not a repo homepage or tree URL)."
+            )
+        norm_repo = f"{owner}/{repo}"
+        if not _HF_REPO_ID_RE.match(norm_repo):
+            raise ValueError(f"Invalid Hugging Face repository ID: {norm_repo!r}.")
+        if not _HF_REV_RE.match(rev) or ".." in rev:
+            raise ValueError(f"Invalid Hugging Face revision: {rev!r}.")
+        file_parts = parts[4:]
+        decoded_parts = [unquote(seg) for seg in file_parts]
+        if any(not seg or seg in (".", "..") or "/" in seg or "\\" in seg for seg in decoded_parts):
+            raise ValueError("Invalid file path in Hugging Face URL.")
+        encoded_path = "/".join(quote(seg, safe="") for seg in decoded_parts)
+        return {
+            "download_url": f"https://huggingface.co/{norm_repo}/resolve/{rev}/{encoded_path}",
+            "repo_id": norm_repo,
+            "revision": rev,
+            "repo_path": "/".join(decoded_parts),
+            "filename": decoded_parts[-1],
+        }
+
+    norm_repo = (repo_id or "").strip().strip("/")
+    raw_file = (filename or "").strip().lstrip("/")
+    rev = (revision or "main").strip() or "main"
+    if not norm_repo or not raw_file:
+        raise ValueError("Provide either a Hugging Face file URL, or both Repo ID (owner/repo) and Filename.")
+    if not _HF_REPO_ID_RE.match(norm_repo):
+        raise ValueError(f"Invalid Hugging Face repository ID: {norm_repo!r}. Expected 'owner/repo'.")
+    if not _HF_REV_RE.match(rev) or ".." in rev:
+        raise ValueError(f"Invalid Hugging Face revision: {rev!r}.")
+    file_parts = [p for p in raw_file.split("/") if p != ""]
+    if not file_parts or any(p in (".", "..") or "\\" in p for p in file_parts):
+        raise ValueError(f"Invalid file path inside repository: {raw_file!r}.")
+    encoded_path = "/".join(quote(seg, safe="") for seg in file_parts)
+    return {
+        "download_url": f"https://huggingface.co/{norm_repo}/resolve/{rev}/{encoded_path}",
+        "repo_id": norm_repo,
+        "revision": rev,
+        "repo_path": "/".join(file_parts),
+        "filename": file_parts[-1],
+    }
+
+
+RECOMMENDED_UPSCALERS: list[dict[str, Any]] = [
+    {
+        "id": "4x-ultrasharp",
+        "name": "4x-UltraSharp",
+        "description": "Sharp, versatile 4x upscaler for portraits and general photography.",
+        "repo_id": "Kim2091/UltraSharp",
+        "filename": "4x-UltraSharp.pth",
+        "download_url": "https://huggingface.co/Kim2091/UltraSharp/resolve/main/4x-UltraSharp.pth",
+        "size_bytes": 66961958,
+        "architecture": "ESRGAN",
+        "scale": 4,
+        "recommended_default": True,
+    },
+    {
+        "id": "4x-nmkd-superscale-sp",
+        "name": "4x-NMKD-Superscale (SP)",
+        "description": "Natural photo realism with clean edges and subtle organic texture.",
+        "repo_id": "gemasai/4x_NMKD-Superscale-SP_178000_G",
+        "filename": "4x_NMKD-Superscale-SP_178000_G.pth",
+        "download_url": "https://huggingface.co/gemasai/4x_NMKD-Superscale-SP_178000_G/resolve/main/4x_NMKD-Superscale-SP_178000_G.pth",
+        "size_bytes": 66958607,
+        "architecture": "ESRGAN",
+        "scale": 4,
+        "recommended_default": False,
+    },
+    {
+        "id": "4x-nmkd-siax-200k",
+        "name": "4x-NMKD-Siax (200k)",
+        "description": "Balanced photographic detail without harsh over-sharpening.",
+        "repo_id": "gemasai/4x_NMKD-Siax_200k",
+        "filename": "4x_NMKD-Siax_200k.pth",
+        "download_url": "https://huggingface.co/gemasai/4x_NMKD-Siax_200k/resolve/main/4x_NMKD-Siax_200k.pth",
+        "size_bytes": 66957746,
+        "architecture": "ESRGAN",
+        "scale": 4,
+        "recommended_default": False,
+    },
+    {
+        "id": "realesrgan-x4plus",
+        "name": "RealESRGAN_x4plus",
+        "description": "Classic clean restoration for noisy, soft, or JPEG-compressed photos.",
+        "repo_id": "lllyasviel/Annotators",
+        "filename": "RealESRGAN_x4plus.pth",
+        "download_url": "https://huggingface.co/lllyasviel/Annotators/resolve/main/RealESRGAN_x4plus.pth",
+        "size_bytes": 67040989,
+        "architecture": "RRDBNet",
+        "scale": 4,
+        "recommended_default": False,
+    },
+    {
+        "id": "4x-realwebphoto-v4-dat2",
+        "name": "4x-RealWebPhoto v4 (DAT2)",
+        "description": "Modern transformer upscaler trained on real web photography (.safetensors).",
+        "repo_id": "Phips/4xRealWebPhoto_v4_dat2",
+        "filename": "4xRealWebPhoto_v4_dat2.safetensors",
+        "download_url": "https://huggingface.co/Phips/4xRealWebPhoto_v4_dat2/resolve/main/4xRealWebPhoto_v4_dat2.safetensors",
+        "size_bytes": 139792588,
+        "architecture": "DAT2",
+        "scale": 4,
+        "recommended_default": False,
+    },
+    {
+        "id": "real-hat-gan-srx4-sharper",
+        "name": "Real_HAT_GAN_SRx4 (Sharper)",
+        "description": "High-detail Hybrid Attention Transformer (HAT) upscaler for crisp textures.",
+        "repo_id": "anchuang/Real_HAT_GAN_SRx4_sharper",
+        "filename": "Real_HAT_GAN_sharper.pth",
+        "download_url": "https://huggingface.co/anchuang/Real_HAT_GAN_SRx4_sharper/resolve/main/Real_HAT_GAN_sharper.pth",
+        "size_bytes": 170277017,
+        "architecture": "HAT",
+        "scale": 4,
+        "recommended_default": False,
+    },
+]
+
+
+def get_recommended_upscalers() -> list[dict[str, Any]]:
+    """Return the curated recommended upscaler catalog annotated with local installed status."""
+    installed_map: dict[str, str] = {}
+    for d in get_category_search_dirs("upscalers"):
+        if not d.exists():
+            continue
+        for entry in d.iterdir():
+            if entry.is_file():
+                key = entry.name.lower()
+                if key not in installed_map:
+                    installed_map[key] = str(entry)
+
+    items: list[dict[str, Any]] = []
+    for entry in RECOMMENDED_UPSCALERS:
+        item = dict(entry)
+        found = installed_map.get(entry["filename"].lower())
+        item["installed"] = bool(found)
+        item["installed_path"] = found
+        items.append(item)
+    return items
 
 
 def _sidecar_path_for(model_path: Path) -> Path:
@@ -477,6 +652,7 @@ class ModelManager:
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._cancel_events: dict[str, threading.Event] = {}
+        self._hf_tokens: dict[str, str] = {}
         self._inspect_cache: dict[tuple[str, float, int], dict[str, Any]] = {}
         self._disk_headroom_bytes = disk_headroom_bytes
         self._http_client_factory = http_client_factory
@@ -547,6 +723,26 @@ class ModelManager:
     # DOWNLOAD QUEUE API
     # ------------------------------------------------------------------
 
+    def _get_hf_token(self, job_id: str) -> str:
+        with self._lock:
+            tok = self._hf_tokens.get(job_id, "")
+        if tok:
+            return tok
+        return (os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN") or "").strip()
+
+    def _auth_headers_for_url(self, job_id: str, url: str) -> dict[str, str]:
+        """Build request headers, attaching host-scoped auth tokens only to their own hosts."""
+        headers: dict[str, str] = {"User-Agent": USER_AGENT}
+        if _is_civitai_auth_host(url):
+            api_key = session_secrets.get_civitai_key()
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+        elif _is_huggingface_host(url):
+            hf_token = self._get_hf_token(job_id)
+            if hf_token:
+                headers["Authorization"] = f"Bearer {hf_token}"
+        return headers
+
     def list_downloads(self) -> list[dict[str, Any]]:
         self._ensure_state_loaded()
         with self._lock:
@@ -580,6 +776,9 @@ class ModelManager:
         trigger_words: Optional[list[str]] = None,
         recommended_weight: Optional[float] = None,
         preview_url: str = "",
+        source: str = "",
+        hf_repo_id: str = "",
+        hf_token: Optional[str] = None,
         run_sync: bool = False,
     ) -> dict[str, Any]:
         self._ensure_state_loaded()
@@ -629,6 +828,8 @@ class ModelManager:
             "trigger_words": [str(w).strip() for w in (trigger_words or []) if str(w).strip()],
             "recommended_weight": recommended_weight,
             "preview_url": (preview_url or "").strip(),
+            "source": (source or "").strip(),
+            "hf_repo_id": (hf_repo_id or "").strip(),
             "status": "queued",
             "downloaded_bytes": existing_bytes,
             "total_bytes": int(expected_size_bytes or 0),
@@ -648,6 +849,9 @@ class ModelManager:
         with self._lock:
             self._jobs[job_id] = job
             self._cancel_events[job_id] = cancel_ev
+            clean_hf_tok = (hf_token or "").strip()
+            if clean_hf_tok:
+                self._hf_tokens[job_id] = clean_hf_tok
             self._persist_state_locked()
 
         if run_sync:
@@ -657,6 +861,44 @@ class ModelManager:
         t = threading.Thread(target=self._run_download_job, args=(job_id,), daemon=True)
         t.start()
         return dict(job)
+
+    def start_huggingface_download(
+        self,
+        *,
+        url: Optional[str] = None,
+        repo_id: Optional[str] = None,
+        filename: Optional[str] = None,
+        revision: Optional[str] = None,
+        category: str = "checkpoints",
+        save_filename: Optional[str] = None,
+        model_name: str = "",
+        expected_size_bytes: int = 0,
+        hf_token: Optional[str] = None,
+        run_sync: bool = False,
+    ) -> dict[str, Any]:
+        cat = (category or "checkpoints").strip().lower()
+        if cat not in VALID_CATEGORIES:
+            raise ValueError(
+                f"Invalid destination folder: {category!r}. Must be one of {', '.join(VALID_CATEGORIES)}."
+            )
+        norm = normalize_huggingface_download(
+            url=url,
+            repo_id=repo_id,
+            filename=filename,
+            revision=revision,
+        )
+        chosen_name = (save_filename or "").strip() or norm["filename"]
+        return self.start_download(
+            download_url=norm["download_url"],
+            filename=chosen_name,
+            category=cat,
+            expected_size_bytes=int(expected_size_bytes or 0),
+            model_name=(model_name or "").strip() or Path(chosen_name).stem,
+            source="huggingface",
+            hf_repo_id=norm["repo_id"],
+            hf_token=hf_token,
+            run_sync=run_sync,
+        )
 
     def cancel_download(self, job_id: str, delete_part: bool = False) -> Optional[dict[str, Any]]:
         self._ensure_state_loaded()
@@ -719,6 +961,7 @@ class ModelManager:
                 raise ValueError("Cannot dismiss an active download; cancel it first.")
             self._jobs.pop(job_id, None)
             self._cancel_events.pop(job_id, None)
+            self._hf_tokens.pop(job_id, None)
             self._persist_state_locked()
             return True
 
@@ -842,9 +1085,7 @@ class ModelManager:
                 if cancel_ev.is_set():
                     raise InterruptedError("Cancelled")
 
-                headers: dict[str, str] = {"User-Agent": USER_AGENT}
-                if api_key and _is_civitai_auth_host(current_url):
-                    headers["Authorization"] = f"Bearer {api_key}"
+                headers = self._auth_headers_for_url(job_id, current_url)
                 if existing_bytes > 0:
                     headers["Range"] = f"bytes={existing_bytes}-"
 
@@ -860,6 +1101,12 @@ class ModelManager:
                         continue
 
                     if resp.status_code in (401, 403):
+                        if _is_huggingface_host(current_url) or job.get("source") == "huggingface":
+                            raise _AuthRequiredError(
+                                f"Hugging Face denied access (HTTP {resp.status_code}). "
+                                "This repository may be private or gated — provide an HF token or set HF_TOKEN.",
+                                needs_api_key=False,
+                            )
                         if not api_key:
                             raise _AuthRequiredError(
                                 "This model requires a CivitAI API key (gated, early-access, or NSFW). "
@@ -1127,9 +1374,8 @@ class ModelManager:
             for hop in range(MAX_REDIRECTS + 1):
                 if cancel_ev.is_set():
                     raise InterruptedError("Cancelled")
-                headers = {"User-Agent": USER_AGENT, "Range": "bytes=0-63"}
-                if api_key and _is_civitai_auth_host(current_url):
-                    headers["Authorization"] = f"Bearer {api_key}"
+                headers = self._auth_headers_for_url(job_id, current_url)
+                headers["Range"] = "bytes=0-63"
                 with client.stream("GET", current_url, headers=headers) as resp:
                     if resp.status_code in (301, 302, 303, 307, 308):
                         location = resp.headers.get("location")
@@ -1140,6 +1386,13 @@ class ModelManager:
                         current_url = urljoin(current_url, location)
                         continue
                     if resp.status_code in (401, 403):
+                        job_snap = self.get_download(job_id) or {}
+                        if _is_huggingface_host(current_url) or job_snap.get("source") == "huggingface":
+                            raise _AuthRequiredError(
+                                f"Hugging Face denied access (HTTP {resp.status_code}). "
+                                "This repository may be private or gated — provide an HF token or set HF_TOKEN.",
+                                needs_api_key=False,
+                            )
                         if not api_key:
                             raise _AuthRequiredError(
                                 "This model requires a CivitAI API key (gated, early-access, or NSFW). "
@@ -1554,7 +1807,10 @@ class ModelManager:
             error=None,
         )
 
-        # Best-effort Forge refresh in background
+        with self._lock:
+            self._hf_tokens.pop(job_id, None)
+
+                # Best-effort Forge refresh in background
         threading.Thread(target=_trigger_forge_refresh, args=(cat,), daemon=True).start()
 
     def _accelerated_download(

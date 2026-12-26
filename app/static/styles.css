@@ -3360,3 +3360,67 @@ a.btn:focus-visible {
   border: 1px solid var(--border);
   color: var(--text);
 }
+
+
+/* Hugging Face Direct Download Panel & Recommended Upscalers Strip */
+.hf-download-card {
+  max-width: 920px;
+}
+.hf-or-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0;
+  color: var(--muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.hf-or-divider::before,
+.hf-or-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+.recommended-upscalers-card {
+  margin-bottom: 16px;
+  padding: 14px 16px;
+}
+.recommended-upscalers-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.recommended-upscalers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 10px;
+}
+.recommended-upscaler-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.recommended-upscaler-info {
+  min-width: 0;
+  flex: 1;
+}
+.recommended-upscaler-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 2px;
+}
+.recommended-upscaler-action {
+  flex-shrink: 0;
+}

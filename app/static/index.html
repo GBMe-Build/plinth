@@ -558,8 +558,10 @@
               <h3>No upscaler installed</h3>
               <p>Install an upscaler model (such as 4x-UltraSharp) to run photo upscaling.</p>
               <div class="empty-state-actions">
-                <button type="button" id="upscaleGetModelBtn" class="btn primary sm">Get an Upscaler →</button>
+                <button type="button" id="upscaleQuickDownloadBtn" class="btn primary sm">Download 4x-UltraSharp</button>
+                <button type="button" id="upscaleGetModelBtn" class="btn secondary sm">Browse Upscalers →</button>
               </div>
+              <div id="upscaleQuickDownloadStatus" class="muted small hidden" role="status" aria-live="polite"></div>
             </div>
 
             <div class="field" style="margin-top: 12px;">
@@ -1941,6 +1943,7 @@
       <!-- Sub-tab Bar -->
       <div class="models-subtabs" role="tablist" aria-label="Models Sections">
         <button type="button" class="models-subtab-btn active" data-models-tab="browse" role="tab" aria-selected="true">Browse CivitAI</button>
+        <button type="button" class="models-subtab-btn" data-models-tab="huggingface" role="tab" aria-selected="false">Hugging Face</button>
         <button type="button" class="models-subtab-btn" data-models-tab="installed" role="tab" aria-selected="false">Installed Models <span id="modelsInstalledTotalBadge" class="badge slate" style="margin-left: 6px;">0</span></button>
       </div>
 
@@ -1996,7 +1999,75 @@
         </div>
       </div>
 
-      <!-- SUB-TAB 2: INSTALLED MODELS -->
+      <!-- SUB-TAB 2: HUGGING FACE -->
+      <div id="models-panel-huggingface" class="models-panel">
+        <div class="card hf-download-card">
+          <div class="card-head-row">
+            <div>
+              <h2 class="card-title" style="margin: 0;">Download from Hugging Face</h2>
+              <p class="muted small" style="margin: 4px 0 0;">Paste any Hugging Face file link (<code>/blob/</code> or <code>/resolve/</code>) or enter a repository ID and filename. Public downloads work without a token.</p>
+            </div>
+          </div>
+
+          <form id="hfDownloadForm" class="hf-download-form" style="margin-top: 14px;">
+            <label class="field">
+              <span>Hugging Face File URL</span>
+              <input
+                type="url"
+                id="hfUrlInput"
+                placeholder="https://huggingface.co/Kim2091/UltraSharp/blob/main/4x-UltraSharp.pth"
+                autocomplete="off"
+              />
+            </label>
+
+            <div class="hf-or-divider"><span>or enter repo + file directly</span></div>
+
+            <div class="form-row-3">
+              <label class="field">
+                <span>Repo ID</span>
+                <input type="text" id="hfRepoInput" placeholder="owner/repo (e.g. Kim2091/UltraSharp)" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>File Path in Repo</span>
+                <input type="text" id="hfFilenameInput" placeholder="4x-UltraSharp.pth" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>Branch / Revision</span>
+                <input type="text" id="hfRevisionInput" value="main" placeholder="main" autocomplete="off" />
+              </label>
+            </div>
+
+            <div class="form-row-3" style="margin-top: 10px;">
+              <label class="field">
+                <span>Save to Category</span>
+                <select id="hfCategorySelect">
+                  <option value="checkpoints">Checkpoints</option>
+                  <option value="loras">LoRAs</option>
+                  <option value="vae">VAEs</option>
+                  <option value="text_encoder">Text Encoders</option>
+                  <option value="embeddings">Embeddings</option>
+                  <option value="upscalers">Upscalers</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Save As Filename (optional)</span>
+                <input type="text" id="hfSaveNameInput" placeholder="Keep original filename" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>HF Token (optional)</span>
+                <input type="password" id="hfTokenInput" placeholder="Only for private/gated repos (never saved)" autocomplete="off" />
+              </label>
+            </div>
+
+            <div class="row-actions" style="margin-top: 14px; align-items: center; gap: 12px;">
+              <button type="submit" id="hfDownloadBtn" class="btn primary">Download from Hugging Face</button>
+              <span id="hfFormStatus" class="muted small" role="status" aria-live="polite"></span>
+            </div>
+          </form>
+        </div>
+      </div>
+
+            <!-- SUB-TAB 2: INSTALLED MODELS -->
       <div id="models-panel-installed" class="models-panel">
         <div class="card models-toolbar-card">
           <div class="installed-toolbar-row">
@@ -2042,7 +2113,8 @@
           </div>
         </div>
 
-        <div id="installedCardGrid" class="models-card-grid"></div>
+        <div id="recommendedUpscalersSection" class="card recommended-upscalers-card hidden"></div>
+                <div id="installedCardGrid" class="models-card-grid"></div>
       </div>
     </section>
 
