@@ -21,6 +21,7 @@ import io
 import json
 import math
 import os
+import re
 import random
 import secrets
 import sys
@@ -33,7 +34,7 @@ from typing import Any, Optional
 _PROTO_OUT = sys.stdout
 sys.stdout = sys.stderr
 
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from app.services.native_prompt import (
     blend_face_crop_feathered,
@@ -466,6 +467,257 @@ def make_feather_mask(
         return [[max(wy_py[y] * wx_py[x], 1e-4) for x in range(width)] for y in range(height)]
 
 
+_PONY_ANIME_CKPT_RE = re.compile(
+    r"(pony|pdxl|anime|illustrious|noobai|hentai|waifu)",
+    re.IGNORECASE,
+)
+
+
+def _detect_detail_checkpoint_warning(checkpoint_path: str) -> str:
+    """Return a non-blocking warning if the detail checkpoint looks like a Pony/anime model."""
+    stem = Path(checkpoint_path or "").stem
+    if stem and _PONY_ANIME_CKPT_RE.search(stem):
+        return (
+            "The selected detail checkpoint looks like a Pony/anime model. "
+            "For best photographic fidelity, choose a photorealistic SDXL checkpoint under Advanced."
+        )
+    return ""
+
+
+def _srgb_to_lab_numpy(rgb_u8: Any) -> tuple[Any, Any, Any]:
+    """Exact sRGB (uint8 HxWx3) -> CIE LAB (D65, float32 L, a, b) using numpy."""
+    import numpy as np
+
+    srgb = np.asarray(rgb_u8, dtype=np.float32) / 255.0
+    lin = np.where(srgb <= 0.04045, srgb / 12.92, np.power((srgb + 0.055) / 1.055, 2.4))
+    r, g, b = lin[:, :, 0], lin[:, :, 1], lin[:, :, 2]
+
+    # sRGB -> CIE XYZ (D65 reference white: Xn=0.95047, Yn=1.00000, Zn=1.08883)
+    x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047
+    y = (0.2126729 * r + 0.7151522 * g + 0.0721750 * b) / 1.00000
+    z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883
+
+    eps = np.float32(216.0 / 24389.0)  # 0.008856451679...
+    kappa = np.float32(24389.0 / 27.0)  # 903.296296...
+
+    def _f(t: Any) -> Any:
+        t_pos = np.maximum(t, np.float32(0.0))
+        return np.where(t_pos > eps, np.cbrt(t_pos), (kappa * t_pos + np.float32(16.0)) / np.float32(116.0))
+
+    fx, fy, fz = _f(x), _f(y), _f(z)
+    L = np.float32(116.0) * fy - np.float32(16.0)
+    a = np.float32(500.0) * (fx - fy)
+    b_ch = np.float32(200.0) * (fy - fz)
+    return L.astype(np.float32), a.astype(np.float32), b_ch.astype(np.float32)
+
+
+def _lab_to_srgb_numpy(L: Any, a: Any, b_ch: Any) -> Any:
+    """Exact CIE LAB (D65, float32 L, a, b) -> sRGB (uint8 HxWx3) using numpy."""
+    import numpy as np
+
+    fy = (L + np.float32(16.0)) / np.float32(116.0)
+    fx = a / np.float32(500.0) + fy
+    fz = fy - b_ch / np.float32(200.0)
+
+    delta = np.float32(6.0 / 29.0)
+    three_delta_sq = np.float32(3.0 * (6.0 / 29.0) ** 2)
+    offset = np.float32(4.0 / 29.0)
+
+    def _finv(t: Any) -> Any:
+        return np.where(t > delta, t * t * t, three_delta_sq * (t - offset))
+
+    x = _finv(fx) * np.float32(0.95047)
+    y = _finv(fy) * np.float32(1.00000)
+    z = _finv(fz) * np.float32(1.08883)
+
+    r_lin = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z
+    g_lin = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z
+    b_lin = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z
+
+    lin = np.stack([r_lin, g_lin, b_lin], axis=-1)
+    lin = np.clip(lin, np.float32(0.0), np.float32(1.0))
+    srgb = np.where(
+        lin <= np.float32(0.0031308),
+        lin * np.float32(12.92),
+        np.float32(1.055) * np.power(lin, np.float32(1.0 / 2.4)) - np.float32(0.055),
+    )
+    return np.clip(srgb * np.float32(255.0), np.float32(0.0), np.float32(255.0)).round().astype(np.uint8)
+
+
+def _rgb_pixel_to_lab(r8: int, g8: int, b8: int) -> tuple[float, float, float]:
+    """Pure-Python exact sRGB -> CIE LAB (D65) for a single pixel."""
+    sr = r8 / 255.0
+    sg = g8 / 255.0
+    sb = b8 / 255.0
+    r = sr / 12.92 if sr <= 0.04045 else ((sr + 0.055) / 1.055) ** 2.4
+    g = sg / 12.92 if sg <= 0.04045 else ((sg + 0.055) / 1.055) ** 2.4
+    b = sb / 12.92 if sb <= 0.04045 else ((sb + 0.055) / 1.055) ** 2.4
+
+    x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047
+    y = (0.2126729 * r + 0.7151522 * g + 0.0721750 * b)
+    z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883
+
+    eps = 216.0 / 24389.0
+    kappa = 24389.0 / 27.0
+    fx = x ** (1.0 / 3.0) if x > eps else (kappa * x + 16.0) / 116.0
+    fy = y ** (1.0 / 3.0) if y > eps else (kappa * y + 16.0) / 116.0
+    fz = z ** (1.0 / 3.0) if z > eps else (kappa * z + 16.0) / 116.0
+    return (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+
+
+def _lab_pixel_to_rgb(L: float, a: float, b_ch: float) -> tuple[int, int, int]:
+    """Pure-Python exact CIE LAB (D65) -> sRGB uint8 for a single pixel."""
+    fy = (L + 16.0) / 116.0
+    fx = a / 500.0 + fy
+    fz = fy - b_ch / 200.0
+
+    delta = 6.0 / 29.0
+    three_delta_sq = 3.0 * delta * delta
+    offset = 4.0 / 29.0
+    x = (fx * fx * fx if fx > delta else three_delta_sq * (fx - offset)) * 0.95047
+    y = (fy * fy * fy if fy > delta else three_delta_sq * (fy - offset))
+    z = (fz * fz * fz if fz > delta else three_delta_sq * (fz - offset)) * 1.08883
+
+    r_lin = max(0.0, min(1.0, 3.2404542 * x - 1.5371385 * y - 0.4985314 * z))
+    g_lin = max(0.0, min(1.0, -0.9692660 * x + 1.8760108 * y + 0.0415560 * z))
+    b_lin = max(0.0, min(1.0, 0.0556434 * x - 0.2040259 * y + 1.0572252 * z))
+
+    def _enc(v: float) -> int:
+        s = v * 12.92 if v <= 0.0031308 else 1.055 * (v ** (1.0 / 2.4)) - 0.055
+        return max(0, min(255, int(round(s * 255.0))))
+
+    return (_enc(r_lin), _enc(g_lin), _enc(b_lin))
+
+
+def _gaussian_kernel_1d(sigma: float) -> list[float]:
+    import math
+
+    s = max(0.5, float(sigma))
+    radius = max(1, int(math.ceil(3.0 * s)))
+    inv_2s2 = 1.0 / (2.0 * s * s)
+    k = [math.exp(-(i * i) * inv_2s2) for i in range(-radius, radius + 1)]
+    total = sum(k)
+    return [v / total for v in k]
+
+
+def _gaussian_blur_2d_numpy(arr: Any, sigma: float) -> Any:
+    """Separable 2D float32 Gaussian blur with edge padding (zero extra dependencies)."""
+    import numpy as np
+
+    k = np.asarray(_gaussian_kernel_1d(sigma), dtype=np.float32)
+    r = len(k) // 2
+    h, w = arr.shape
+    pad_x = np.pad(arr, ((0, 0), (r, r)), mode="edge")
+    h_out = np.zeros((h, w), dtype=np.float32)
+    for i, wv in enumerate(k):
+        h_out += wv * pad_x[:, i : i + w]
+    pad_y = np.pad(h_out, ((r, r), (0, 0)), mode="edge")
+    v_out = np.zeros((h, w), dtype=np.float32)
+    for i, wv in enumerate(k):
+        v_out += wv * pad_y[i : i + h, :]
+    return v_out
+
+
+def _gaussian_blur_2d_py(vals: list[float], w: int, h: int, sigma: float) -> list[float]:
+    """Pure-Python separable 2D float Gaussian blur with edge clamping."""
+    k = _gaussian_kernel_1d(sigma)
+    r = len(k) // 2
+    tmp = [0.0] * (w * h)
+    for y in range(h):
+        row = y * w
+        for x in range(w):
+            acc = 0.0
+            for i, wv in enumerate(k):
+                sx = x + i - r
+                if sx < 0:
+                    sx = 0
+                elif sx >= w:
+                    sx = w - 1
+                acc += wv * vals[row + sx]
+            tmp[row + x] = acc
+    out = [0.0] * (w * h)
+    for y in range(h):
+        for x in range(w):
+            acc = 0.0
+            for i, wv in enumerate(k):
+                sy = y + i - r
+                if sy < 0:
+                    sy = 0
+                elif sy >= h:
+                    sy = h - 1
+                acc += wv * tmp[sy * w + x]
+            out[y * w + x] = acc
+    return out
+
+
+def apply_lab_highpass_detail(
+    base_img: Image.Image,
+    detail_img: Image.Image,
+    detail_strength: float,
+) -> Image.Image:
+    """Hard fidelity lock: blend ONLY high-frequency luminance (CIE LAB L) from detail_img
+    onto base_img, keeping base_img's color (a, b) and low/mid-frequency structure 100% locked.
+    """
+    base_rgb = base_img.convert("RGB")
+    strength = max(0.0, min(0.6, float(detail_strength or 0.0)))
+    if strength <= 0.0:
+        return base_rgb
+
+    det_rgb = detail_img.convert("RGB")
+    if det_rgb.size != base_rgb.size:
+        det_rgb = det_rgb.resize(base_rgb.size, Image.Resampling.LANCZOS)
+
+    w, h = base_rgb.size
+    # Scale high-pass cutoff sigma cleanly in [3.0, 5.0] px with output resolution
+    sigma = max(3.0, min(5.0, round(max(w, h) / 512.0, 2)))
+    # Smooth blend factor: 0.0 -> 0.0, 0.05 -> 0.14, 0.20 -> 0.57, 0.35+ -> 1.0
+    blend = min(1.0, strength / 0.35)
+
+    try:
+        import numpy as np
+    except ImportError:
+        np = None  # type: ignore[assignment]
+
+    if np is not None:
+        L_up, a_up, b_up = _srgb_to_lab_numpy(np.asarray(base_rgb, dtype=np.uint8))
+        L_det, _, _ = _srgb_to_lab_numpy(np.asarray(det_rgb, dtype=np.uint8))
+        L_det_blur = _gaussian_blur_2d_numpy(L_det, sigma)
+        hf = L_det - L_det_blur
+        L_out = np.clip(L_up + np.float32(blend) * hf, np.float32(0.0), np.float32(100.0))
+        out_u8 = _lab_to_srgb_numpy(L_out, a_up, b_up)
+        return Image.fromarray(out_u8, mode="RGB")
+
+    # Pure-Python fallback (zero extra dependencies)
+    n = w * h
+    base_bytes = base_rgb.tobytes()
+    det_bytes = det_rgb.tobytes()
+    L_up_list = [0.0] * n
+    a_up_list = [0.0] * n
+    b_up_list = [0.0] * n
+    L_det_list = [0.0] * n
+    for i in range(n):
+        b3 = i * 3
+        lu, au, bu = _rgb_pixel_to_lab(base_bytes[b3], base_bytes[b3 + 1], base_bytes[b3 + 2])
+        ld, _, _ = _rgb_pixel_to_lab(det_bytes[b3], det_bytes[b3 + 1], det_bytes[b3 + 2])
+        L_up_list[i] = lu
+        a_up_list[i] = au
+        b_up_list[i] = bu
+        L_det_list[i] = ld
+
+    L_blur_list = _gaussian_blur_2d_py(L_det_list, w, h, sigma)
+
+    out_bytes = bytearray(n * 3)
+    for i in range(n):
+        hf = L_det_list[i] - L_blur_list[i]
+        L_out = max(0.0, min(100.0, L_up_list[i] + blend * hf))
+        r8, g8, b8 = _lab_pixel_to_rgb(L_out, a_up_list[i], b_up_list[i])
+        b3 = i * 3
+        out_bytes[b3] = r8
+        out_bytes[b3 + 1] = g8
+        out_bytes[b3 + 2] = b8
+    return Image.frombytes("RGB", (w, h), bytes(out_bytes))
+
+
 def run_tiled_upscale(
     img: Image.Image,
     tile_fn: Any,
@@ -474,6 +726,7 @@ def run_tiled_upscale(
     tile_overlap: int = 64,
     progress_cb: Optional[Any] = None,
     cancel_check: Optional[Any] = None,
+    pass_coords: bool = False,
 ) -> tuple[Image.Image, float]:
     """Run a per-tile upscaling callable with overlap and feathered seam blending.
 
@@ -499,7 +752,7 @@ def run_tiled_upscale(
         if cancel_check is not None and cancel_check():
             raise GenerationCancelled("Upscaling cancelled by user.")
         crop = rgb.crop((x0, y0, x1, y1))
-        out_tile = tile_fn(crop)
+        out_tile = tile_fn(crop, (x0, y0, x1, y1)) if pass_coords else tile_fn(crop)
         if not isinstance(out_tile, Image.Image):
             raise RuntimeError("Tile function must return a PIL Image.")
         out_tile = out_tile.convert("RGB")
@@ -603,7 +856,10 @@ def _upscale_image(
     progress_cb: Optional[Any] = None,
     cancel_check: Optional[Any] = None,
 ) -> Image.Image:
-    """Upscale a PIL image via tiled spandrel inference + feathered seam blending, with Lanczos fallback."""
+    """Upscale a PIL image via tiled spandrel inference + feathered seam blending.
+
+    Never silently falls back to Lanczos when a named upscaler model is missing or fails.
+    """
     name = (upscaler_name or "Latent").strip()
     low = name.lower()
     if low in ("none", "lanczos", "latent", "latent (bicubic)", "latent (nearest)", ""):
@@ -613,64 +869,70 @@ def _upscale_image(
         return img.resize((target_w, target_h), resample)
 
     model_path = _find_upscaler_model_path(name, upscaler_dirs)
+    if model_path is None:
+        raise RuntimeError(
+            f"Upscaler model '{name}' was not found in models/upscalers or models/ESRGAN. "
+            "Install it on the Models tab or choose an installed upscaler."
+        )
 
-    if model_path is not None:
-        model_desc: Any = None
-        torch_mod: Any = None
-        try:
-            import numpy as np
-            import spandrel
-            import torch
+    model_desc: Any = None
+    torch_mod: Any = None
+    try:
+        import numpy as np
+        import spandrel
+        import torch
 
-            torch_mod = torch
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            model_desc = spandrel.ModelLoader().load_from_file(str(model_path))
-            model_desc.to(device).eval()
+        torch_mod = torch
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model_desc = spandrel.ModelLoader().load_from_file(str(model_path))
+        use_bf16 = (
+            device == "cuda"
+            and bool(getattr(torch.cuda, "is_bf16_supported", lambda: False)())
+            and bool(getattr(model_desc, "supports_bfloat16", False))
+        )
+        run_dtype = torch.bfloat16 if use_bf16 else torch.float32
+        model_desc.to(device=device, dtype=run_dtype).eval()
 
-            def _run_tile(tile_pil: Image.Image) -> Image.Image:
-                arr = np.asarray(tile_pil.convert("RGB"), dtype=np.float32) / 255.0
-                tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device)
-                out: Any = None
-                try:
-                    with torch.inference_mode():
-                        out = model_desc(tensor).clamp(0, 1)
-                    out_np = (out.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255.0).round().astype(np.uint8)
-                    return Image.fromarray(out_np, mode="RGB")
-                finally:
-                    del tensor, out
-
-            up_img, _native_scale = run_tiled_upscale(
-                img,
-                _run_tile,
-                tile_size=tile_size,
-                tile_overlap=tile_overlap,
-                progress_cb=progress_cb,
-                cancel_check=cancel_check,
-            )
-            if up_img.size != (target_w, target_h):
-                up_img = up_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
-            return up_img
-        except GenerationCancelled:
-            raise
-        except Exception as exc:
-            print(f"[native_worker] spandrel upscale fallback to Lanczos: {exc}", file=sys.stderr)
-        finally:
+        def _run_tile(tile_pil: Image.Image) -> Image.Image:
+            arr = np.asarray(tile_pil.convert("RGB"), dtype=np.float32) / 255.0
+            tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device=device, dtype=run_dtype)
+            out: Any = None
             try:
-                if model_desc is not None and hasattr(model_desc, "to"):
-                    model_desc.to("cpu")
+                with torch.inference_mode():
+                    out = model_desc(tensor).float().clamp(0, 1)
+                out_np = (out.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255.0).round().astype(np.uint8)
+                return Image.fromarray(out_np, mode="RGB")
+            finally:
+                del tensor, out
+
+        up_img, _native_scale = run_tiled_upscale(
+            img,
+            _run_tile,
+            tile_size=tile_size,
+            tile_overlap=tile_overlap,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
+        if up_img.size != (target_w, target_h):
+            up_img = up_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        return up_img
+    except GenerationCancelled:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"Upscaler '{name}' failed: {exc}") from exc
+    finally:
+        try:
+            if model_desc is not None and hasattr(model_desc, "to"):
+                model_desc.to("cpu")
+        except Exception:
+            pass
+        del model_desc
+        gc.collect()
+        if torch_mod is not None and torch_mod.cuda.is_available():
+            try:
+                torch_mod.cuda.empty_cache()
             except Exception:
                 pass
-            del model_desc
-            gc.collect()
-            if torch_mod is not None and torch_mod.cuda.is_available():
-                try:
-                    torch_mod.cuda.empty_cache()
-                except Exception:
-                    pass
-
-    if progress_cb is not None:
-        progress_cb(1, 1)
-    return img.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
 
 class NativeWorker:
@@ -1522,6 +1784,7 @@ class NativeWorker:
         up_img: Any = None
         out_img: Any = None
         used_detail = False
+        detail_warning = ""
         try:
             up_span = 52.0 if detail_strength > 0 else 88.0
 
@@ -1555,6 +1818,7 @@ class NativeWorker:
                 raise GenerationCancelled("Upscaling cancelled by user.")
 
             if detail_strength > 0.0:
+                import math
                 import torch
 
                 ckpt_to_load = detail_ckpt or self.loaded_checkpoint or ""
@@ -1562,6 +1826,7 @@ class NativeWorker:
                     raise RuntimeError(
                         "Fine Detail requires a checkpoint. Load one in Generate or choose a Detail checkpoint under Advanced."
                     )
+                detail_warning = _detect_detail_checkpoint_warning(ckpt_to_load)
                 emit(
                     {
                         "type": "progress",
@@ -1578,46 +1843,70 @@ class NativeWorker:
                     module_paths=req.get("module_paths") or [],
                 )
                 self._sync_loras([])
-                self.pipe.scheduler = _build_scheduler(self.pipe, "Euler a", "Karras")
+                # Deterministic Euler scheduler (never ancestral) for strict photo fidelity
+                self.pipe.scheduler = _build_scheduler(self.pipe, "Euler", "Karras")
                 self.img2img_pipe.scheduler = self.pipe.scheduler
 
-                detail_prompt = (
-                    "high resolution photograph, natural skin texture, fine hair and fabric detail, "
-                    "sharp focus, realistic lighting"
-                )
-                detail_neg = (
-                    "blurry, artifacts, oversaturated, plastic skin, deformed, altered face, watermark"
-                )
-                cond_kwargs = self._encode_prompts(detail_prompt, detail_neg, 2)
-                diff_steps, _actual_steps = compute_hires_steps(20, 12, detail_strength)
+                # Empty prompt + empty negative prompt + CFG 1.0 (no generic face/lighting pull or Pony tag mismatch)
+                cond_kwargs = self._encode_prompts("", "", 2)
+                # Standard ~20-step schedule so low detail_strength (0.05–0.25) executes 2–5 actual steps
+                diff_steps = 20
+                if int(diff_steps * detail_strength) < 2:
+                    diff_steps = max(20, int(math.ceil(2.0 / max(detail_strength, 1e-4))))
                 device = "cuda" if torch.cuda.is_available() else "cpu"
                 base_seed = resolve_seed(req.get("seed", 42))
 
-                detail_tile_size = max(512, min(1024, round_to_8(max(tile_size, 768))))
-                detail_overlap = max(64, min(detail_tile_size // 4, round_to_8(max(tile_overlap, 96))))
-                tile_idx_box = [0]
+                # Ensure FP32 VAE at >=16GB VRAM for clean roundtrip
+                vae = getattr(self.img2img_pipe, "vae", None)
+                total_vram_bytes = 0
+                if device == "cuda":
+                    try:
+                        total_vram_bytes = int(torch.cuda.get_device_properties(0).total_memory)
+                    except Exception:
+                        total_vram_bytes = 0
+                if vae is not None and should_upcast_vae(total_vram_bytes, self.arch):
+                    vae_cfg = getattr(vae, "config", None)
+                    if vae_cfg is not None and hasattr(vae_cfg, "force_upcast"):
+                        vae_cfg.force_upcast = True
 
-                def _detail_tile(tile_pil: Image.Image) -> Image.Image:
+                # Deterministic VAE encoding via latent_dist.mode() when available
+                orig_vae_encode = getattr(vae, "encode", None) if vae is not None else None
+                if callable(orig_vae_encode):
+                    def _deterministic_encode(*args: Any, **kwargs: Any) -> Any:
+                        enc_out = orig_vae_encode(*args, **kwargs)
+                        dist = getattr(enc_out, "latent_dist", None)
+                        if dist is not None and callable(getattr(dist, "mode", None)):
+                            dist.sample = lambda generator=None, _d=dist: _d.mode()
+                        return enc_out
+
+                    vae.encode = _deterministic_encode
+
+                detail_tile_size = 1024
+                detail_overlap = 128
+                up_w, up_h = up_img.size
+
+                def _detail_tile(tile_pil: Image.Image, coords: tuple[int, int, int, int]) -> Image.Image:
                     if self._is_cancelled():
                         raise GenerationCancelled("Upscaling cancelled by user.")
+                    tile_x, tile_y, _, _ = coords
                     tw, th = tile_pil.size
                     rw = max(64, round_to_8(tw))
                     rh = max(64, round_to_8(th))
                     work = tile_pil if (rw == tw and rh == th) else tile_pil.resize((rw, rh), Image.Resampling.LANCZOS)
-                    gen = torch.Generator(device=device).manual_seed(base_seed + tile_idx_box[0])
-                    tile_idx_box[0] += 1
+                    # Single fixed seed across all tiles for consistent grain & texture
+                    gen = torch.Generator(device=device).manual_seed(base_seed)
                     kwargs: dict[str, Any] = {
                         **cond_kwargs,
                         "image": work,
                         "strength": detail_strength,
                         "num_inference_steps": diff_steps,
-                        "guidance_scale": 3.5,
+                        "guidance_scale": 1.0,
                         "generator": gen,
                     }
                     if self.arch == "sdxl":
-                        kwargs["original_size"] = (rh, rw)
-                        kwargs["target_size"] = (rh, rw)
-                        kwargs["crops_coords_top_left"] = (0, 0)
+                        kwargs["original_size"] = (up_h, up_w)
+                        kwargs["target_size"] = (up_h, up_w)
+                        kwargs["crops_coords_top_left"] = (tile_y, tile_x)
                     with torch.inference_mode():
                         refined = self.img2img_pipe(**kwargs).images[0]
                     if refined.size != (tw, th):
@@ -1637,14 +1926,23 @@ class NativeWorker:
                         }
                     )
 
-                out_img, _ = run_tiled_upscale(
-                    up_img,
-                    _detail_tile,
-                    tile_size=detail_tile_size,
-                    tile_overlap=detail_overlap,
-                    progress_cb=_detail_progress,
-                    cancel_check=self._is_cancelled,
-                )
+                try:
+                    detail_blended, _ = run_tiled_upscale(
+                        up_img,
+                        _detail_tile,
+                        tile_size=detail_tile_size,
+                        tile_overlap=detail_overlap,
+                        progress_cb=_detail_progress,
+                        cancel_check=self._is_cancelled,
+                        pass_coords=True,
+                    )
+                finally:
+                    if vae is not None and callable(orig_vae_encode):
+                        vae.encode = orig_vae_encode
+
+                # Hard fidelity lock: transfer ONLY high-frequency CIE LAB luminance residual
+                out_img = apply_lab_highpass_detail(up_img, detail_blended, detail_strength)
+                detail_blended = None
                 used_detail = True
             else:
                 out_img = up_img
@@ -1695,6 +1993,7 @@ class NativeWorker:
                     "detail_strength": detail_strength,
                     "used_detail": used_detail,
                     "detail_checkpoint": Path(self.loaded_checkpoint).name if (used_detail and self.loaded_checkpoint) else "",
+                    "warning": detail_warning,
                     "output_format": output_format,
                     "size_bytes": len(out_bytes),
                     "parameters_text": params_text,

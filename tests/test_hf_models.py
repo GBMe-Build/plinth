@@ -165,7 +165,13 @@ def test_recommended_upscalers_catalog_and_installed_detection(
 ) -> None:
     monkeypatch.setenv("STUDIO_WORKSPACE_ROOT", str(tmp_path))
 
-    assert len(RECOMMENDED_UPSCALERS) >= 5
+    assert len(RECOMMENDED_UPSCALERS) == 6
+    ids = [e["id"] for e in RECOMMENDED_UPSCALERS]
+    assert "4x-realwebphoto-v4-dat2" in ids
+    assert "4x-nomos2-hq-dat2" in ids
+    assert "4x-nomoswebphoto-realplksr" in ids
+    assert "realesrgan-x4plus" not in ids
+    assert "4x-nmkd-superscale-sp" not in ids
     for entry in RECOMMENDED_UPSCALERS:
         norm = normalize_huggingface_download(url=entry["download_url"])
         assert norm["download_url"] == entry["download_url"]
@@ -184,10 +190,11 @@ def test_recommended_upscalers_catalog_and_installed_detection(
     up_dir.mkdir(parents=True, exist_ok=True)
     esrgan_dir.mkdir(parents=True, exist_ok=True)
     (up_dir / "4x-UltraSharp.pth").write_bytes(b"PTH")
-    (esrgan_dir / "RealESRGAN_x4plus.pth").write_bytes(b"PTH")
+    (esrgan_dir / "4x_NMKD-Siax_200k.pth").write_bytes(b"PTH")
 
     items2 = get_recommended_upscalers()
     by_file = {i["filename"]: i for i in items2}
     assert by_file["4x-UltraSharp.pth"]["installed"] is True
-    assert by_file["RealESRGAN_x4plus.pth"]["installed"] is True
+    assert by_file["4x_NMKD-Siax_200k.pth"]["installed"] is True
     assert by_file["4xRealWebPhoto_v4_dat2.safetensors"]["installed"] is False
+    assert by_file["4xNomos2_hq_dat2.safetensors"]["installed"] is False

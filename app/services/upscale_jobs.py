@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from PIL import Image
+from PIL import Image, ImageOps
 from PIL.PngImagePlugin import PngInfo
 
 from app.config import get_paths
@@ -150,10 +150,10 @@ class UpscaleJobManager:
             raise ValueError("Output format must be png, jpg, or webp.")
         jpg_quality = max(50, min(100, int(jpg_quality or 95)))
 
-        # Validate image and inspect dimensions
+        # Validate image, apply EXIF orientation transpose, and inspect dimensions
         try:
             with Image.open(io.BytesIO(image_bytes)) as im:
-                rgb = im.convert("RGB")
+                rgb = ImageOps.exif_transpose(im).convert("RGB")
                 src_w, src_h = rgb.size
         except Exception as exc:
             raise ValueError(f"Unsupported or unreadable image file: {exc}") from exc
@@ -162,8 +162,7 @@ class UpscaleJobManager:
         jdir = self._job_dir(job_id)
         jdir.mkdir(parents=True, exist_ok=True)
         src_path = jdir / "source.png"
-        with Image.open(io.BytesIO(image_bytes)) as im:
-            im.convert("RGB").save(src_path, format="PNG")
+        rgb.save(src_path, format="PNG")
 
         stem = _sanitize_stem(original_filename)
         scale_tag = f"{scale:.1f}".rstrip("0").rstrip(".")
@@ -205,6 +204,7 @@ class UpscaleJobManager:
             "saved_to_gallery": False,
             "gallery_item_id": "",
             "parameters_text": "",
+            "warning": "",
             "error": "",
         }
         cancel_ev = threading.Event()
@@ -346,6 +346,7 @@ class UpscaleJobManager:
                     j["output_height"] = int(res.get("output_height") or j["output_height"])
                     j["detail_checkpoint"] = str(res.get("detail_checkpoint") or j.get("detail_checkpoint") or "")
                     j["parameters_text"] = str(res.get("parameters_text") or "")
+                    j["warning"] = str(res.get("warning") or "")
                     j["result_url"] = f"/api/upscale/jobs/{job_id}/result"
                     j["download_url"] = f"/api/upscale/jobs/{job_id}/download"
         except InterruptedError:
