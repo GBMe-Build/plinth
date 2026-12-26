@@ -269,3 +269,86 @@ def test_upscale_api_lifecycle_and_save_gallery(tmp_path: Path, monkeypatch: pyt
         data={"source_path": "/etc/passwd", "upscaler_model": "4x-UltraSharp", "scale": "2.0"},
     )
     assert bad.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Regression: upscale must use the REAL GPU coordinator (RunPod AttributeError)
+# ---------------------------------------------------------------------------
+
+
+def _wait_job(job_id: str, timeout: float = 5.0) -> dict:
+    deadline = time.time() + timeout
+    job = upscale_job_manager.get_job(job_id)
+    while time.time() < deadline:
+        job = upscale_job_manager.get_job(job_id)
+        if job["status"] in ("done", "error", "canceled"):
+            break
+        time.sleep(0.05)
+    return job
+
+
+def test_upscale_job_runner_uses_real_gpu_coordinator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the upscale job through the real NativeEngineManager.upscale and the real
+    gpu_coordinator singleton. Only the worker subprocess I/O is stubbed, so a missing
+    coordinator method (e.g. 'GpuCoordinator' object has no attribute 'acquire') fails here."""
+    from app.services import native_engine as ne_mod
+    from app.services.gpu_coordinator import GpuBusyError, gpu_coordinator
+
+    monkeypatch.setenv("STUDIO_WORKSPACE_ROOT", str(tmp_path))
+    gpu_coordinator.reset()
+
+    sent: list[tuple[str, dict]] = []
+
+    def fake_send_command(cmd, payload=None, *, progress_cb=None):
+        sent.append((cmd, dict(payload or {})))
+        assert cmd == "upscale"
+        src = Image.open(payload["image_path"]).convert("RGB")
+        tw = int(round(src.width * float(payload["scale"])))
+        th = int(round(src.height * float(payload["scale"])))
+        src.resize((tw, th), Image.Resampling.LANCZOS).save(payload["output_path"], format="PNG")
+        if progress_cb:
+            progress_cb({"type": "progress", "phase": "upscaling", "current_step": 1, "total_steps": 1, "percent": 90.0})
+        return {"ok": True, "result": {"output_width": tw, "output_height": th, "output_format": "png"}}
+
+    # Stub only the subprocess transport; native_engine.upscale itself runs for real.
+    monkeypatch.setattr(ne_mod.native_engine, "_send_command", fake_send_command)
+    assert ne_mod.gpu_coordinator is gpu_coordinator
+
+    try:
+        job = upscale_job_manager.start_job(
+            image_bytes=_make_gradient_png(64, 48),
+            original_filename="portrait.png",
+            upscaler_model="Lanczos",
+            scale=2.0,
+            detail_strength=0.0,
+        )
+        done = _wait_job(job["job_id"])
+        assert done["status"] == "done", done.get("error") or done.get("message")
+        assert done["output_width"] == 128 and done["output_height"] == 96
+        assert sent and sent[0][0] == "upscale"
+        status = gpu_coordinator.get_status()
+        assert status["owner"] == "native"
+        assert status["detail"] == "Lanczos"
+
+        # While training owns the GPU, upscale must be refused with the normal busy
+        # message (same handoff rule as Generate), not crash with an AttributeError.
+        gpu_coordinator.register_live_checker("training", lambda: True)
+        gpu_coordinator.acquire_for_heavy_task("training", detail="busy-proj")
+        sent.clear()
+        job2 = upscale_job_manager.start_job(
+            image_bytes=_make_gradient_png(32, 32),
+            original_filename="second.png",
+            upscaler_model="Lanczos",
+            scale=2.0,
+            detail_strength=0.0,
+        )
+        failed = _wait_job(job2["job_id"])
+        assert failed["status"] == "error"
+        assert "training" in (failed.get("error") or "").lower()
+        assert "attribute" not in (failed.get("error") or "").lower()
+        assert sent == []
+        with pytest.raises(GpuBusyError):
+            gpu_coordinator.acquire_native()
+    finally:
+        gpu_coordinator.register_live_checker("training", lambda: False)
+        gpu_coordinator.reset()
