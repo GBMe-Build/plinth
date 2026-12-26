@@ -350,7 +350,7 @@
       const imgWrap = document.createElement("div");
       imgWrap.className = "gen-card-img-wrap";
       const img = document.createElement("img");
-      img.src = item.url;
+      img.src = item.thumb_url || item.url;
       img.alt = item.label || "Generated image";
       img.loading = "lazy";
       img.decoding = "async";

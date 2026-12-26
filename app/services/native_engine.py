@@ -755,6 +755,7 @@ class NativeEngineManager:
                 "face_steps": int(payload.get("face_steps", 16)),
                 "face_padding": int(payload.get("face_padding", 48)),
                 "face_max_faces": int(payload.get("face_max_faces", 3)),
+                "torch_compile": bool(payload.get("torch_compile", False)),
                 "upscaler_dirs": self._upscaler_dirs(),
             }
             resp = self._send_command("txt2img", req)
@@ -850,6 +851,7 @@ class NativeEngineManager:
                 "hr_second_pass_steps": int(payload.get("hr_second_pass_steps", 0)),
                 "denoising_strength": float(payload.get("denoising_strength", 0.35)),
                 "hr_cfg": float(payload.get("hr_cfg") or 0),
+                "torch_compile": bool(payload.get("torch_compile", False)),
                 "upscaler_dirs": self._upscaler_dirs(),
             }
             resp = self._send_command("hires_fix", req)

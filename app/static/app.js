@@ -2957,6 +2957,9 @@ function readGeneratePayload(overrides = {}) {
   if (state.genModelPreset === "flux" && $("genDistilledCfg")) {
     payload.distilled_cfg_scale = numberOr($("genDistilledCfg").value, 3.5);
   }
+  if ($("genTorchCompile")) {
+    payload.torch_compile = Boolean($("genTorchCompile").checked);
+  }
   const overrideSettings = {};
   const clipSkip = $("genClipSkip") ? $("genClipSkip").value : "2";
   if (clipSkip && clipSkip !== "auto") overrideSettings.CLIP_stop_at_last_layers = Number(clipSkip);
@@ -4762,6 +4765,9 @@ function applyRecipeToGenerate(recipe) {
   if ($("genEnableHr") && recipe.enable_hr !== undefined) {
     $("genEnableHr").checked = Boolean(recipe.enable_hr);
     syncGenHiresVisibility();
+  }
+  if ($("genTorchCompile") && recipe.torch_compile !== undefined) {
+    $("genTorchCompile").checked = Boolean(recipe.torch_compile);
   }
   if ($("genHrScale") && recipe.hr_scale) $("genHrScale").value = String(recipe.hr_scale);
   if ($("genHrUpscaler") && recipe.hr_upscaler) {

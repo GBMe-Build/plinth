@@ -170,7 +170,12 @@ class GalleryStore:
             finally:
                 conn.close()
 
-        return self.get_item(item_id) or {"id": item_id, "filename": fname, "url": f"/api/gallery/file/{fname}"}
+        return self.get_item(item_id) or {
+            "id": item_id,
+            "filename": fname,
+            "url": f"/api/gallery/file/{fname}",
+            "thumb_url": f"/api/gallery/thumb/{fname}",
+        }
 
     def _row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
@@ -189,6 +194,7 @@ class GalleryStore:
         d["enable_hr"] = bool(d.get("enable_hr"))
         d["enable_face_detailer"] = bool(d.get("enable_face_detailer"))
         d["url"] = f"/api/gallery/file/{d['filename']}"
+        d["thumb_url"] = f"/api/gallery/thumb/{d['filename']}"
         return d
 
     def list_items(
@@ -272,7 +278,53 @@ class GalleryStore:
                 fpath.unlink()
         except Exception:
             pass
+        try:
+            tpath = self._thumb_file_path(fname)
+            if tpath and tpath.exists():
+                tpath.unlink()
+        except Exception:
+            pass
         return True
+
+    def _thumbs_dir(self) -> Path:
+        d = self._gallery_dir() / "thumbs"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _thumb_file_path(self, filename: str) -> Optional[Path]:
+        if not filename or not _SAFE_FILENAME_RE.match(filename):
+            return None
+        tdir = self._thumbs_dir().resolve()
+        target = (tdir / f"{Path(filename).stem}.webp").resolve()
+        if target.parent != tdir:
+            return None
+        return target
+
+    def get_thumb_path(self, filename: str, max_size: int = 384) -> Optional[Path]:
+        src = self.get_file_path(filename)
+        if not src or not src.is_file():
+            return None
+        tpath = self._thumb_file_path(filename)
+        if tpath is None:
+            return None
+        try:
+            src_mtime = src.stat().st_mtime_ns
+            if tpath.is_file() and tpath.stat().st_size > 0 and tpath.stat().st_mtime_ns >= src_mtime:
+                return tpath
+        except OSError:
+            pass
+        try:
+            from PIL import Image
+
+            with Image.open(src) as im:
+                rgb = im.convert("RGB")
+                rgb.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+                tmp = tpath.with_suffix(".webp.part")
+                rgb.save(tmp, format="WEBP", quality=82, method=4)
+                tmp.replace(tpath)
+            return tpath
+        except Exception:
+            return None
 
     def get_file_path(self, filename: str) -> Optional[Path]:
         if not filename or not _SAFE_FILENAME_RE.match(filename):

@@ -268,7 +268,7 @@ def embed_png_parameters(image: Image.Image, parameters_text: str) -> bytes:
     if parameters_text:
         pnginfo.add_text("parameters", parameters_text)
     buf = io.BytesIO()
-    image.save(buf, format="PNG", pnginfo=pnginfo)
+    image.save(buf, format="PNG", pnginfo=pnginfo, compress_level=1)
     return buf.getvalue()
 
 

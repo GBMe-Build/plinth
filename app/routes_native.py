@@ -195,6 +195,7 @@ async def api_native_txt2img(payload: dict[str, Any] = Body(...)) -> dict[str, A
             "face_steps": int(payload.get("face_steps", 16)),
             "face_padding": int(payload.get("face_padding", 48)),
             "face_max_faces": int(payload.get("face_max_faces", 3)),
+            "torch_compile": bool(payload.get("torch_compile", False)),
         }
         saved = gallery_store.save_item(
             image_bytes=img_bytes,
@@ -208,6 +209,7 @@ async def api_native_txt2img(payload: dict[str, Any] = Body(...)) -> dict[str, A
                 "id": saved["id"],
                 "filename": saved["filename"],
                 "url": saved["url"],
+                "thumb_url": saved.get("thumb_url") or f"/api/gallery/thumb/{saved['filename']}",
                 "width": saved["width"],
                 "height": saved["height"],
                 "seed": used_seed,
@@ -382,6 +384,18 @@ def api_gallery_file(filename: str, download: bool = False) -> FileResponse:
     if download:
         headers["Content-Disposition"] = f'attachment; filename="{fpath.name}"'
     return FileResponse(fpath, media_type="image/png", headers=headers)
+
+
+@router.get("/api/gallery/thumb/{filename}")
+def api_gallery_thumb(filename: str) -> FileResponse:
+    tpath = gallery_store.get_thumb_path(filename)
+    if not tpath or not tpath.is_file():
+        raise HTTPException(status_code=404, detail="Gallery thumbnail not found.")
+    return FileResponse(
+        tpath,
+        media_type="image/webp",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @router.get("/api/gallery/{item_id}")

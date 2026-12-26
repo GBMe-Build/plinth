@@ -82,6 +82,151 @@ def should_upcast_vae(total_vram_bytes: int, arch: str) -> bool:
     return str(arch or "").lower() == "sdxl" and int(total_vram_bytes) >= VRAM_FP32_VAE_THRESHOLD_BYTES
 
 
+VRAM_HIGH_TIER_BYTES = 40 * (1024 ** 3)  # 40+ GB GPUs (L40S 48GB, A6000, A100/H100)
+VRAM_RESIDENT_UPSCALE_FREE_BYTES = 8 * (1024 ** 3)  # Free VRAM margin to keep pipeline resident during spandrel
+
+
+def _cuda_vram_info() -> tuple[int, int]:
+    """Return (free_vram_bytes, total_vram_bytes) on CUDA, or (0, 0) on CPU / unavailable."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return 0, 0
+        if hasattr(torch.cuda, "mem_get_info"):
+            free_b, total_b = torch.cuda.mem_get_info()
+            return int(free_b), int(total_b)
+        if hasattr(torch.cuda, "get_device_properties"):
+            dev_idx = torch.cuda.current_device() if hasattr(torch.cuda, "current_device") else 0
+            total_b = int(torch.cuda.get_device_properties(dev_idx).total_memory)
+            return 0, total_b
+    except Exception:
+        pass
+    return 0, 0
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    """Return True if exc (or its cause) represents a CUDA out-of-memory error."""
+    cur: Optional[BaseException] = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        cls_name = type(cur).__name__.lower()
+        if "outofmemory" in cls_name:
+            return True
+        msg = str(cur).lower()
+        if "out of memory" in msg or "cuda error: out of memory" in msg or "cublas_status_alloc_failed" in msg:
+            return True
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return False
+
+
+def _is_high_vram_gpu(total_vram_bytes: int) -> bool:
+    return int(total_vram_bytes) >= VRAM_HIGH_TIER_BYTES
+
+
+def should_keep_pipeline_resident_for_upscaler(free_vram_bytes: int, total_vram_bytes: int) -> bool:
+    """Keep SDXL/Pony resident on CUDA during spandrel on 48GB+ GPUs when plenty of free VRAM remains."""
+    return (
+        _is_high_vram_gpu(total_vram_bytes)
+        and int(free_vram_bytes) >= VRAM_RESIDENT_UPSCALE_FREE_BYTES
+    )
+
+
+def should_cache_spandrel_upscaler(total_vram_bytes: int) -> bool:
+    """Cache the active spandrel upscaler on GPU on 48GB+ cards; keep load-and-drop on 12-24GB."""
+    return _is_high_vram_gpu(total_vram_bytes)
+
+
+def should_skip_full_cuda_flush(total_vram_bytes: int) -> bool:
+    """Skip expensive gc+synchronize+ipc_collect between consecutive generations on 48GB+ GPUs."""
+    return _is_high_vram_gpu(total_vram_bytes)
+
+
+def recommended_spandrel_tile_batch(
+    free_vram_bytes: int,
+    total_vram_bytes: int,
+    tile_size: int = 512,
+) -> int:
+    """VRAM-gated batch size for same-size spandrel upscale tiles."""
+    total = int(total_vram_bytes)
+    free = int(free_vram_bytes)
+    if total <= 0:
+        return 1
+    tile_scale = max(1, (max(256, int(tile_size)) // 512) ** 2)
+    if _is_high_vram_gpu(total):
+        if free > 0 and free < 6 * (1024 ** 3):
+            return 1
+        base = 6 if (free == 0 or free >= 12 * (1024 ** 3)) else 4
+        return max(1, min(8, base // tile_scale))
+    if total >= 16 * (1024 ** 3):
+        if free > 0 and free < 4 * (1024 ** 3):
+            return 1
+        base = 2
+        return max(1, base // tile_scale)
+    return 1
+
+
+def recommended_detail_tile_batch(free_vram_bytes: int, total_vram_bytes: int) -> int:
+    """VRAM-gated batch size for 1024px img2img fine-detail tiles."""
+    total = int(total_vram_bytes)
+    free = int(free_vram_bytes)
+    if total <= 0:
+        return 1
+    if _is_high_vram_gpu(total):
+        if free > 0 and free < 8 * (1024 ** 3):
+            return 1
+        return 3 if (free == 0 or free >= 14 * (1024 ** 3)) else 2
+    if total >= 22 * (1024 ** 3) and (free == 0 or free >= 10 * (1024 ** 3)):
+        return 2
+    return 1
+
+
+def recommended_txt2img_batch_size(
+    free_vram_bytes: int,
+    total_vram_bytes: int,
+    *,
+    enable_hr: bool = False,
+    width: int = 832,
+    height: int = 1152,
+) -> int:
+    """VRAM-gated GPU batch size for multi-image txt2img generations."""
+    total = int(total_vram_bytes)
+    free = int(free_vram_bytes)
+    if total <= 0:
+        return 1
+    pixels = max(1, int(width) * int(height))
+    if _is_high_vram_gpu(total):
+        if free > 0 and free < 8 * (1024 ** 3):
+            return 1
+        if enable_hr:
+            return 2
+        return 2 if pixels > 1280 * 1280 else 4
+    if total >= 22 * (1024 ** 3):
+        if enable_hr or (free > 0 and free < 8 * (1024 ** 3)):
+            return 1
+        return 2 if pixels <= 1024 * 1024 else 1
+    return 1
+
+
+def _repeat_cond_kwargs(cond_kwargs: dict[str, Any], batch_size: int) -> dict[str, Any]:
+    """Repeat batch-1 conditioning tensors/strings to match an explicit image batch size."""
+    if batch_size <= 1:
+        return dict(cond_kwargs)
+    out: dict[str, Any] = {}
+    for k, v in cond_kwargs.items():
+        if isinstance(v, str):
+            out[k] = [v] * batch_size
+        elif isinstance(v, list) and len(v) == 1:
+            out[k] = v * batch_size
+        elif hasattr(v, "shape") and hasattr(v, "repeat") and len(v.shape) >= 1 and int(v.shape[0]) == 1:
+            reps = [batch_size] + [1] * (len(v.shape) - 1)
+            out[k] = v.repeat(*reps)
+        else:
+            out[k] = v
+    return out
+
+
 def is_latent_upscaler(upscaler_name: str) -> bool:
     """Return True when the chosen Hires upscaler operates directly in latent space."""
     return (upscaler_name or "").strip().lower().startswith("latent")
@@ -727,9 +872,12 @@ def run_tiled_upscale(
     progress_cb: Optional[Any] = None,
     cancel_check: Optional[Any] = None,
     pass_coords: bool = False,
+    tile_batch_fn: Optional[Any] = None,
+    batch_size: int = 1,
 ) -> tuple[Image.Image, float]:
-    """Run a per-tile upscaling callable with overlap and feathered seam blending.
+    """Run a per-tile (or same-size batched) upscaling callable with overlap and feathered seam blending.
 
+    Preserves the exact same tile grid, overlap, and feathered blending whether batched or unbatched.
     Returns (blended_pil_image, detected_native_scale).
     """
     try:
@@ -747,12 +895,11 @@ def run_tiled_upscale(
     native_scale = 1.0
     out_w = src_w
     out_h = src_h
+    completed = 0
 
-    for idx, (x0, y0, x1, y1) in enumerate(tiles, start=1):
-        if cancel_check is not None and cancel_check():
-            raise GenerationCancelled("Upscaling cancelled by user.")
-        crop = rgb.crop((x0, y0, x1, y1))
-        out_tile = tile_fn(crop, (x0, y0, x1, y1)) if pass_coords else tile_fn(crop)
+    def _blend_tile(out_tile: Image.Image, coords: tuple[int, int, int, int]) -> None:
+        nonlocal acc, wsum, native_scale, out_w, out_h, completed
+        x0, y0, x1, y1 = coords
         if not isinstance(out_tile, Image.Image):
             raise RuntimeError("Tile function must return a PIL Image.")
         out_tile = out_tile.convert("RGB")
@@ -810,8 +957,60 @@ def run_tiled_upscale(
                     acc[di * 3 + 2] += raw_bytes[si + 2] * w
                     wsum[di] += w
 
+        completed += 1
         if progress_cb is not None:
-            progress_cb(idx, total)
+            progress_cb(completed, total)
+
+    eff_batch = max(1, int(batch_size)) if tile_batch_fn is not None else 1
+
+    if eff_batch <= 1:
+        for coords in tiles:
+            if cancel_check is not None and cancel_check():
+                raise GenerationCancelled("Upscaling cancelled by user.")
+            x0, y0, x1, y1 = coords
+            crop = rgb.crop((x0, y0, x1, y1))
+            out_tile = tile_fn(crop, coords) if pass_coords else tile_fn(crop)
+            _blend_tile(out_tile, coords)
+    else:
+        # Group same-size tiles so every tensor batch has uniform (H, W) with zero padding artifacts.
+        size_groups: dict[tuple[int, int], list[tuple[int, int, int, int]]] = {}
+        for coords in tiles:
+            sz = (coords[2] - coords[0], coords[3] - coords[1])
+            size_groups.setdefault(sz, []).append(coords)
+
+        for group_coords in size_groups.values():
+            idx = 0
+            while idx < len(group_coords):
+                if cancel_check is not None and cancel_check():
+                    raise GenerationCancelled("Upscaling cancelled by user.")
+                cur_bs = max(1, eff_batch)
+                chunk = group_coords[idx : idx + cur_bs]
+                idx += len(chunk)
+                crops = [rgb.crop(c) for c in chunk]
+                if len(chunk) == 1:
+                    out_tile = tile_fn(crops[0], chunk[0]) if pass_coords else tile_fn(crops[0])
+                    _blend_tile(out_tile, chunk[0])
+                    continue
+                try:
+                    out_tiles = tile_batch_fn(crops, chunk) if pass_coords else tile_batch_fn(crops)
+                    if not isinstance(out_tiles, (list, tuple)) or len(out_tiles) != len(chunk):
+                        raise RuntimeError("Tile batch function must return one PIL Image per input tile.")
+                except GenerationCancelled:
+                    raise
+                except Exception as exc:
+                    if _is_cuda_oom(exc):
+                        # OOM fallback: drop to batch size 1 and retry this chunk tile-by-tile
+                        eff_batch = 1
+                        NativeWorker._release_cuda_memory(full=True)
+                        out_tiles = []
+                        for crop, coords in zip(crops, chunk):
+                            if cancel_check is not None and cancel_check():
+                                raise GenerationCancelled("Upscaling cancelled by user.")
+                            out_tiles.append(tile_fn(crop, coords) if pass_coords else tile_fn(crop))
+                    else:
+                        raise
+                for out_tile, coords in zip(out_tiles, chunk):
+                    _blend_tile(out_tile, coords)
 
     if acc is None or wsum is None:
         return rgb, 1.0
@@ -844,6 +1043,30 @@ def _find_upscaler_model_path(upscaler_name: str, upscaler_dirs: list[Path]) -> 
     return None
 
 
+_SPANDREL_CACHE: dict[str, Any] = {"key": None, "model_desc": None}
+
+
+def evict_spandrel_cache() -> None:
+    """Move any GPU-cached spandrel upscaler to CPU and release CUDA memory."""
+    model_desc = _SPANDREL_CACHE.get("model_desc")
+    _SPANDREL_CACHE["key"] = None
+    _SPANDREL_CACHE["model_desc"] = None
+    if model_desc is not None:
+        try:
+            inner = getattr(model_desc, "model", None)
+            if inner is not None and hasattr(inner, "to"):
+                try:
+                    inner.to("cpu")
+                except Exception:
+                    pass
+            if hasattr(model_desc, "to"):
+                model_desc.to("cpu")
+        except Exception:
+            pass
+        del model_desc
+    NativeWorker._release_cuda_memory(full=True)
+
+
 def _upscale_image(
     img: Image.Image,
     upscaler_name: str,
@@ -855,10 +1078,13 @@ def _upscale_image(
     tile_overlap: int = 64,
     progress_cb: Optional[Any] = None,
     cancel_check: Optional[Any] = None,
+    tile_batch_size: Optional[int] = None,
+    cache_model: Optional[bool] = None,
 ) -> Image.Image:
     """Upscale a PIL image via tiled spandrel inference + feathered seam blending.
 
-    Never silently falls back to Lanczos when a named upscaler model is missing or fails.
+    Uses VRAM-gated same-size tile batching and (on 48GB+ GPUs) GPU model caching keyed by
+    (path, mtime, dtype). Never silently falls back to Lanczos when a named upscaler is missing.
     """
     name = (upscaler_name or "Latent").strip()
     low = name.lower()
@@ -877,6 +1103,9 @@ def _upscale_image(
 
     model_desc: Any = None
     torch_mod: Any = None
+    keep_cached = False
+    _run_tile: Any = None
+    _run_tile_batch: Any = None
     try:
         import numpy as np
         import spandrel
@@ -884,14 +1113,45 @@ def _upscale_image(
 
         torch_mod = torch
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        model_desc = spandrel.ModelLoader().load_from_file(str(model_path))
-        use_bf16 = (
-            device == "cuda"
-            and bool(getattr(torch.cuda, "is_bf16_supported", lambda: False)())
-            and bool(getattr(model_desc, "supports_bfloat16", False))
+        free_vram, total_vram = _cuda_vram_info() if device == "cuda" else (0, 0)
+        want_cache = (
+            bool(cache_model)
+            if cache_model is not None
+            else (device == "cuda" and should_cache_spandrel_upscaler(total_vram))
         )
-        run_dtype = torch.bfloat16 if use_bf16 else torch.float32
-        model_desc.to(device=device, dtype=run_dtype).eval()
+        eff_batch = (
+            max(1, int(tile_batch_size))
+            if tile_batch_size is not None
+            else recommended_spandrel_tile_batch(free_vram, total_vram, tile_size=tile_size)
+        )
+
+        st = model_path.stat()
+        resolved_str = str(model_path.resolve())
+        cuda_bf16 = device == "cuda" and bool(getattr(torch.cuda, "is_bf16_supported", lambda: False)())
+
+        cached_key = _SPANDREL_CACHE.get("key")
+        cached_model = _SPANDREL_CACHE.get("model_desc")
+        if (
+            want_cache
+            and cached_model is not None
+            and isinstance(cached_key, tuple)
+            and len(cached_key) == 5
+            and cached_key[:4] == (resolved_str, st.st_mtime_ns, st.st_size, device)
+        ):
+            model_desc = cached_model
+            run_dtype = cached_key[4]
+            keep_cached = True
+        else:
+            if cached_model is not None:
+                evict_spandrel_cache()
+            model_desc = spandrel.ModelLoader().load_from_file(str(model_path))
+            use_bf16 = cuda_bf16 and bool(getattr(model_desc, "supports_bfloat16", False))
+            run_dtype = torch.bfloat16 if use_bf16 else torch.float32
+            model_desc.to(device=device, dtype=run_dtype).eval()
+            if want_cache:
+                _SPANDREL_CACHE["key"] = (resolved_str, st.st_mtime_ns, st.st_size, device, run_dtype)
+                _SPANDREL_CACHE["model_desc"] = model_desc
+                keep_cached = True
 
         def _run_tile(tile_pil: Image.Image) -> Image.Image:
             arr = np.asarray(tile_pil.convert("RGB"), dtype=np.float32) / 255.0
@@ -905,6 +1165,20 @@ def _upscale_image(
             finally:
                 del tensor, out
 
+        def _run_tile_batch(tile_pils: list[Image.Image]) -> list[Image.Image]:
+            if len(tile_pils) == 1:
+                return [_run_tile(tile_pils[0])]
+            arr = np.stack([np.asarray(t.convert("RGB"), dtype=np.float32) / 255.0 for t in tile_pils], axis=0)
+            tensor = torch.from_numpy(arr).permute(0, 3, 1, 2).to(device=device, dtype=run_dtype)
+            out: Any = None
+            try:
+                with torch.inference_mode():
+                    out = model_desc(tensor).float().clamp(0, 1)
+                out_np = (out.permute(0, 2, 3, 1).cpu().numpy() * 255.0).round().astype(np.uint8)
+                return [Image.fromarray(out_np[i], mode="RGB") for i in range(out_np.shape[0])]
+            finally:
+                del tensor, out
+
         up_img, _native_scale = run_tiled_upscale(
             img,
             _run_tile,
@@ -912,6 +1186,8 @@ def _upscale_image(
             tile_overlap=tile_overlap,
             progress_cb=progress_cb,
             cancel_check=cancel_check,
+            tile_batch_fn=_run_tile_batch if eff_batch > 1 else None,
+            batch_size=eff_batch,
         )
         if up_img.size != (target_w, target_h):
             up_img = up_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
@@ -919,38 +1195,42 @@ def _upscale_image(
     except GenerationCancelled:
         raise
     except Exception as exc:
+        if _is_cuda_oom(exc):
+            keep_cached = False
+            evict_spandrel_cache()
         raise RuntimeError(f"Upscaler '{name}' failed: {exc}") from exc
     finally:
-        # Drop the per-tile closure first: it holds the only other reference to model_desc.
-        _run_tile = None  # type: ignore[assignment]
-        try:
-            if model_desc is not None:
-                inner = getattr(model_desc, "model", None)
-                if inner is not None and hasattr(inner, "to"):
-                    try:
-                        inner.to("cpu")
-                    except Exception:
-                        pass
-                if hasattr(model_desc, "to"):
-                    model_desc.to("cpu")
-        except Exception:
-            pass
-        model_desc = None
-        gc.collect()
-        gc.collect()
-        if torch_mod is not None and torch_mod.cuda.is_available():
+        _run_tile = None
+        _run_tile_batch = None
+        if not keep_cached:
             try:
-                torch_mod.cuda.synchronize()
+                if model_desc is not None:
+                    inner = getattr(model_desc, "model", None)
+                    if inner is not None and hasattr(inner, "to"):
+                        try:
+                            inner.to("cpu")
+                        except Exception:
+                            pass
+                    if hasattr(model_desc, "to"):
+                        model_desc.to("cpu")
             except Exception:
                 pass
-            try:
-                torch_mod.cuda.empty_cache()
-            except Exception:
-                pass
-            try:
-                torch_mod.cuda.ipc_collect()
-            except Exception:
-                pass
+            model_desc = None
+            gc.collect()
+            gc.collect()
+            if torch_mod is not None and torch_mod.cuda.is_available():
+                try:
+                    torch_mod.cuda.synchronize()
+                except Exception:
+                    pass
+                try:
+                    torch_mod.cuda.empty_cache()
+                except Exception:
+                    pass
+                try:
+                    torch_mod.cuda.ipc_collect()
+                except Exception:
+                    pass
 
 
 class NativeWorker:
@@ -966,6 +1246,9 @@ class NativeWorker:
         self.loaded_lora_stamps: dict[str, str] = {}  # adapter_name -> "mtime_ns:size" of the loaded file
         self.lora_warnings: list[str] = []  # LoRAs requested but not loaded (missing/unresolved path)
         self.active_lora_signature: str = ""
+        self.loras_fused: bool = False
+        self._uncompiled_unet: Any = None
+        self.unet_compiled: bool = False
         self.compel_cache_key: Optional[str] = None
         self.compel_instance: Any = None
 
@@ -1012,7 +1295,77 @@ class NativeWorker:
         except Exception:
             pass
 
+    def _unfuse_loras_if_needed(self) -> None:
+        if not self.loras_fused or self.pipe is None:
+            self.loras_fused = False
+            return
+        try:
+            if hasattr(self.pipe, "unfuse_lora"):
+                self.pipe.unfuse_lora()
+        except Exception as exc:
+            print(f"[native_worker] LoRA unfuse_lora warning: {exc}", file=sys.stderr, flush=True)
+        self.loras_fused = False
+
+    def _sync_torch_compile(self, enable: bool) -> None:
+        """Opt-in torch.compile(pipe.unet, mode='reduce-overhead') on CUDA with clean reset."""
+        if self.pipe is None:
+            return
+        want = bool(enable)
+        if not want:
+            if self.unet_compiled and self._uncompiled_unet is not None:
+                try:
+                    self.pipe.unet = self._uncompiled_unet
+                    if self.img2img_pipe is not None:
+                        self.img2img_pipe.unet = self._uncompiled_unet
+                except Exception:
+                    pass
+                self._uncompiled_unet = None
+                self.unet_compiled = False
+            return
+        if self.unet_compiled:
+            return
+        try:
+            import torch
+
+            if not torch.cuda.is_available() or not hasattr(torch, "compile"):
+                return
+            unet = getattr(self.pipe, "unet", None)
+            if unet is None:
+                return
+            emit(
+                {
+                    "type": "progress",
+                    "phase": "loading",
+                    "current_step": 0,
+                    "total_steps": 1,
+                    "percent": 4.0,
+                    "message": "Compiling UNet with torch.compile (first-run warmup)…",
+                }
+            )
+            self._uncompiled_unet = unet
+            compiled = torch.compile(unet, mode="reduce-overhead")
+            self.pipe.unet = compiled
+            if self.img2img_pipe is not None:
+                self.img2img_pipe.unet = compiled
+            self.unet_compiled = True
+        except Exception as exc:
+            self._uncompiled_unet = None
+            self.unet_compiled = False
+            print(f"[native_worker] torch.compile skipped (using eager UNet): {exc}", file=sys.stderr, flush=True)
+
     def _unload(self) -> None:
+        # Restore uncompiled UNet and unfuse LoRAs before detaching adapters
+        if self.unet_compiled and self._uncompiled_unet is not None and self.pipe is not None:
+            try:
+                self.pipe.unet = self._uncompiled_unet
+                if self.img2img_pipe is not None:
+                    self.img2img_pipe.unet = self._uncompiled_unet
+            except Exception:
+                pass
+        self._uncompiled_unet = None
+        self.unet_compiled = False
+        self._unfuse_loras_if_needed()
+
         # Explicitly detach any loaded LoRA / PEFT adapters before dropping pipeline refs
         if self.pipe is not None:
             if self.loaded_loras:
@@ -1073,6 +1426,8 @@ class NativeWorker:
         self.loaded_checkpoint = None
         self.loaded_vae = None
         self.loaded_modules = []
+        self.loras_fused = False
+        evict_spandrel_cache()
         self._release_cuda_memory(full=True)
 
     def _ensure_loaded(
@@ -1156,6 +1511,14 @@ class NativeWorker:
                     total_vram_bytes = 0
 
             pipe.to(device)
+            if device == "cuda":
+                for _comp_name in ("unet", "vae"):
+                    _comp = getattr(pipe, _comp_name, None)
+                    if _comp is not None and hasattr(_comp, "to"):
+                        try:
+                            _comp.to(memory_format=torch.channels_last)
+                        except Exception:
+                            pass
             if should_enable_vae_tiling(total_vram_bytes):
                 if hasattr(pipe, "enable_vae_slicing"):
                     pipe.enable_vae_slicing()
@@ -1240,6 +1603,14 @@ class NativeWorker:
         if sig == self.active_lora_signature:
             return
 
+        # Mutate LoRA adapters on the uncompiled base UNet so fuse/unfuse never touches a compiled wrapper
+        was_compiled = self.unet_compiled
+        if was_compiled:
+            self._sync_torch_compile(False)
+
+        # Always unfuse previously fused LoRAs before changing weights, swapping adapters, or clearing
+        self._unfuse_loras_if_needed()
+
         def _clear_active_loras() -> None:
             if not self.loaded_loras:
                 return
@@ -1259,6 +1630,8 @@ class NativeWorker:
         if not resolved:
             _clear_active_loras()
             self.active_lora_signature = sig
+            if was_compiled:
+                self._sync_torch_compile(True)
             return
 
         # Check if same files are already loaded and only weights changed (instant set_adapters!)
@@ -1279,7 +1652,23 @@ class NativeWorker:
         names = [a for a, _, _, _ in resolved]
         weights = [w for _, _, w, _ in resolved]
         self.pipe.set_adapters(names, adapter_weights=weights)
+
+        # Fuse active LoRA weights directly into UNet/TE weights to eliminate per-step PEFT overhead
+        if hasattr(self.pipe, "fuse_lora"):
+            try:
+                self.pipe.fuse_lora()
+                self.loras_fused = True
+            except Exception as exc:
+                self.loras_fused = False
+                print(
+                    f"[native_worker] LoRA fuse_lora unavailable (falling back to unfused adapters): {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
         self.active_lora_signature = sig
+        if was_compiled:
+            self._sync_torch_compile(True)
         for _adapter_name, fpath, weight, _stamp in resolved:
             print(
                 f"[native_worker] Loaded LoRA: {Path(fpath).stem} (weight={weight}) from {fpath}",
@@ -1454,6 +1843,7 @@ class NativeWorker:
         # Merge resolved paths from req["resolved_loras"] if provided
         resolved_loras = req.get("resolved_loras") or prompt_loras
         self._sync_loras(resolved_loras)
+        self._sync_torch_compile(bool(req.get("torch_compile", False)))
 
         sampler_name = req.get("sampler_name") or "Euler a"
         scheduler_name = req.get("scheduler") or "Karras"
@@ -1487,26 +1877,32 @@ class NativeWorker:
         base_out: Any = None
         hr_input: Any = None
         img: Any = None
+        had_error = False
         try:
             cond_kwargs = self._encode_prompts(clean_prompt, req.get("negative_prompt", ""), clip_skip)
             device = "cuda" if torch.cuda.is_available() else "cpu"
             upscaler_dirs = [Path(p) for p in (req.get("upscaler_dirs") or [])]
             use_latent_hr = enable_hr and is_latent_upscaler(hr_upscaler)
+            free_vram, total_vram = _cuda_vram_info() if device == "cuda" else (0, 0)
+            max_batch = recommended_txt2img_batch_size(
+                free_vram,
+                total_vram,
+                enable_hr=enable_hr,
+                width=width,
+                height=height,
+            )
 
             images_b64: list[str] = []
             all_seeds: list[int] = []
             infotexts: list[str] = []
             notes: list[str] = list(self.lora_warnings)
 
-            for idx in range(n_iter):
-                if self._is_cancelled():
-                    raise GenerationCancelled("Generation cancelled by user.")
-                used_seed = base_seed + idx
-                all_seeds.append(used_seed)
-                gen = torch.Generator(device=device).manual_seed(used_seed)
-
-                base_span = 55.0 if enable_hr else (80.0 if enable_fd else 95.0)
-                cb = self._make_step_callback(steps, "base", 5.0, base_span)
+            def _run_base_chunk(chunk_seeds: list[int], base_pct: float, base_span: float) -> Any:
+                cb = self._make_step_callback(steps, "base", base_pct, base_span)
+                if len(chunk_seeds) == 1:
+                    gen: Any = torch.Generator(device=device).manual_seed(chunk_seeds[0])
+                else:
+                    gen = [torch.Generator(device=device).manual_seed(s) for s in chunk_seeds]
                 pipe_kwargs: dict[str, Any] = {
                     **cond_kwargs,
                     "width": width,
@@ -1517,15 +1913,98 @@ class NativeWorker:
                     "callback_on_step_end": cb,
                     "callback_on_step_end_tensor_inputs": ["latents"],
                 }
+                if len(chunk_seeds) > 1:
+                    pipe_kwargs["num_images_per_prompt"] = len(chunk_seeds)
                 if self.arch == "sdxl":
                     pipe_kwargs["original_size"] = (height, width)
                     pipe_kwargs["target_size"] = (height, width)
                     pipe_kwargs["crops_coords_top_left"] = (0, 0)
                 if use_latent_hr:
                     pipe_kwargs["output_type"] = "latent"
-
                 with torch.inference_mode():
-                    base_out = self.pipe(**pipe_kwargs).images
+                    return self.pipe(**pipe_kwargs).images
+
+            def _run_hr_chunk(
+                base_items: Any,
+                chunk_seeds: list[int],
+                target_w: int,
+                target_h: int,
+                hr_pct: float,
+                hr_span: float,
+            ) -> list[Image.Image]:
+                if use_latent_hr:
+                    import torch.nn.functional as F
+
+                    lat_h = max(8, target_h // 8)
+                    lat_w = max(8, target_w // 8)
+                    if "nearest" in hr_upscaler.lower():
+                        hr_in: Any = F.interpolate(base_items, size=(lat_h, lat_w), mode="nearest")
+                    else:
+                        hr_in = F.interpolate(base_items, size=(lat_h, lat_w), mode="bicubic", antialias=True)
+                else:
+                    if len(chunk_seeds) == 1:
+                        hr_in = _upscale_image(base_items[0], hr_upscaler, target_w, target_h, upscaler_dirs)
+                    else:
+                        hr_in = [
+                            _upscale_image(im, hr_upscaler, target_w, target_h, upscaler_dirs)
+                            for im in base_items
+                        ]
+
+                hr_cb = self._make_step_callback(hr_actual_steps, "hires", hr_pct, hr_span)
+                if len(chunk_seeds) == 1:
+                    gen_hr: Any = torch.Generator(device=device).manual_seed(chunk_seeds[0])
+                    hr_cond = cond_kwargs
+                else:
+                    gen_hr = [torch.Generator(device=device).manual_seed(s) for s in chunk_seeds]
+                    hr_cond = _repeat_cond_kwargs(cond_kwargs, len(chunk_seeds))
+                hr_kwargs: dict[str, Any] = {
+                    **hr_cond,
+                    "image": hr_in,
+                    "strength": denoising,
+                    "num_inference_steps": hr_diff_steps,
+                    "guidance_scale": hr_cfg,
+                    "generator": gen_hr,
+                    "callback_on_step_end": hr_cb,
+                    "callback_on_step_end_tensor_inputs": ["latents"],
+                }
+                if self.arch == "sdxl":
+                    hr_kwargs["original_size"] = (target_h, target_w)
+                    hr_kwargs["target_size"] = (target_h, target_w)
+                    hr_kwargs["crops_coords_top_left"] = (0, 0)
+                try:
+                    with torch.inference_mode():
+                        return list(self.img2img_pipe(**hr_kwargs).images)
+                finally:
+                    hr_kwargs.clear()
+                    self._release_cuda_memory(full=False)
+
+            idx = 0
+            while idx < n_iter:
+                if self._is_cancelled():
+                    raise GenerationCancelled("Generation cancelled by user.")
+                chunk_len = min(max(1, max_batch), n_iter - idx)
+                chunk_seeds = [base_seed + idx + k for k in range(chunk_len)]
+                chunk_base_pct = 5.0 + (idx / float(n_iter)) * 90.0
+                chunk_total_span = (chunk_len / float(n_iter)) * 90.0
+                base_span = chunk_total_span * (0.58 if enable_hr else (0.82 if enable_fd else 0.98))
+
+                # Run base generation (batched when chunk_len > 1, with OOM fallback to batch 1)
+                try:
+                    base_out = _run_base_chunk(chunk_seeds, chunk_base_pct, base_span)
+                except GenerationCancelled:
+                    raise
+                except Exception as exc:
+                    if len(chunk_seeds) > 1 and _is_cuda_oom(exc):
+                        max_batch = 1
+                        base_out = None
+                        self._release_cuda_memory(full=True)
+                        chunk_seeds = [chunk_seeds[0]]
+                        chunk_len = 1
+                        chunk_total_span = (1.0 / float(n_iter)) * 90.0
+                        base_span = chunk_total_span * (0.58 if enable_hr else (0.82 if enable_fd else 0.98))
+                        base_out = _run_base_chunk(chunk_seeds, chunk_base_pct, base_span)
+                    else:
+                        raise
 
                 final_w, final_h = width, height
                 if enable_hr:
@@ -1534,89 +2013,85 @@ class NativeWorker:
                     target_w = round_to_8(width * hr_scale)
                     target_h = round_to_8(height * hr_scale)
                     final_w, final_h = target_w, target_h
-                    if use_latent_hr:
-                        import torch.nn.functional as F
-
-                        lat_h = max(8, target_h // 8)
-                        lat_w = max(8, target_w // 8)
-                        if "nearest" in hr_upscaler.lower():
-                            hr_input = F.interpolate(base_out, size=(lat_h, lat_w), mode="nearest")
+                    hr_pct = chunk_base_pct + base_span
+                    hr_span = chunk_total_span * (0.28 if enable_fd else 0.40)
+                    try:
+                        chunk_imgs = _run_hr_chunk(base_out, chunk_seeds, target_w, target_h, hr_pct, hr_span)
+                    except GenerationCancelled:
+                        raise
+                    except Exception as exc:
+                        if len(chunk_seeds) > 1 and _is_cuda_oom(exc):
+                            max_batch = 1
+                            self._release_cuda_memory(full=True)
+                            chunk_imgs = []
+                            for ci, c_seed in enumerate(chunk_seeds):
+                                single_base = base_out[ci : ci + 1] if use_latent_hr else [base_out[ci]]
+                                chunk_imgs.extend(
+                                    _run_hr_chunk(
+                                        single_base,
+                                        [c_seed],
+                                        target_w,
+                                        target_h,
+                                        hr_pct + (ci / float(len(chunk_seeds))) * hr_span,
+                                        hr_span / float(len(chunk_seeds)),
+                                    )
+                                )
                         else:
-                            hr_input = F.interpolate(base_out, size=(lat_h, lat_w), mode="bicubic", antialias=True)
-                    else:
-                        hr_input = _upscale_image(base_out[0], hr_upscaler, target_w, target_h, upscaler_dirs)
-
-                    gen_hr = torch.Generator(device=device).manual_seed(used_seed)
-                    hr_cb = self._make_step_callback(hr_actual_steps, "hires", 60.0, 25.0 if enable_fd else 38.0)
-                    hr_kwargs: dict[str, Any] = {
-                        **cond_kwargs,
-                        "image": hr_input,
-                        "strength": denoising,
-                        "num_inference_steps": hr_diff_steps,
-                        "guidance_scale": hr_cfg,
-                        "generator": gen_hr,
-                        "callback_on_step_end": hr_cb,
-                        "callback_on_step_end_tensor_inputs": ["latents"],
-                    }
-                    if self.arch == "sdxl":
-                        hr_kwargs["original_size"] = (target_h, target_w)
-                        hr_kwargs["target_size"] = (target_h, target_w)
-                        hr_kwargs["crops_coords_top_left"] = (0, 0)
-                    with torch.inference_mode():
-                        img = self.img2img_pipe(**hr_kwargs).images[0]
+                            raise
                     base_out = None
-                    hr_input = None
-                    hr_kwargs.clear()
-                    self._release_cuda_memory(full=False)
                 else:
-                    img = base_out[0]
+                    chunk_imgs = list(base_out)
+                    base_out = None
 
-                if enable_fd:
-                    img, fd_note = self._run_face_detailer(
-                        img,
-                        cond_kwargs=cond_kwargs,
-                        seed=used_seed,
+                for used_seed, img in zip(chunk_seeds, chunk_imgs):
+                    all_seeds.append(used_seed)
+                    if enable_fd:
+                        img, fd_note = self._run_face_detailer(
+                            img,
+                            cond_kwargs=cond_kwargs,
+                            seed=used_seed,
+                            cfg_scale=cfg_scale,
+                            face_denoise=face_denoise,
+                            face_steps=face_steps,
+                            face_padding=face_padding,
+                            face_max_faces=face_max_faces,
+                        )
+                        if fd_note:
+                            notes.append(fd_note)
+
+                    params_text = build_a1111_parameters(
+                        prompt=clean_prompt,
+                        negative_prompt=req.get("negative_prompt", ""),
+                        steps=steps,
+                        sampler=sampler_name,
+                        scheduler=scheduler_name,
                         cfg_scale=cfg_scale,
+                        seed=used_seed,
+                        width=final_w,
+                        height=final_h,
+                        model=Path(ckpt_path).stem,
+                        clip_skip=clip_skip,
+                        vae=Path(vae_path).name if vae_path else "",
+                        text_encoders=[Path(m).name for m in module_paths if m != vae_path],
+                        enable_hr=enable_hr,
+                        hr_scale=hr_scale,
+                        hr_steps=hr_steps_raw,
+                        hr_upscaler=hr_upscaler,
+                        hr_cfg=hr_cfg_raw if hr_cfg_raw > 0 else None,
+                        denoising_strength=denoising,
+                        enable_face_detailer=enable_fd,
                         face_denoise=face_denoise,
                         face_steps=face_steps,
-                        face_padding=face_padding,
-                        face_max_faces=face_max_faces,
+                        loras=resolved_loras,
+                        engine="Plinth Native",
                     )
-                    if fd_note:
-                        notes.append(fd_note)
+                    png_bytes = embed_png_parameters(img, params_text)
+                    images_b64.append(base64.b64encode(png_bytes).decode("ascii"))
+                    infotexts.append(params_text)
+                    img = None
 
-                params_text = build_a1111_parameters(
-                    prompt=clean_prompt,
-                    negative_prompt=req.get("negative_prompt", ""),
-                    steps=steps,
-                    sampler=sampler_name,
-                    scheduler=scheduler_name,
-                    cfg_scale=cfg_scale,
-                    seed=used_seed,
-                    width=final_w,
-                    height=final_h,
-                    model=Path(ckpt_path).stem,
-                    clip_skip=clip_skip,
-                    vae=Path(vae_path).name if vae_path else "",
-                    text_encoders=[Path(m).name for m in module_paths if m != vae_path],
-                    enable_hr=enable_hr,
-                    hr_scale=hr_scale,
-                    hr_steps=hr_steps_raw,
-                    hr_upscaler=hr_upscaler,
-                    hr_cfg=hr_cfg_raw if hr_cfg_raw > 0 else None,
-                    denoising_strength=denoising,
-                    enable_face_detailer=enable_fd,
-                    face_denoise=face_denoise,
-                    face_steps=face_steps,
-                    loras=resolved_loras,
-                    engine="Plinth Native",
-                )
-                png_bytes = embed_png_parameters(img, params_text)
-                images_b64.append(base64.b64encode(png_bytes).decode("ascii"))
-                infotexts.append(params_text)
-                base_out = None
-                hr_input = None
-                img = None
+                chunk_imgs = []
+                idx += len(chunk_seeds)
 
             return {
                 "images": images_b64,
@@ -1627,13 +2102,17 @@ class NativeWorker:
                 "checkpoint": Path(ckpt_path).name,
                 "arch": self.arch,
             }
+        except Exception:
+            had_error = True
+            raise
         finally:
             cond_kwargs.clear()
             base_out = None
             hr_input = None
             img = None
             self._restore_vae_dtype()
-            self._release_cuda_memory(full=True)
+            _, _total_vram = _cuda_vram_info()
+            self._release_cuda_memory(full=(had_error or not should_skip_full_cuda_flush(_total_vram)))
 
     def handle_hires_fix(self, req: dict[str, Any]) -> dict[str, Any]:
         import torch
@@ -1650,6 +2129,7 @@ class NativeWorker:
         )
         resolved_loras = req.get("resolved_loras") or prompt_loras
         self._sync_loras(resolved_loras)
+        self._sync_torch_compile(bool(req.get("torch_compile", False)))
 
         sampler_name = req.get("sampler_name") or "Euler a"
         scheduler_name = req.get("scheduler") or "Karras"
@@ -1687,6 +2167,7 @@ class NativeWorker:
         out_img: Any = None
         cond_kwargs: dict[str, Any] = {}
         hr_kwargs: dict[str, Any] = {}
+        had_hr_error = False
         try:
             up_img = _upscale_image(src_img, upscaler, target_w, target_h, upscaler_dirs)
             src_img = None
@@ -1738,6 +2219,9 @@ class NativeWorker:
                 engine="Plinth Native",
             )
             png_bytes = embed_png_parameters(out_img, params_text)
+        except Exception:
+            had_hr_error = True
+            raise
         finally:
             cond_kwargs.clear()
             hr_kwargs.clear()
@@ -1745,7 +2229,8 @@ class NativeWorker:
             up_img = None
             out_img = None
             self._restore_vae_dtype()
-            self._release_cuda_memory(full=True)
+            _, _total_vram = _cuda_vram_info()
+            self._release_cuda_memory(full=(had_hr_error or not should_skip_full_cuda_flush(_total_vram)))
         return {
             "images": [base64.b64encode(png_bytes).decode("ascii")],
             "all_seeds": [used_seed],
@@ -1860,9 +2345,15 @@ class NativeWorker:
         used_detail = False
         detail_warning = ""
         pipeline_offloaded = False
+        had_up_error = False
+        free_vram, total_vram = _cuda_vram_info()
         try:
-            # Give spandrel the GPU alone; a resident Generate checkpoint is restored afterwards.
-            pipeline_offloaded = self._offload_pipeline_for_upscaler()
+            # On 48GB+ GPUs with ample free VRAM, keep the Generate pipeline resident during spandrel.
+            # On 12-24GB GPUs (or unknown VRAM), offload to CPU first to prevent unified-memory spilling.
+            if should_keep_pipeline_resident_for_upscaler(free_vram, total_vram):
+                pipeline_offloaded = False
+            else:
+                pipeline_offloaded = self._offload_pipeline_for_upscaler()
             up_span = 52.0 if detail_strength > 0 else 88.0
 
             def _up_progress(cur: int, tot: int) -> None:
@@ -1878,17 +2369,41 @@ class NativeWorker:
                     }
                 )
 
-            up_img = _upscale_image(
-                src_img,
-                upscaler_name,
-                target_w,
-                target_h,
-                upscaler_dirs,
-                tile_size=tile_size,
-                tile_overlap=tile_overlap,
-                progress_cb=_up_progress,
-                cancel_check=self._is_cancelled,
-            )
+            try:
+                up_img = _upscale_image(
+                    src_img,
+                    upscaler_name,
+                    target_w,
+                    target_h,
+                    upscaler_dirs,
+                    tile_size=tile_size,
+                    tile_overlap=tile_overlap,
+                    progress_cb=_up_progress,
+                    cancel_check=self._is_cancelled,
+                )
+            except GenerationCancelled:
+                raise
+            except Exception as exc:
+                if _is_cuda_oom(exc) and not pipeline_offloaded:
+                    # OOM fallback: evict cached upscaler, offload resident pipeline to CPU, flush, and retry once at batch=1
+                    evict_spandrel_cache()
+                    pipeline_offloaded = self._offload_pipeline_for_upscaler()
+                    self._release_cuda_memory(full=True)
+                    up_img = _upscale_image(
+                        src_img,
+                        upscaler_name,
+                        target_w,
+                        target_h,
+                        upscaler_dirs,
+                        tile_size=tile_size,
+                        tile_overlap=tile_overlap,
+                        progress_cb=_up_progress,
+                        cancel_check=self._is_cancelled,
+                        tile_batch_size=1,
+                        cache_model=False,
+                    )
+                else:
+                    raise
             src_img = None
 
             if self._is_cancelled():
@@ -2007,6 +2522,47 @@ class NativeWorker:
                         }
                     )
 
+                detail_free_vram, detail_total_vram = _cuda_vram_info() if device == "cuda" else (0, 0)
+                detail_batch_size = recommended_detail_tile_batch(detail_free_vram, detail_total_vram)
+
+                def _detail_tile_batch(
+                    tile_pils: list[Image.Image],
+                    coords_list: list[tuple[int, int, int, int]],
+                ) -> list[Image.Image]:
+                    if len(tile_pils) == 1:
+                        return [_detail_tile(tile_pils[0], coords_list[0])]
+                    if self._is_cancelled():
+                        raise GenerationCancelled("Upscaling cancelled by user.")
+                    tw, th = tile_pils[0].size
+                    rw = max(64, round_to_8(tw))
+                    rh = max(64, round_to_8(th))
+                    works = [
+                        t if (rw == tw and rh == th) else t.resize((rw, rh), Image.Resampling.LANCZOS)
+                        for t in tile_pils
+                    ]
+                    gens = [torch.Generator(device=device).manual_seed(base_seed) for _ in works]
+                    batch_cond = _repeat_cond_kwargs(cond_kwargs, len(works))
+                    kwargs: dict[str, Any] = {
+                        **batch_cond,
+                        "image": works,
+                        "strength": detail_strength,
+                        "num_inference_steps": diff_steps,
+                        "guidance_scale": 1.0,
+                        "generator": gens,
+                    }
+                    if self.arch == "sdxl":
+                        kwargs["original_size"] = (up_h, up_w)
+                        kwargs["target_size"] = (up_h, up_w)
+                        kwargs["crops_coords_top_left"] = (coords_list[0][1], coords_list[0][0])
+                    with torch.inference_mode():
+                        refined_list = list(self.img2img_pipe(**kwargs).images)
+                    out_list: list[Image.Image] = []
+                    for refined in refined_list:
+                        if refined.size != (tw, th):
+                            refined = refined.resize((tw, th), Image.Resampling.LANCZOS)
+                        out_list.append(refined)
+                    return out_list
+
                 try:
                     detail_blended, _ = run_tiled_upscale(
                         up_img,
@@ -2016,6 +2572,8 @@ class NativeWorker:
                         progress_cb=_detail_progress,
                         cancel_check=self._is_cancelled,
                         pass_coords=True,
+                        tile_batch_fn=_detail_tile_batch if detail_batch_size > 1 else None,
+                        batch_size=detail_batch_size,
                     )
                 finally:
                     if vae is not None and callable(orig_vae_encode):
@@ -2081,13 +2639,18 @@ class NativeWorker:
                 }
             )
             return result_payload
+        except Exception:
+            had_up_error = True
+            raise
         finally:
             src_img = None
             up_img = None
             out_img = None
             self._restore_pipeline_after_upscaler(pipeline_offloaded)
             self._restore_vae_dtype()
-            self._release_cuda_memory(full=True)
+            self._release_cuda_memory(
+                full=(had_up_error or pipeline_offloaded or not should_skip_full_cuda_flush(total_vram))
+            )
 
     def serve_forever(self) -> None:
         emit({"type": "ready", "vram": _vram_stats_mb()})
