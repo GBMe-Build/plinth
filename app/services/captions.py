@@ -16,6 +16,13 @@ from typing import Any, Optional
 from app.state import project_store
 
 
+_PERSON_NOUNS = (
+    r"(?:wom[ae]n|m[ae]n|person|people|girls?|boys?|lady|ladies|gentlem[ae]n|guy|guys|"
+    r"males?|females?|child|children|kids?|teens?|teenagers?|adults?|models?|figures?|individuals?|"
+    r"elderly|seniors?)"
+)
+
+
 # Tag stripping vocabularies tailored to each Training Goal
 PERSON_IDENTITY_PATTERNS = [
     # Hair color, length, texture, and hairstyle (both booru tags and JoyCaption phrases)
@@ -35,8 +42,18 @@ PERSON_IDENTITY_PATTERNS = [
     r"\b(?:high\s+cheekbones|prominent\s+cheekbones|defined\s+cheekbones|rosy\s+cheeks|chubby\s+cheeks|oval\s+face|round\s+face|heart-shaped\s+face|square\s+face|angular\s+face|long\s+face|narrow\s+face|square\s+jaw|sharp\s+jawline|defined\s+jawline|soft\s+jawline|strong\s+jaw|pointed\s+chin|cleft\s+chin|double\s+chin)\b",
     r"\b(?:full\s+lips|thin\s+lips|plump\s+lips|pouty\s+lips|pink\s+lips|natural\s+lips|button\s+nose|aquiline\s+nose|straight\s+nose|small\s+nose|narrow\s+nose|wide\s+nose|upturned\s+nose|prominent\s+nose)\b",
     r"\b(?:beard|mustache|moustache|goatee|stubble|facial\s+hair|sideburns|clean-shaven)\b",
-    # Ethnicity
-    r"\b(?:caucasian|asian|east\s+asian|south\s+asian|southeast\s+asian|black|african\s+american|latina|latino|hispanic|middle\s+eastern|indian|mixed\s+race)\b",
+    # Ethnicity / identity. Bare color-like or ambiguous words ("black", "white", "asian", "indian")
+    # are ONLY identity when they directly describe a person ("black woman", "asian man");
+    # otherwise they are clothing / scene / food descriptors ("black dress", "asian architecture")
+    # and must be preserved. The person noun itself is kept via lookahead.
+    r"\b(?:caucasian|latina|latino|hispanic|african[\s-]+american|middle[\s-]+eastern|mixed[\s-]+race)"
+    r"(?=\s+(?:[\w-]+\s+){0,2}?" + _PERSON_NOUNS + r"\b|\s*$)"
+    r"|\b(?:black|white|asian|east\s+asian|south\s+asian|southeast\s+asian|indian|native\s+american)"
+    r"(?=\s+(?:[\w-]+\s+){0,1}?" + _PERSON_NOUNS + r"\b)",
+    # Standalone booru-style identity tags (whole tag only, never inside a phrase).
+    r"^(?:black|white|asian|indian|caucasian|latina|latino|hispanic|african[\s-]+american|"
+    r"middle[\s-]+eastern|mixed[\s-]+race|dark[\s-]+skinned(?:\s+(?:female|male))?|"
+    r"(?:dark|light|pale)\s+skin\s+(?:female|male))$",
 ]
 
 DETAIL_FEATURE_PATTERNS = [
@@ -126,6 +143,46 @@ _CLAUSE_GLUE_WORDS = {
 }
 
 
+_HAIR_MODIFIER = (
+    r"(?:very|slightly|softly|neatly|loosely|long|short|medium|medium-length|shoulder-length|waist-length|"
+    r"chin-length|collarbone-length|cropped|flowing|voluminous|thick|thin|fine|sleek|tousled|layered|curly|"
+    r"wavy|straight|messy|braided|slicked-back|slicked|frizzy|frizz|blonde|blond|brown|brunette|black|red|"
+    r"auburn|ginger|grey|gray|white|silver|chestnut|platinum|golden|copper|sandy|jet|dirty|honey|strawberry|"
+    r"dark|light)"
+)
+_HAIR_COMMA_RE = re.compile(
+    r"\b" + _HAIR_MODIFIER + r"(?:\s*,\s*(?:and\s+)?" + _HAIR_MODIFIER + r")+(?=\s+hair\b)",
+    re.IGNORECASE,
+)
+
+
+def join_hair_modifier_commas(text: str) -> str:
+    """Re-join comma-separated hair modifiers so "long, wavy, black hair" stays one identity phrase.
+
+    Without this, clause splitting on commas leaves dangling fragments such as
+    "A woman with long, is wearing a dress" after "black hair" is stripped.
+    """
+    return _HAIR_COMMA_RE.sub(lambda m: re.sub(r"\s*,\s*", " ", m.group(0)), text or "")
+
+
+def _fix_indefinite_articles(text: str) -> str:
+    """Fix "an"/"a" agreement after an identity word was removed ("an African American man" -> "a man")."""
+    def repl(m: re.Match) -> str:
+        art, word = m.group(1), m.group(2)
+        vowel_sound = word[0].lower() in "aeiou" and not re.match(r"^(?:uni|use|usu|eu|one)", word, re.IGNORECASE)
+        if art.lower() == "an" and not vowel_sound:
+            fixed = "a"
+        elif art.lower() == "a" and vowel_sound:
+            fixed = "an"
+        else:
+            return m.group(0)
+        if art[0].isupper():
+            fixed = fixed.capitalize()
+        return f"{fixed} {word}"
+
+    return re.sub(r"\b([Aa]n?)\s+([A-Za-z]+)", repl, text)
+
+
 def strip_sentence_for_goal(
     sentence: str,
     training_goal: str,
@@ -138,6 +195,8 @@ def strip_sentence_for_goal(
     long brown hair wearing a red jacket" -> "woman wearing a red jacket") without
     mangling non-identity pose, clothing, lighting, or setting descriptions.
     """
+    if training_goal == "person":
+        sentence = join_hair_modifier_commas(sentence)
     clauses = split_caption_clauses(sentence)
     if not clauses:
         return "", []
@@ -169,6 +228,8 @@ def strip_sentence_for_goal(
         remainder = re.sub(r"^(?:with|and|or|has|having)\s+", "", remainder.strip(), flags=re.IGNORECASE)
         remainder = re.sub(r"\s+(?:with|and|or|has|having|her|his|their|a|an|the)$", "", remainder.strip(), flags=re.IGNORECASE)
         remainder = re.sub(r"\s+", " ", remainder).strip(" ,;.-")
+        if matched_spans:
+            remainder = _fix_indefinite_articles(remainder)
 
         meaningful_words = [
             w for w in re.findall(r"[a-zA-Z0-9]+", remainder.lower())

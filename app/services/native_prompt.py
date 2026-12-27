@@ -6,8 +6,13 @@ the Kohya-venv native_worker subprocess can import and share identical logic.
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
+import os
 import re
+import threading
+from pathlib import Path
 from typing import Any, Optional
 
 from PIL import Image, ImageDraw, ImageFilter
@@ -222,6 +227,9 @@ def build_a1111_parameters(
     enable_face_detailer: bool = False,
     face_denoise: float = 0.4,
     face_steps: int = 16,
+    face_padding: Optional[int] = None,
+    face_max_faces: Optional[int] = None,
+    model_hash: str = "",
     loras: Optional[list[dict[str, Any]]] = None,
     engine: str = "Plinth Native",
 ) -> str:
@@ -237,6 +245,8 @@ def build_a1111_parameters(
     ]
     if model:
         kv_parts.append(f"Model: {model}")
+    if model_hash:
+        kv_parts.append(f"Model hash: {model_hash}")
     if clip_skip and int(clip_skip) > 0:
         kv_parts.append(f"Clip skip: {int(clip_skip)}")
     if vae:
@@ -251,7 +261,12 @@ def build_a1111_parameters(
             kv_parts.append(f"Hires CFG Scale: {float(hr_cfg):g}")
         kv_parts.append(f"Denoising strength: {denoising_strength:g}")
     if enable_face_detailer:
-        kv_parts.append(f"Face detailer: denoise={face_denoise:g}/steps={int(face_steps)}")
+        fd_value = f"denoise={face_denoise:g}/steps={int(face_steps)}"
+        if face_padding is not None:
+            fd_value += f"/padding={int(face_padding)}"
+        if face_max_faces is not None:
+            fd_value += f"/max_faces={int(face_max_faces)}"
+        kv_parts.append(f"Face detailer: {fd_value}")
     if engine:
         kv_parts.append(f"Engine: {engine}")
 
@@ -260,6 +275,130 @@ def build_a1111_parameters(
         lines.append(f"Negative prompt: {negative_prompt}")
     lines.append(", ".join(kv_parts))
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint AutoV2 short hash (first 10 hex chars of the file SHA256, A1111-compatible)
+# ---------------------------------------------------------------------------
+
+_AUTOV2_MEM: dict[tuple[str, int, int], str] = {}
+_AUTOV2_PENDING: set[tuple[str, int, int]] = set()
+_AUTOV2_LOCK = threading.Lock()
+# Files at or below this size are hashed inline (fast); larger checkpoints are hashed in a
+# background thread so generation never stalls on multi-GB disk reads.
+AUTOV2_INLINE_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _autov2_cache_path(path: Path) -> Path:
+    return Path(f"{path}.plinth-autov2.json")
+
+
+def _autov2_key(path: Path) -> Optional[tuple[str, int, int]]:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+
+
+def _valid_sha256(value: Any) -> str:
+    s = str(value or "").strip().lower()
+    return s if re.fullmatch(r"[0-9a-f]{64}", s) else ""
+
+
+def _autov2_from_disk(path: Path, key: tuple[str, int, int]) -> str:
+    # 1) Our own cache file, keyed by (mtime, size).
+    try:
+        data = json.loads(_autov2_cache_path(path).read_text(encoding="utf-8"))
+        if (
+            isinstance(data, dict)
+            and int(data.get("mtime_ns", -1)) == key[1]
+            and int(data.get("size", -1)) == key[2]
+        ):
+            sha = _valid_sha256(data.get("sha256"))
+            if sha:
+                return sha
+    except Exception:
+        pass
+    # 2) Plinth model sidecar written by the Models page (download / CivitAI hash lookup).
+    try:
+        sidecar = Path(f"{path}.plinth.json")
+        if sidecar.exists() and sidecar.stat().st_mtime_ns >= key[1]:
+            data = json.loads(sidecar.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                sha = _valid_sha256(data.get("sha256"))
+                if sha:
+                    return sha
+    except Exception:
+        pass
+    return ""
+
+
+def _autov2_compute_and_store(path: Path, key: tuple[str, int, int]) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(8 * 1024 * 1024), b""):
+            h.update(chunk)
+    sha = h.hexdigest()
+    # Only persist if the file did not change while hashing.
+    if _autov2_key(path) == key:
+        with _AUTOV2_LOCK:
+            _AUTOV2_MEM[key] = sha
+        try:
+            cache = _autov2_cache_path(path)
+            tmp = cache.with_name(cache.name + f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps({"mtime_ns": key[1], "size": key[2], "sha256": sha}), encoding="utf-8")
+            tmp.replace(cache)
+        except Exception:
+            pass
+    return sha
+
+
+def _autov2_background(path: Path, key: tuple[str, int, int]) -> None:
+    try:
+        _autov2_compute_and_store(path, key)
+    except Exception:
+        pass
+    finally:
+        with _AUTOV2_LOCK:
+            _AUTOV2_PENDING.discard(key)
+
+
+def checkpoint_autov2(path: Any, *, allow_compute: bool = True) -> str:
+    """Return the 10-char AutoV2 hash of a checkpoint without ever blocking on a multi-GB re-hash.
+
+    Order: in-memory cache -> disk cache / Plinth sidecar -> inline SHA256 for small files ->
+    background SHA256 for large files (returns "" until ready; later generations include it).
+    """
+    if not path:
+        return ""
+    p = Path(str(path))
+    key = _autov2_key(p)
+    if key is None:
+        return ""
+    with _AUTOV2_LOCK:
+        mem = _AUTOV2_MEM.get(key)
+    if mem:
+        return mem[:10]
+    sha = _autov2_from_disk(p, key)
+    if sha:
+        with _AUTOV2_LOCK:
+            _AUTOV2_MEM[key] = sha
+        return sha[:10]
+    if not allow_compute:
+        return ""
+    if key[2] <= AUTOV2_INLINE_MAX_BYTES:
+        try:
+            return _autov2_compute_and_store(p, key)[:10]
+        except Exception:
+            return ""
+    with _AUTOV2_LOCK:
+        if key not in _AUTOV2_PENDING:
+            _AUTOV2_PENDING.add(key)
+            threading.Thread(
+                target=_autov2_background, args=(p, key), name="plinth-autov2", daemon=True
+            ).start()
+    return ""
 
 
 def embed_png_parameters(image: Image.Image, parameters_text: str) -> bytes:

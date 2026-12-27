@@ -118,6 +118,11 @@ def parse_a1111_parameters(raw_text: str) -> dict[str, Any]:
         "hr_second_pass_steps": None,
         "denoising_strength": None,
         "hr_cfg": None,
+        "enable_face_detailer": False,
+        "face_denoise": None,
+        "face_steps": None,
+        "face_padding": None,
+        "face_max_faces": None,
         "clip_skip": None,
         "vae": None,
         "vae_hash": None,
@@ -218,6 +223,21 @@ def parse_a1111_parameters(raw_text: str) -> dict[str, Any]:
     result["denoising_strength"] = denoising
     result["hr_cfg"] = _parse_float(kv.get("Hires CFG Scale") or kv.get("Hires CFG"))
 
+    # Face Detailer (Plinth): "Face detailer: denoise=0.4/steps=16/padding=48/max_faces=3"
+    fd_raw = kv.get("Face detailer") or kv.get("Face Detailer")
+    if fd_raw is not None and str(fd_raw).strip().lower() not in ("", "off", "false", "none", "0"):
+        result["enable_face_detailer"] = True
+        fd_text = str(fd_raw)
+        for fd_key, out_key, conv in (
+            ("denoise", "face_denoise", _parse_float),
+            ("steps", "face_steps", _parse_int),
+            ("padding", "face_padding", _parse_int),
+            ("max_faces", "face_max_faces", _parse_int),
+        ):
+            m = re.search(rf"(?:^|[/,;\s]){fd_key}\s*=\s*([-+]?\d*\.?\d+)", fd_text, re.IGNORECASE)
+            if m:
+                result[out_key] = conv(m.group(1))
+
     known_keys = {
         "Steps",
         "Sampler",
@@ -239,6 +259,8 @@ def parse_a1111_parameters(raw_text: str) -> dict[str, Any]:
         "Denoising strength",
         "Hires CFG Scale",
         "Hires CFG",
+        "Face detailer",
+        "Face Detailer",
     }
     result["extra"] = {k: v for k, v in kv.items() if k not in known_keys}
 

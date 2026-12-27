@@ -34,11 +34,12 @@ from typing import Any, Optional
 _PROTO_OUT = sys.stdout
 sys.stdout = sys.stderr
 
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
 
 from app.services.native_prompt import (
     blend_face_crop_feathered,
     build_a1111_parameters,
+    checkpoint_autov2,
     embed_png_parameters,
     extract_loras_and_clean_prompt,
     parse_weighted_prompt,
@@ -2226,9 +2227,11 @@ class NativeWorker:
                         scheduler=scheduler_name,
                         cfg_scale=cfg_scale,
                         seed=used_seed,
-                        width=final_w,
-                        height=final_h,
+                        # A1111/Forge convention: Size is the BASE resolution; Hires upscale carries the factor.
+                        width=width,
+                        height=height,
                         model=Path(ckpt_path).stem,
+                        model_hash=checkpoint_autov2(ckpt_path),
                         clip_skip=clip_skip,
                         vae=Path(vae_path).name if vae_path else "",
                         text_encoders=[Path(m).name for m in module_paths if m != vae_path],
@@ -2241,6 +2244,8 @@ class NativeWorker:
                         enable_face_detailer=enable_fd,
                         face_denoise=face_denoise,
                         face_steps=face_steps,
+                        face_padding=face_padding,
+                        face_max_faces=face_max_faces,
                         loras=resolved_loras,
                         engine="Plinth Native",
                     )
@@ -2301,7 +2306,9 @@ class NativeWorker:
         raw_b64 = str(req["image_b64"])
         if "," in raw_b64 and raw_b64.startswith("data:"):
             raw_b64 = raw_b64.split(",", 1)[1]
-        src_img = Image.open(io.BytesIO(base64.b64decode(raw_b64))).convert("RGB")
+        src_img = ImageOps.exif_transpose(Image.open(io.BytesIO(base64.b64decode(raw_b64)))).convert("RGB")
+        # Base (pre-upscale) dimensions for A1111-compatible "Size:" metadata.
+        base_w, base_h = int(src_img.width), int(src_img.height)
 
         hr_scale = float(req.get("hr_scale", 1.5))
         req_tw = int(req.get("target_width") or 0)
@@ -2365,9 +2372,10 @@ class NativeWorker:
                 scheduler=scheduler_name,
                 cfg_scale=cfg_scale,
                 seed=used_seed,
-                width=target_w,
-                height=target_h,
+                width=base_w,
+                height=base_h,
                 model=Path(ckpt_path).stem,
+                model_hash=checkpoint_autov2(ckpt_path),
                 clip_skip=clip_skip,
                 vae=Path(vae_path).name if vae_path else "",
                 text_encoders=[Path(m).name for m in module_paths if m != vae_path],
@@ -2691,39 +2699,14 @@ class NativeWorker:
                     tile_pils: list[Image.Image],
                     coords_list: list[tuple[int, int, int, int]],
                 ) -> list[Image.Image]:
-                    if len(tile_pils) == 1:
-                        return [_detail_tile(tile_pils[0], coords_list[0])]
-                    if self._is_cancelled():
-                        raise GenerationCancelled("Upscaling cancelled by user.")
-                    tw, th = tile_pils[0].size
-                    rw = max(64, round_to_8(tw))
-                    rh = max(64, round_to_8(th))
-                    works = [
-                        t if (rw == tw and rh == th) else t.resize((rw, rh), Image.Resampling.LANCZOS)
-                        for t in tile_pils
+                    # Diffusers' SDXL img2img accepts only ONE crops_coords_top_left tuple and repeats it
+                    # across the batch, so a batched call would condition every tile on tile 0's crop.
+                    # Run fine-detail tiles one at a time so each tile gets its own exact
+                    # crops_coords_top_left=(tile_y, tile_x), identical to the unbatched path.
+                    return [
+                        _detail_tile(tile_pil, coords)
+                        for tile_pil, coords in zip(tile_pils, coords_list)
                     ]
-                    gens = [torch.Generator(device=device).manual_seed(base_seed) for _ in works]
-                    batch_cond = _repeat_cond_kwargs(cond_kwargs, len(works))
-                    kwargs: dict[str, Any] = {
-                        **batch_cond,
-                        "image": works,
-                        "strength": detail_strength,
-                        "num_inference_steps": diff_steps,
-                        "guidance_scale": 1.0,
-                        "generator": gens,
-                    }
-                    if self.arch == "sdxl":
-                        kwargs["original_size"] = (up_h, up_w)
-                        kwargs["target_size"] = (up_h, up_w)
-                        kwargs["crops_coords_top_left"] = (coords_list[0][1], coords_list[0][0])
-                    with torch.inference_mode():
-                        refined_list = list(self.img2img_pipe(**kwargs).images)
-                    out_list: list[Image.Image] = []
-                    for refined in refined_list:
-                        if refined.size != (tw, th):
-                            refined = refined.resize((tw, th), Image.Resampling.LANCZOS)
-                        out_list.append(refined)
-                    return out_list
 
                 try:
                     detail_blended, _ = run_tiled_upscale(

@@ -3786,6 +3786,15 @@ function renderPngInfoResult(res) {
   if (p.steps != null) pills.push("Steps: " + p.steps);
   if (p.cfg_scale != null) pills.push("CFG: " + p.cfg_scale);
   if (p.seed != null) pills.push("Seed: " + p.seed);
+  if (p.model_hash) pills.push("Model hash: " + p.model_hash);
+  if (p.enable_face_detailer) {
+    pills.push(
+      "Face Detailer: On" +
+        (p.face_denoise != null ? " · denoise " + p.face_denoise : "") +
+        (p.face_steps != null ? " · " + p.face_steps + " steps" : "") +
+        (p.face_max_faces != null ? " · max " + p.face_max_faces : "")
+    );
+  }
   if (p.enable_hr) {
     pills.push(
       "Hires Fix: " +
@@ -4012,6 +4021,22 @@ async function sendPngInfoToGenerate() {
   }
   if (!hrOn && p.denoising_strength != null && p.hr_scale == null) {
     // img2img-style denoise without hires: leave Hires Fix off
+  }
+
+  // Face Detailer — restore enabled state and per-face settings
+  const fdCheck = $("genEnableFaceDetailer");
+  if (fdCheck) {
+    const fdOn = Boolean(p.enable_face_detailer);
+    fdCheck.checked = fdOn;
+    fdCheck.dispatchEvent(new Event("change"));
+    if (fdOn) {
+      if (p.face_denoise != null && $("genFaceDenoise")) $("genFaceDenoise").value = String(p.face_denoise);
+      if (p.face_steps != null && $("genFaceSteps")) $("genFaceSteps").value = String(p.face_steps);
+      if (p.face_padding != null && $("genFacePadding")) $("genFacePadding").value = String(p.face_padding);
+      if (p.face_max_faces != null && $("genFaceMaxFaces")) $("genFaceMaxFaces").value = String(p.face_max_faces);
+      applied.push("Face Detailer");
+    }
+    if (typeof window.updateGenerateAccordionSummaries === "function") window.updateGenerateAccordionSummaries();
   }
 
   setWorkspaceMode("generate");
