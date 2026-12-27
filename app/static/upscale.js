@@ -641,6 +641,9 @@
     const el = Number(elapsedSec || 0).toFixed(1) + "s";
     if ($("upscaleProgressStats")) $("upscaleProgressStats").textContent = p + "% · " + el;
     if ($("upscaleProgressFill")) $("upscaleProgressFill").style.width = p + "%";
+    ov.classList.toggle("is-indeterminate", !(p > 0));
+    const track = ov.querySelector(".progress-track");
+    if (track) track.setAttribute("aria-valuenow", String(p));
   }
 
   function formatStageLabel(job) {

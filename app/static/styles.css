@@ -3335,35 +3335,6 @@ a.btn:focus-visible {
 .upscale-corner-pill.left { left: 10px; }
 .upscale-corner-pill.right { right: 10px; }
 
-.upscale-loading-overlay {
-  position: absolute;
-  inset: 0;
-  background: rgba(15, 23, 42, 0.38);
-  display: flex;
-  align-items: flex-end;
-  padding: 14px;
-  z-index: 4;
-}
-.upscale-loading-strip {
-  width: 100%;
-  background: rgba(255, 255, 255, 0.96);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 10px 12px;
-  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.16);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.upscale-loading-meta {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text);
-}
-
 .upscale-result-footer {
   display: flex;
   flex-direction: column;
@@ -3694,5 +3665,156 @@ a.btn:focus-visible {
 @media (min-width: 1081px) {
   body:has(#view-generate.active > #genSubView-single:not(.hidden)) #view-generate > #genTopActionBar {
     position: static;
+  }
+}
+
+/* Generate → Upscale: lock workspace to viewport; only left controls scroll */
+@media (min-width: 1081px) {
+  html:has(#view-generate.active > #genSubView-upscale:not(.hidden)),
+  body:has(#view-generate.active > #genSubView-upscale:not(.hidden)) {
+    height: 100%;
+    overflow: hidden;
+  }
+  body:has(#view-generate.active > #genSubView-upscale:not(.hidden)) {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+  }
+  body:has(#view-generate.active > #genSubView-upscale:not(.hidden)) > .topbar {
+    flex: 0 0 auto;
+  }
+  body:has(#view-generate.active > #genSubView-upscale:not(.hidden)) > main.container {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 12px;
+    overflow: hidden;
+  }
+  #view-generate.active:has(> #genSubView-upscale:not(.hidden)) {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  body:has(#view-generate.active > #genSubView-upscale:not(.hidden)) #view-generate > #genTopActionBar {
+    position: static;
+  }
+
+  #view-generate > #genSubView-upscale:not(.hidden) {
+    flex: 1 1 0;
+    min-height: 0;
+    align-items: stretch;
+    grid-template-rows: minmax(0, 1fr);
+    overflow: hidden;
+  }
+  #genSubView-upscale > .gen-controls-col {
+    height: 100%;
+    max-height: 100%;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  #genSubView-upscale > .gen-controls-col > * {
+    flex-shrink: 0;
+  }
+
+  #genSubView-upscale > .gen-output-col {
+    position: static;
+    align-self: stretch;
+    height: 100%;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+  }
+  #genSubView-upscale .upscale-result-card {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+  #genSubView-upscale .upscale-result-card > .upscale-result-head,
+  #genSubView-upscale .upscale-result-card > .upscale-progress,
+  #genSubView-upscale .upscale-result-card > .upscale-result-footer {
+    flex: 0 0 auto;
+  }
+
+  #genSubView-upscale .upscale-result-head {
+    flex-wrap: nowrap;
+    margin-bottom: 0;
+  }
+  #genSubView-upscale .upscale-result-head > .segmented {
+    width: auto;
+    flex: 0 1 320px;
+    min-width: 0;
+  }
+  #genSubView-upscale .upscale-view-tools {
+    flex: 0 0 auto;
+  }
+
+  #genSubView-upscale .upscale-compare-stage {
+    flex: 1 1 0;
+    min-height: 0;
+    max-height: none;
+    container-type: size;
+  }
+  #genSubView-upscale .upscale-compare-viewport,
+  #genSubView-upscale .upscale-compare-img {
+    max-width: 100cqw;
+    max-height: 100cqh;
+  }
+  #genSubView-upscale .upscale-compare-stage.zoom-100 .upscale-compare-viewport,
+  #genSubView-upscale .upscale-compare-stage.zoom-100 .upscale-compare-img {
+    max-width: none;
+    max-height: none;
+  }
+  #genSubView-upscale .upscale-result-empty {
+    max-width: 100%;
+  }
+}
+
+/* Upscale live progress bar (in-flow above stage, Generate-matched) */
+.upscale-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.upscale-progress.hidden { display: none; }
+.upscale-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--muted);
+  min-width: 0;
+}
+.upscale-progress-meta > #upscaleProgressStage {
+  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.upscale-progress-meta > #upscaleProgressStats {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.upscale-progress .progress-track { position: relative; }
+.upscale-progress.is-indeterminate .progress-fill {
+  width: 35% !important;
+  transition: none;
+  animation: upscale-indeterminate 1.3s ease-in-out infinite;
+}
+@keyframes upscale-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(290%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .upscale-progress.is-indeterminate .progress-fill {
+    width: 100% !important;
+    animation: none;
+    opacity: 0.45;
   }
 }

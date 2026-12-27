@@ -674,6 +674,16 @@
               </div>
             </div>
 
+            <div id="upscaleLoadingOverlay" class="upscale-progress hidden" role="status" aria-live="polite">
+              <div class="upscale-progress-meta">
+                <span id="upscaleProgressStage">Preparing…</span>
+                <span id="upscaleProgressStats" class="mono small">0% · 0.0s</span>
+              </div>
+              <div class="progress-track lg" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+                <div id="upscaleProgressFill" class="progress-fill" style="width: 0%;"></div>
+              </div>
+            </div>
+
             <div id="upscaleCompareStage" class="upscale-compare-stage" style="--split: 50%;">
               <!-- Empty State -->
               <div id="upscaleResultEmpty" class="empty-state-actionable upscale-result-empty">
@@ -694,18 +704,6 @@
                 </div>
               </div>
 
-              <!-- Loading Overlay -->
-              <div id="upscaleLoadingOverlay" class="upscale-loading-overlay hidden" role="status" aria-live="polite">
-                <div class="upscale-loading-strip">
-                  <div class="upscale-loading-meta">
-                    <span id="upscaleProgressStage">Preparing…</span>
-                    <span id="upscaleProgressStats" class="mono small">0% · 0.0s</span>
-                  </div>
-                  <div class="progress-track lg">
-                    <div id="upscaleProgressFill" class="progress-fill" style="width: 0%;"></div>
-                  </div>
-                </div>
-              </div>
             </div>
 
             <!-- Footer -->
