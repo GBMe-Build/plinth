@@ -96,7 +96,19 @@ def _cuda_vram_info() -> tuple[int, int]:
             return 0, 0
         if hasattr(torch.cuda, "mem_get_info"):
             free_b, total_b = torch.cuda.mem_get_info()
-            return int(free_b), int(total_b)
+            free_b = int(free_b)
+            total_b = int(total_b)
+            # cudaMemGetInfo excludes blocks PyTorch's caching allocator reserved but is not
+            # currently using. Those blocks are reusable by this process, so count them as free;
+            # otherwise run 2+ of upscale can see an artificially low free_gb and drop tile
+            # batching to 1 (or offload the pipeline) even though nothing new is using VRAM.
+            try:
+                reserved = int(torch.cuda.memory_reserved())
+                allocated = int(torch.cuda.memory_allocated())
+                free_b = min(total_b, free_b + max(0, reserved - allocated))
+            except Exception:
+                pass
+            return free_b, total_b
         if hasattr(torch.cuda, "get_device_properties"):
             dev_idx = torch.cuda.current_device() if hasattr(torch.cuda, "current_device") else 0
             total_b = int(torch.cuda.get_device_properties(dev_idx).total_memory)
@@ -879,6 +891,7 @@ def run_tiled_upscale(
     pass_coords: bool = False,
     tile_batch_fn: Optional[Any] = None,
     batch_size: int = 1,
+    stats: Optional[dict[str, Any]] = None,
 ) -> tuple[Image.Image, float]:
     """Run a per-tile (or same-size batched) upscaling callable with overlap and feathered seam blending.
 
@@ -967,6 +980,17 @@ def run_tiled_upscale(
             progress_cb(completed, total)
 
     eff_batch = max(1, int(batch_size)) if tile_batch_fn is not None else 1
+    if stats is not None:
+        stats.update(
+            {
+                "tiles": total,
+                "tile_batch": eff_batch,
+                "batched_calls": 0,
+                "single_calls": 0,
+                "max_chunk": 1,
+                "oom_fallback": False,
+            }
+        )
 
     if eff_batch <= 1:
         for coords in tiles:
@@ -975,6 +999,8 @@ def run_tiled_upscale(
             x0, y0, x1, y1 = coords
             crop = rgb.crop((x0, y0, x1, y1))
             out_tile = tile_fn(crop, coords) if pass_coords else tile_fn(crop)
+            if stats is not None:
+                stats["single_calls"] += 1
             _blend_tile(out_tile, coords)
     else:
         # Group same-size tiles so every tensor batch has uniform (H, W) with zero padding artifacts.
@@ -994,6 +1020,8 @@ def run_tiled_upscale(
                 crops = [rgb.crop(c) for c in chunk]
                 if len(chunk) == 1:
                     out_tile = tile_fn(crops[0], chunk[0]) if pass_coords else tile_fn(crops[0])
+                    if stats is not None:
+                        stats["single_calls"] += 1
                     _blend_tile(out_tile, chunk[0])
                     continue
                 try:
@@ -1006,6 +1034,8 @@ def run_tiled_upscale(
                     if _is_cuda_oom(exc):
                         # OOM fallback: drop to batch size 1 and retry this chunk tile-by-tile
                         eff_batch = 1
+                        if stats is not None:
+                            stats["oom_fallback"] = True
                         NativeWorker._release_cuda_memory(full=True)
                         out_tiles = []
                         for crop, coords in zip(crops, chunk):
@@ -1014,8 +1044,17 @@ def run_tiled_upscale(
                             out_tiles.append(tile_fn(crop, coords) if pass_coords else tile_fn(crop))
                     else:
                         raise
+                if stats is not None:
+                    if len(chunk) > 1 and len(out_tiles) == len(chunk) and eff_batch > 1:
+                        stats["batched_calls"] += 1
+                        stats["max_chunk"] = max(int(stats["max_chunk"]), len(chunk))
+                    else:
+                        stats["single_calls"] += len(out_tiles)
                 for out_tile, coords in zip(out_tiles, chunk):
                     _blend_tile(out_tile, coords)
+
+    if stats is not None:
+        stats["tile_batch_final"] = eff_batch
 
     if acc is None or wsum is None:
         return rgb, 1.0
@@ -1049,6 +1088,45 @@ def _find_upscaler_model_path(upscaler_name: str, upscaler_dirs: list[Path]) -> 
 
 
 _SPANDREL_CACHE: dict[str, Any] = {"key": None, "model_desc": None}
+
+
+def _spandrel_first_param(model_desc: Any) -> Any:
+    try:
+        inner = getattr(model_desc, "model", None) or model_desc
+        params = getattr(inner, "parameters", None)
+        if callable(params):
+            for prm in params():
+                return prm
+    except Exception:
+        pass
+    return None
+
+
+def _spandrel_param_device(model_desc: Any) -> str:
+    prm = _spandrel_first_param(model_desc)
+    return str(getattr(prm, "device", "")) if prm is not None else ""
+
+
+def _spandrel_param_dtype(model_desc: Any) -> str:
+    prm = _spandrel_first_param(model_desc)
+    return str(getattr(prm, "dtype", "")).replace("torch.", "") if prm is not None else ""
+
+
+def _ensure_spandrel_device_dtype(model_desc: Any, device: str, dtype: Any) -> None:
+    """Put a cached spandrel model back on the expected device/dtype (and eval mode) before reuse."""
+    prm = _spandrel_first_param(model_desc)
+    try:
+        if prm is not None:
+            cur_dev = str(getattr(prm, "device", "")).split(":")[0]
+            if cur_dev != str(device) or getattr(prm, "dtype", dtype) != dtype:
+                model_desc.to(device=device, dtype=dtype)
+        if hasattr(model_desc, "eval"):
+            model_desc.eval()
+        inner = getattr(model_desc, "model", None)
+        if inner is not None and hasattr(inner, "eval"):
+            inner.eval()
+    except Exception as exc:
+        print(f"[native_worker] Could not restore cached upscaler device/dtype: {exc}", file=sys.stderr, flush=True)
 
 
 def evict_spandrel_cache() -> None:
@@ -1085,6 +1163,7 @@ def _upscale_image(
     cancel_check: Optional[Any] = None,
     tile_batch_size: Optional[int] = None,
     cache_model: Optional[bool] = None,
+    stats: Optional[dict[str, Any]] = None,
 ) -> Image.Image:
     """Upscale a PIL image via tiled spandrel inference + feathered seam blending.
 
@@ -1097,6 +1176,8 @@ def _upscale_image(
         resample = Image.Resampling.BICUBIC if "bicubic" in low else Image.Resampling.LANCZOS
         if progress_cb is not None:
             progress_cb(1, 1)
+        if stats is not None:
+            stats.update({"device": "cpu", "dtype": "lanczos", "tile_batch": 1, "model_cached": False})
         return img.resize((target_w, target_h), resample)
 
     model_path = _find_upscaler_model_path(name, upscaler_dirs)
@@ -1119,6 +1200,7 @@ def _upscale_image(
         torch_mod = torch
         device = "cuda" if torch.cuda.is_available() else "cpu"
         free_vram, total_vram = _cuda_vram_info() if device == "cuda" else (0, 0)
+        cache_hit = False
         want_cache = (
             bool(cache_model)
             if cache_model is not None
@@ -1146,6 +1228,8 @@ def _upscale_image(
             model_desc = cached_model
             run_dtype = cached_key[4]
             keep_cached = True
+            _ensure_spandrel_device_dtype(model_desc, device, run_dtype)
+            cache_hit = True
         else:
             if cached_model is not None:
                 evict_spandrel_cache()
@@ -1184,6 +1268,7 @@ def _upscale_image(
             finally:
                 del tensor, out
 
+        tile_stats: dict[str, Any] = {}
         up_img, _native_scale = run_tiled_upscale(
             img,
             _run_tile,
@@ -1193,7 +1278,22 @@ def _upscale_image(
             cancel_check=cancel_check,
             tile_batch_fn=_run_tile_batch if eff_batch > 1 else None,
             batch_size=eff_batch,
+            stats=tile_stats,
         )
+        if stats is not None:
+            stats.update(tile_stats)
+            stats.update(
+                {
+                    "device": device,
+                    "dtype": str(run_dtype).replace("torch.", ""),
+                    "model_device": _spandrel_param_device(model_desc),
+                    "model_dtype": _spandrel_param_dtype(model_desc),
+                    "model_cached": bool(keep_cached),
+                    "cache_hit": bool(cache_hit),
+                    "free_vram_gb": round(free_vram / (1024 ** 3), 2),
+                    "total_vram_gb": round(total_vram / (1024 ** 3), 2),
+                }
+            )
         if up_img.size != (target_w, target_h):
             up_img = up_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
         return up_img
@@ -2516,6 +2616,9 @@ class NativeWorker:
         detail_warning = ""
         pipeline_offloaded = False
         had_up_error = False
+        up_stats: dict[str, Any] = {}
+        detail_batch_used = 0
+        t_up_start = time.perf_counter()
         free_vram, total_vram = _cuda_vram_info()
         try:
             # On 48GB+ GPUs with ample free VRAM, keep the Generate pipeline resident during spandrel.
@@ -2550,6 +2653,7 @@ class NativeWorker:
                     tile_overlap=tile_overlap,
                     progress_cb=_up_progress,
                     cancel_check=self._is_cancelled,
+                    stats=up_stats,
                 )
             except GenerationCancelled:
                 raise
@@ -2571,7 +2675,9 @@ class NativeWorker:
                         cancel_check=self._is_cancelled,
                         tile_batch_size=1,
                         cache_model=False,
+                        stats=up_stats,
                     )
+                    up_stats["oom_retry_batch1"] = True
                 else:
                     raise
             src_img = None
@@ -2694,6 +2800,7 @@ class NativeWorker:
 
                 detail_free_vram, detail_total_vram = _cuda_vram_info() if device == "cuda" else (0, 0)
                 detail_batch_size = recommended_detail_tile_batch(detail_free_vram, detail_total_vram)
+                detail_batch_used = detail_batch_size
 
                 def _detail_tile_batch(
                     tile_pils: list[Image.Image],
@@ -2766,8 +2873,46 @@ class NativeWorker:
             else:
                 result_payload = {"image_b64": base64.b64encode(out_bytes).decode("ascii")}
 
+            up_elapsed = round(time.perf_counter() - t_up_start, 2)
+            diag = {
+                "input_width": src_w,
+                "input_height": src_h,
+                "target_width": target_w,
+                "target_height": target_h,
+                "device": up_stats.get("device", ""),
+                "dtype": up_stats.get("dtype", ""),
+                "model_device": up_stats.get("model_device", ""),
+                "model_dtype": up_stats.get("model_dtype", ""),
+                "model_cached": bool(up_stats.get("model_cached", False)),
+                "cache_hit": bool(up_stats.get("cache_hit", False)),
+                "tile_size": tile_size,
+                "tile_overlap": tile_overlap,
+                "tiles": int(up_stats.get("tiles", 0) or 0),
+                "tile_batch": int(up_stats.get("tile_batch", 1) or 1),
+                "batched_tile_calls": int(up_stats.get("batched_calls", 0) or 0),
+                "single_tile_calls": int(up_stats.get("single_calls", 0) or 0),
+                "max_tile_chunk": int(up_stats.get("max_chunk", 1) or 1),
+                "tile_oom_fallback": bool(up_stats.get("oom_fallback", False)),
+                "pipeline_offloaded": bool(pipeline_offloaded),
+                "free_vram_gb": up_stats.get("free_vram_gb", round(free_vram / (1024 ** 3), 2)),
+                "total_vram_gb": up_stats.get("total_vram_gb", round(total_vram / (1024 ** 3), 2)),
+                "detail_tile_batch": int(detail_batch_used),
+                "worker_elapsed_sec": up_elapsed,
+            }
+            print(
+                "[native_worker] upscale "
+                f"in={src_w}x{src_h} target={target_w}x{target_h} out={out_img.width}x{out_img.height} "
+                f"model={upscaler_name} scale={scale:.2f} device={diag['device']} dtype={diag['dtype']} "
+                f"model_device={diag['model_device']} tile_batch={diag['tile_batch']} tiles={diag['tiles']} "
+                f"batched_calls={diag['batched_tile_calls']} single_calls={diag['single_tile_calls']} "
+                f"cache_hit={diag['cache_hit']} free_vram_gb={diag['free_vram_gb']} "
+                f"detail={detail_strength:.2f} elapsed={up_elapsed:.2f}s",
+                file=sys.stderr,
+                flush=True,
+            )
             result_payload.update(
                 {
+                    "diagnostics": diag,
                     "source_width": src_w,
                     "source_height": src_h,
                     "output_width": out_img.width,

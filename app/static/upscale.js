@@ -31,6 +31,13 @@
     sourceOrigin: "",      // "" | "generate" | "gallery"
     sourceWidth: 0,
     sourceHeight: 0,
+    sourceToken: 0,        // increments every time a new source photo is loaded
+    resultSourceToken: -1, // sourceToken that produced lastResult
+
+    // Immutable copy of the photo the user loaded. Every run (main button or re-run after
+    // changing settings) uploads THIS, never a previous upscaled result.
+    originalSourceFile: null,
+    originalSourceName: "",
 
     upscalers: [],
     checkpoints: [],
@@ -251,6 +258,9 @@
     upState.sourceOrigin = "";
     upState.sourceWidth = 0;
     upState.sourceHeight = 0;
+    upState.originalSourceFile = null;
+    upState.originalSourceName = "";
+    upState.sourceToken += 1;
     if ($("upscaleFileInput")) $("upscaleFileInput").value = "";
     renderSourceCard();
     if (!upState.lastResult) {
@@ -291,6 +301,9 @@
       upState.sourceOrigin = opts.origin || "";
       upState.sourceWidth = dims.width;
       upState.sourceHeight = dims.height;
+      upState.originalSourceFile = file;
+      upState.originalSourceName = name;
+      upState.sourceToken += 1;
       renderSourceCard();
       renderComparisonStage();
       updateActionState();
@@ -309,10 +322,15 @@
       window.PlinthNative.switchGenSubView("upscale");
     }
 
-    const url = payload.url || payload.dataUrl || "";
+    let url = payload.url || payload.dataUrl || "";
     const filename = payload.filename || "photo.png";
+    // Never load a previous upscaled RESULT as the source (that compounds size on every re-run).
+    const resultMatch = url.match(/^(\/api\/upscale\/jobs\/[a-f0-9]{12,32})\/(result|download)(?:\?.*)?$/);
+    if (resultMatch) url = resultMatch[1] + "/source";
     const origin = payload.origin || "";
-    const sourcePath = payload.sourcePath || (url.startsWith("/api/gallery/file/") ? url : "");
+    let sourcePath = payload.sourcePath || (url.startsWith("/api/gallery/file/") ? url : "");
+    const pathResultMatch = String(sourcePath).match(/^(\/api\/upscale\/jobs\/[a-f0-9]{12,32})\/(result|download)(?:\?.*)?$/);
+    if (pathResultMatch) sourcePath = pathResultMatch[1] + "/source";
 
     try {
       const resp = await fetch(url);
@@ -501,6 +519,10 @@
     }
   }
 
+  function hasSourceTokenMismatch() {
+    return upState.resultSourceToken !== upState.sourceToken;
+  }
+
   function renderComparisonStage() {
     const stage = $("upscaleCompareStage");
     const emptyEl = $("upscaleResultEmpty");
@@ -512,7 +534,13 @@
     const fsBtn = $("upscaleFullscreenBtn");
     if (!stage || !emptyEl || !vp) return;
 
-    const hasResult = Boolean(upState.lastResult && upState.lastResult.result_url);
+    // Only show a result that was produced from the CURRENT source photo. After loading a
+    // different photo, show that photo instead of the previous (already upscaled) result.
+    const hasResult = Boolean(
+      upState.lastResult &&
+      upState.lastResult.result_url &&
+      (!upState.sourceUrl || !hasSourceTokenMismatch())
+    );
     const hasSource = Boolean(upState.sourceUrl);
 
     if (!hasResult && !hasSource) {
@@ -650,8 +678,12 @@
 
     try {
       const fd = new FormData();
-      if (upState.sourceFile) {
-        fd.append("file", upState.sourceFile, upState.sourceName || "photo.png");
+      // Always submit the immutable original photo loaded by the user.
+      const runFile = upState.originalSourceFile || upState.sourceFile;
+      if (runFile) {
+        fd.append("file", runFile, upState.originalSourceName || upState.sourceName || "photo.png");
+      } else if (/\/api\/upscale\/jobs\/[a-f0-9]{12,32}\/(result|download)/.test(upState.sourcePath || "")) {
+        throw new Error("Refusing to re-upscale a previous result. Load the original photo again.");
       } else {
         fd.append("source_path", upState.sourcePath);
       }
@@ -717,6 +749,7 @@
 
         if (job.status === "done") {
           upState.lastResult = job;
+          upState.resultSourceToken = upState.sourceToken;
           renderComparisonStage();
           toast("Upscaled to " + job.output_width + "×" + job.output_height + ".");
         } else if (job.status === "canceled") {

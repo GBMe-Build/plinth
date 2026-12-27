@@ -206,6 +206,7 @@ class UpscaleJobManager:
             "parameters_text": "",
             "warning": "",
             "error": "",
+            "diagnostics": {},
         }
         cancel_ev = threading.Event()
         with self._lock:
@@ -347,6 +348,9 @@ class UpscaleJobManager:
                     j["detail_checkpoint"] = str(res.get("detail_checkpoint") or j.get("detail_checkpoint") or "")
                     j["parameters_text"] = str(res.get("parameters_text") or "")
                     j["warning"] = str(res.get("warning") or "")
+                    diag = res.get("diagnostics")
+                    if isinstance(diag, dict):
+                        j["diagnostics"] = dict(diag)
                     j["result_url"] = f"/api/upscale/jobs/{job_id}/result"
                     j["download_url"] = f"/api/upscale/jobs/{job_id}/download"
         except InterruptedError:

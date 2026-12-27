@@ -729,3 +729,160 @@ def test_repeated_upscale_runs_keep_constant_size_and_flat_memory(tmp_path: Path
     # Later runs must not balloon: allow generous slack for scheduler noise, reject growth trends.
     assert max(durations[1:]) < max(0.5, durations[0] * 4 + 0.5), durations
     assert peaks[-1] < peaks[0] * 1.5 + 2_000_000, peaks
+
+
+# ---------------------------------------------------------------------------
+# Regression: same image re-run (same or changed settings) never compounds size;
+# tile batching stays active across consecutive runs.
+# ---------------------------------------------------------------------------
+
+
+def _lanczos_worker_send(worker):
+    def inproc_send(cmd, payload=None, *, progress_cb=None):
+        assert cmd == "upscale"
+        return {"ok": True, "result": worker.handle_upscale(dict(payload or {}))}
+
+    return inproc_send
+
+
+def _run_job_sync(image_bytes: bytes, name: str, **kw) -> dict:
+    job = upscale_job_manager.start_job(
+        image_bytes=image_bytes,
+        original_filename=name,
+        upscaler_model=kw.pop("upscaler_model", "Lanczos"),
+        scale=kw.pop("scale", 2.0),
+        **kw,
+    )
+    done = _wait_job(job["job_id"])
+    assert done["status"] == "done", done
+    return done
+
+
+def test_same_image_rerun_with_changed_settings_never_uses_previous_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """same image -> upscale -> change settings -> upscale again -> upscale a 3rd time.
+    Input/output dims must stay identical to run 1 (never compound), and each job's stored
+    source.png must be the original photo."""
+    from app.services import native_engine as ne_mod
+    from app.services.native_worker import NativeWorker
+
+    monkeypatch.setenv("STUDIO_WORKSPACE_ROOT", str(tmp_path))
+    worker = NativeWorker(cancel_flag_path=str(tmp_path / "cancel.flag"))
+    monkeypatch.setattr(ne_mod.native_engine, "_send_command", _lanczos_worker_send(worker))
+
+    src = _make_gradient_png(208, 288)  # 832x1152 aspect, small for speed
+    runs = [
+        _run_job_sync(src, "same.png", tile_size=512),
+        _run_job_sync(src, "same.png", tile_size=768, tile_overlap=32),  # changed settings
+        _run_job_sync(src, "same.png", output_format="webp"),  # changed settings again
+    ]
+    for r in runs:
+        assert (r["source_width"], r["source_height"]) == (208, 288), r
+        assert (r["output_width"], r["output_height"]) == (416, 576), r
+        stored = Image.open(upscale_job_manager.get_file_path(r["job_id"], "source"))
+        assert stored.size == (208, 288)
+        diag = r.get("diagnostics") or {}
+        assert diag.get("input_width") == 208 and diag.get("target_width") == 416, diag
+
+    # Re-submitting a previous job's SOURCE url (Upscale Again path) stays at original size.
+    again = _run_job_sync(
+        upscale_job_manager.resolve_existing_source(runs[-1]["source_url"])[0], "same.png"
+    )
+    assert (again["source_width"], again["output_width"]) == (208, 416)
+
+
+def test_four_consecutive_upscales_same_and_new_images_keep_independent_dims(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services import native_engine as ne_mod
+    from app.services.native_worker import NativeWorker
+
+    monkeypatch.setenv("STUDIO_WORKSPACE_ROOT", str(tmp_path))
+    worker = NativeWorker(cancel_flag_path=str(tmp_path / "cancel.flag"))
+    monkeypatch.setattr(ne_mod.native_engine, "_send_command", _lanczos_worker_send(worker))
+
+    a = _make_gradient_png(208, 288)
+    b = _make_gradient_png(160, 240)
+    dims = []
+    times = []
+    for data, name in ((a, "a.png"), (a, "a.png"), (b, "b.png"), (a, "a.png")):
+        t0 = time.perf_counter()
+        r = _run_job_sync(data, name)
+        times.append(time.perf_counter() - t0)
+        dims.append((r["source_width"], r["source_height"], r["output_width"], r["output_height"]))
+    assert dims == [(208, 288, 416, 576), (208, 288, 416, 576), (160, 240, 320, 480), (208, 288, 416, 576)], dims
+    assert max(times[1:]) < max(1.0, times[0] * 4 + 0.5), times
+
+
+def test_frontend_reruns_always_submit_immutable_original_source() -> None:
+    js = (Path(__file__).resolve().parents[1] / "app" / "static" / "upscale.js").read_text(encoding="utf-8")
+    start = js.index("async function startUpscaleRun()")
+    body = js[start : js.index("\n  }\n", start)]
+    assert "upState.originalSourceFile || upState.sourceFile" in body
+    assert "result_url" not in body
+    # Completion handler never writes the result back into the source state.
+    done = js.index('if (job.status === "done")')
+    done_body = js[done : done + 400]
+    for bad in ("sourceFile =", "sourceUrl =", "sourcePath =", "originalSourceFile ="):
+        assert bad not in done_body, bad
+    # sendToUpscale redirects any previous upscale RESULT url to that job's original source.
+    send = js.index("async function sendToUpscale(payload)")
+    send_body = js[send : js.index("\n  }\n", send)]
+    assert "(result|download)" in send_body and '+ "/source"' in send_body
+    again = js.index("async function upscaleResultAgain()")
+    again_body = js[again : js.index("\n  }\n", again)]
+    assert "job.source_url" in again_body and "job.result_url" not in again_body
+
+
+def test_usable_free_vram_counts_reusable_pytorch_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run 2+ may leave reserved-but-unallocated blocks; driver free alone under-reports."""
+    import sys
+    import types
+
+    from app.services.native_worker import _cuda_vram_info, recommended_spandrel_tile_batch
+
+    gb = 1024 ** 3
+    fake = types.ModuleType("torch")
+    fake.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: True,
+        mem_get_info=lambda: (4 * gb, 48 * gb),  # driver says only 4 GiB free
+        memory_reserved=lambda: 30 * gb,
+        memory_allocated=lambda: 8 * gb,  # 22 GiB reserved-but-reusable
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake)
+    free, total = _cuda_vram_info()
+    assert total == 48 * gb
+    assert free == 26 * gb
+    assert recommended_spandrel_tile_batch(free, total, tile_size=512) >= 4
+    # Without counting the cache the same reading would have dropped batching to 1.
+    assert recommended_spandrel_tile_batch(4 * gb, 48 * gb, tile_size=512) == 1
+
+
+def test_tile_batching_active_on_photo_aspect_ratios_832x1152_and_1664x2304() -> None:
+    for w, h in ((832, 1152), (1664, 2304)):
+        tiles = compute_tile_grid(w, h, tile_size=512, tile_overlap=64)
+        sizes = {(x1 - x0, y1 - y0) for x0, y0, x1, y1 in tiles}
+        assert sizes == {(512, 512)}, (w, h, sizes)
+        assert len(tiles) > 4
+
+    src = Image.open(io.BytesIO(_make_gradient_png(832, 1152))).convert("RGB")
+    stats: dict = {}
+    calls: list[int] = []
+
+    def single(tile: Image.Image) -> Image.Image:
+        return tile.resize((tile.width * 2, tile.height * 2), Image.Resampling.NEAREST)
+
+    def batched(tiles: list) -> list:
+        calls.append(len(tiles))
+        return [single(t) for t in tiles]
+
+    for _ in range(4):
+        stats = {}
+        calls.clear()
+        out, scale = run_tiled_upscale(
+            src, single, tile_size=512, tile_overlap=64, tile_batch_fn=batched, batch_size=6, stats=stats
+        )
+        assert out.size == (1664, 2304)
+        assert stats["tile_batch"] == 6
+        assert stats["batched_calls"] >= 1 and max(calls) > 1, (stats, calls)
