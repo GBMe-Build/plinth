@@ -88,7 +88,7 @@ def test_vram_tier_helpers_l40s_vs_consumer_gpus() -> None:
     # L40S 48GB with 32GB free
     assert should_keep_pipeline_resident_for_upscaler(32 * gb, 48 * gb) is True
     assert should_cache_spandrel_upscaler(48 * gb) is True
-    assert should_skip_full_cuda_flush(48 * gb) is True
+    assert should_skip_full_cuda_flush(48 * gb) is False  # full release restored on 48GB too
     assert recommended_spandrel_tile_batch(32 * gb, 48 * gb, tile_size=512) >= 4
     assert recommended_detail_tile_batch(32 * gb, 48 * gb) >= 2
     assert recommended_txt2img_batch_size(32 * gb, 48 * gb, enable_hr=False) == 4
@@ -534,8 +534,8 @@ def test_txt2img_batched_seed_determinism_and_vram_gated_flush(tmp_path: Path, m
     assert pipe_calls[0]["seeds"] == [1000, 1001, 1002, 1003]
     assert res["all_seeds"] == [1000, 1001, 1002, 1003]
     assert len(res["images"]) == 4
-    # On 48GB healthy completion, full CUDA flush is skipped (full=False)
-    assert flush_calls[-1] is False
+    # Full CUDA flush is restored after every generation, including on 48GB
+    assert flush_calls[-1] is True
 
     # Check each returned image pixel matches its exact deterministic seed
     for i, b64 in enumerate(res["images"]):
@@ -654,3 +654,191 @@ def test_torch_compile_default_off_and_toggle_lifecycle(monkeypatch: pytest.Monk
     assert worker.pipe.unet is orig_unet
     assert worker.img2img_pipe.unet is orig_unet
     assert len(dynamo_resets) == 1
+
+
+# ---------------------------------------------------------------------------
+# L40S CUDA OOM reliability regressions (13 GiB allocation / 33 GiB in use)
+# ---------------------------------------------------------------------------
+
+
+def test_full_cuda_release_never_skipped_on_any_gpu() -> None:
+    gb = 1024**3
+    for total in (0, 8, 12, 16, 24, 48, 80):
+        assert should_skip_full_cuda_flush(total * gb) is False
+
+
+def test_channels_last_not_applied_to_vae_and_slicing_enabled() -> None:
+    import inspect
+
+    src = inspect.getsource(NativeWorker._ensure_loaded)
+    assert 'for _comp_name in ("unet", "vae")' not in src
+    assert "contiguous_format" in src
+    assert "enable_slicing" in src
+
+
+class _GuardVAE:
+    def __init__(self, fail_until_tiled: bool = True) -> None:
+        self.use_tiling = False
+        self.use_slicing = False
+        self.fail_until_tiled = fail_until_tiled
+        self.decode_calls: list[bool] = []
+        self.encode_calls: list[bool] = []
+
+    def enable_tiling(self) -> None:
+        self.use_tiling = True
+
+    def disable_tiling(self) -> None:
+        self.use_tiling = False
+
+    def decode(self, z: Any, *a: Any, **k: Any) -> Any:
+        self.decode_calls.append(self.use_tiling)
+        if self.fail_until_tiled and not self.use_tiling:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 13.00 GiB.")
+        return ("decoded", z)
+
+    def encode(self, x: Any, *a: Any, **k: Any) -> Any:
+        self.encode_calls.append(self.use_tiling)
+        if self.fail_until_tiled and not self.use_tiling:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 13.00 GiB.")
+        return ("encoded", x)
+
+
+def test_vae_oom_guard_retries_tiled_and_restores_state() -> None:
+    worker = NativeWorker(cancel_flag_path="")
+    vae = _GuardVAE()
+    worker._install_vae_oom_guard(vae)
+    assert vae.decode("z") == ("decoded", "z")
+    assert vae.decode_calls == [False, True]
+    assert vae.use_tiling is False, "tiling must be restored after the OOM retry"
+    assert vae.encode("x") == ("encoded", "x")
+    assert vae.encode_calls == [False, True]
+    assert vae.use_tiling is False
+    guarded = vae.decode
+    worker._install_vae_oom_guard(vae)
+    assert vae.decode is guarded, "guard must not wrap twice"
+
+
+def test_vae_oom_guard_passes_through_non_oom_errors() -> None:
+    worker = NativeWorker(cancel_flag_path="")
+
+    class _BadVAE(_GuardVAE):
+        def decode(self, z: Any, *a: Any, **k: Any) -> Any:
+            self.decode_calls.append(self.use_tiling)
+            raise ValueError("bad latent")
+
+    vae = _BadVAE()
+    worker._install_vae_oom_guard(vae)
+    with pytest.raises(ValueError):
+        vae.decode("z")
+    assert vae.decode_calls == [False]
+
+
+def test_vae_success_path_is_untiled() -> None:
+    worker = NativeWorker(cancel_flag_path="")
+    vae = _GuardVAE(fail_until_tiled=False)
+    worker._install_vae_oom_guard(vae)
+    assert vae.decode("z") == ("decoded", "z")
+    assert vae.decode_calls == [False]
+
+
+def test_hires_fix_runs_one_image_at_a_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multi-image Hires Fix must never batch several Hires-size images through the FP32 VAE."""
+    ckpt = tmp_path / "pony_test.safetensors"
+    ckpt.write_bytes(b"ckpt")
+
+    class _FakeGen:
+        def __init__(self, device: str = "cuda") -> None:
+            self.seed = 0
+
+        def manual_seed(self, seed: int) -> "_FakeGen":
+            self.seed = int(seed)
+            return self
+
+    class _NoGrad:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    fake_torch = _make_fake_cuda_torch(free_gb=32, total_gb=48)
+    fake_torch.Generator = _FakeGen  # type: ignore[attr-defined]
+    fake_torch.inference_mode = lambda: _NoGrad()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    base_calls: list[int] = []
+    hr_calls: list[dict[str, Any]] = []
+
+    class _BasePipe:
+        scheduler = None
+
+        def __call__(self, **kw: Any) -> Any:
+            gens = kw["generator"] if isinstance(kw["generator"], list) else [kw["generator"]]
+            base_calls.append(len(gens))
+            return types.SimpleNamespace(images=[Image.new("RGB", (832, 1152), (g.seed % 255, 10, 10)) for g in gens])
+
+    class _HrPipe:
+        scheduler = None
+
+        def __call__(self, **kw: Any) -> Any:
+            gens = kw["generator"] if isinstance(kw["generator"], list) else [kw["generator"]]
+            img = kw["image"]
+            hr_calls.append({"n": len(gens), "seeds": [g.seed for g in gens], "images": len(img) if isinstance(img, list) else 1})
+            return types.SimpleNamespace(images=[Image.new("RGB", (1664, 2304), (g.seed % 255, 20, 20)) for g in gens])
+
+    worker = NativeWorker(cancel_flag_path="")
+    worker.pipe = _BasePipe()
+    worker.img2img_pipe = _HrPipe()
+    worker.arch = "sdxl"
+    worker.loaded_checkpoint = str(ckpt.resolve())
+    monkeypatch.setattr(worker, "_ensure_loaded", lambda *a, **kw: None)
+    monkeypatch.setattr(worker, "_sync_loras", lambda *a, **kw: None)
+    monkeypatch.setattr(worker, "_encode_prompts", lambda *a, **kw: {"prompt": "test"})
+    monkeypatch.setattr("app.services.native_worker._build_scheduler", lambda pipe, s, sc: None)
+
+    res = worker.handle_txt2img(
+        {
+            "checkpoint_path": str(ckpt),
+            "prompt": "test",
+            "width": 832,
+            "height": 1152,
+            "steps": 4,
+            "seed": 500,
+            "n_iter": 4,
+            "enable_hr": True,
+            "hr_scale": 2,
+            "hr_upscaler": "None",
+            "hr_second_pass_steps": 10,
+            "denoising_strength": 0.25,
+        }
+    )
+    assert res["all_seeds"] == [500, 501, 502, 503]
+    assert len(res["images"]) == 4
+    assert len(hr_calls) == 4
+    assert all(c["n"] == 1 and c["images"] == 1 for c in hr_calls), hr_calls
+    assert [c["seeds"][0] for c in hr_calls] == [500, 501, 502, 503]
+    for i, b64 in enumerate(res["images"]):
+        im = Image.open(io.BytesIO(base64.b64decode(b64)))
+        assert im.size == (1664, 2304)
+        assert im.getpixel((0, 0))[0] == (500 + i) % 255
+
+
+def test_worker_env_enables_expandable_segments(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services.native_engine import NativeEngineManager
+
+    mgr = NativeEngineManager.__new__(NativeEngineManager)
+    # Minimal attributes used by _build_worker_cmd
+    mgr._worker_cmd_override = [sys.executable, "-c", "pass"]
+    mgr._cancel_flag_path = "/tmp/plinth_cancel_test"
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    _, env = mgr._build_worker_cmd()
+    assert env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
+    _, env = mgr._build_worker_cmd()
+    assert "expandable_segments:True" in env["PYTORCH_CUDA_ALLOC_CONF"]
+    assert "max_split_size_mb:128" in env["PYTORCH_CUDA_ALLOC_CONF"]
+
+
+def test_start_sh_exports_expandable_segments() -> None:
+    text = (Path(__file__).resolve().parents[1] / "runpod" / "start.sh").read_text()
+    assert "PYTORCH_CUDA_ALLOC_CONF" in text and "expandable_segments:True" in text

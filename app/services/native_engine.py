@@ -167,7 +167,11 @@ class NativeEngineManager:
         py_parts = [p for p in [extras_dir, repo_root, env.get("PYTHONPATH", "")] if p]
         env["PYTHONPATH"] = os.pathsep.join(py_parts)
         env["PYTHONUNBUFFERED"] = "1"
-        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        alloc_conf = env.get("PYTORCH_CUDA_ALLOC_CONF", "").strip()
+        if not alloc_conf:
+            env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        elif "expandable_segments" not in alloc_conf:
+            env["PYTORCH_CUDA_ALLOC_CONF"] = alloc_conf.rstrip(",") + ",expandable_segments:True"
 
         if self._worker_cmd_override:
             cmd = [*self._worker_cmd_override, "--cancel-flag", self._cancel_flag_path]

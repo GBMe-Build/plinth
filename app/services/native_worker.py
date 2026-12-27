@@ -139,8 +139,12 @@ def should_cache_spandrel_upscaler(total_vram_bytes: int) -> bool:
 
 
 def should_skip_full_cuda_flush(total_vram_bytes: int) -> bool:
-    """Skip expensive gc+synchronize+ipc_collect between consecutive generations on 48GB+ GPUs."""
-    return _is_high_vram_gpu(total_vram_bytes)
+    """Never skip the full CUDA release between generations.
+
+    gc.collect() + synchronize + empty_cache + ipc_collect costs only ~10-30 ms, while skipping it
+    on 48 GB GPUs let the caching allocator hoard large Hires Fix blocks across runs (33 GiB in use).
+    """
+    return False
 
 
 def recommended_spandrel_tile_batch(
@@ -1428,6 +1432,55 @@ class NativeWorker:
             self.unet_compiled = False
             print(f"[native_worker] torch.compile skipped (using eager UNet): {exc}", file=sys.stderr, flush=True)
 
+    def _install_vae_oom_guard(self, vae: Any) -> None:
+        """Wrap VAE encode/decode so a CUDA OOM at high resolution retries with tiled VAE.
+
+        Normal path is untouched (identical pixels). Only when the untiled FP32 VAE runs out of
+        memory (e.g. 1664x2304 Hires Fix) does it release the cache and retry that single
+        encode/decode with diffusers VAE tiling, then restore the previous tiling state.
+        Batch slicing (lossless, one image at a time) is enabled separately via enable_slicing().
+        """
+        if vae is None or getattr(vae, "_plinth_oom_guard", False):
+            return
+        worker = self
+
+        def _wrap(orig: Any, kind: str) -> Any:
+            def guarded(x: Any, *args: Any, **kwargs: Any) -> Any:
+                try:
+                    return orig(x, *args, **kwargs)
+                except Exception as exc:
+                    if not _is_cuda_oom(exc):
+                        raise
+                    if getattr(vae, "use_tiling", False):
+                        raise
+                print(
+                    f"[native_worker] CUDA OOM during VAE {kind}; retrying with tiled VAE.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                worker._release_cuda_memory(full=True)
+                prev_tiling = bool(getattr(vae, "use_tiling", False))
+                try:
+                    vae.enable_tiling()
+                    return orig(x, *args, **kwargs)
+                finally:
+                    try:
+                        if not prev_tiling:
+                            vae.disable_tiling()
+                    except Exception:
+                        pass
+
+            return guarded
+
+        try:
+            if callable(getattr(vae, "decode", None)):
+                vae.decode = _wrap(vae.decode, "decode")
+            if callable(getattr(vae, "encode", None)):
+                vae.encode = _wrap(vae.encode, "encode")
+            vae._plinth_oom_guard = True
+        except Exception as exc:
+            print(f"[native_worker] VAE OOM guard not installed: {exc}", file=sys.stderr, flush=True)
+
     def _unload(self) -> None:
         # Restore the eager UNet (unwrapping any compiled wrapper) BEFORE unfusing LoRAs or
         # detaching adapters, so fuse/unfuse/delete never operate on a compiled wrapper.
@@ -1580,23 +1633,32 @@ class NativeWorker:
 
             pipe.to(device)
             if device == "cuda":
-                for _comp_name in ("unet", "vae"):
-                    _comp = getattr(pipe, _comp_name, None)
-                    if _comp is not None and hasattr(_comp, "to"):
-                        try:
-                            _comp.to(memory_format=torch.channels_last)
-                        except Exception:
-                            pass
+                # channels_last only on the UNet. Never on the VAE: SDXL VAE decode/encode is
+                # upcast to FP32 on >=16 GB GPUs, and changing the VAE memory layout is not worth
+                # the risk for a micro-optimization.
+                _unet = getattr(pipe, "unet", None)
+                if _unet is not None and hasattr(_unet, "to"):
+                    try:
+                        _unet.to(memory_format=torch.channels_last)
+                    except Exception:
+                        pass
+            vae_mod = getattr(pipe, "vae", None)
+            if vae_mod is not None:
+                # Always restore the VAE to contiguous NCHW (matches pre-speedup behavior).
+                try:
+                    vae_mod.to(memory_format=torch.contiguous_format)
+                except Exception:
+                    pass
+                # VAE slicing is lossless (decodes a batch one image at a time) -> always on.
+                if hasattr(vae_mod, "enable_slicing"):
+                    vae_mod.enable_slicing()
             if should_enable_vae_tiling(total_vram_bytes):
-                if hasattr(pipe, "enable_vae_slicing"):
-                    pipe.enable_vae_slicing()
                 if hasattr(pipe, "enable_vae_tiling"):
                     pipe.enable_vae_tiling()
             else:
                 if hasattr(pipe, "disable_vae_tiling"):
                     pipe.disable_vae_tiling()
-                if hasattr(pipe, "disable_vae_slicing"):
-                    pipe.disable_vae_slicing()
+            self._install_vae_oom_guard(vae_mod)
 
             if should_upcast_vae(total_vram_bytes, arch):
                 vae_cfg = getattr(getattr(pipe, "vae", None), "config", None)
@@ -2008,6 +2070,24 @@ class NativeWorker:
                 hr_pct: float,
                 hr_span: float,
             ) -> list[Image.Image]:
+                # Hires Fix runs and decodes ONE image at a time. A batched FP32 VAE decode/encode at
+                # Hires size (e.g. 2x 1664x2304) multiplies peak activations and can OOM a 48 GB GPU.
+                if len(chunk_seeds) > 1:
+                    outs: list[Image.Image] = []
+                    for ci, c_seed in enumerate(chunk_seeds):
+                        single_base = base_items[ci : ci + 1] if use_latent_hr else [base_items[ci]]
+                        outs.extend(
+                            _run_hr_chunk(
+                                single_base,
+                                [c_seed],
+                                target_w,
+                                target_h,
+                                hr_pct + (ci / float(len(chunk_seeds))) * hr_span,
+                                hr_span / float(len(chunk_seeds)),
+                            )
+                        )
+                        single_base = None
+                    return outs
                 if use_latent_hr:
                     import torch.nn.functional as F
 
@@ -2052,6 +2132,7 @@ class NativeWorker:
                         return list(self.img2img_pipe(**hr_kwargs).images)
                 finally:
                     hr_kwargs.clear()
+                    hr_in = None
                     self._release_cuda_memory(full=False)
 
             idx = 0
@@ -2086,6 +2167,8 @@ class NativeWorker:
                 if enable_hr:
                     if self._is_cancelled():
                         raise GenerationCancelled("Generation cancelled by user.")
+                    # Drop cached base-pass blocks before the larger Hires Fix pass allocates.
+                    self._release_cuda_memory(full=False)
                     target_w = round_to_8(width * hr_scale)
                     target_h = round_to_8(height * hr_scale)
                     final_w, final_h = target_w, target_h

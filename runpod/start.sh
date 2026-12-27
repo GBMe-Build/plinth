@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Reduce CUDA caching-allocator fragmentation in the native worker (large Hires Fix VAE blocks).
+if [ -z "${PYTORCH_CUDA_ALLOC_CONF:-}" ]; then
+  export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+elif [[ "${PYTORCH_CUDA_ALLOC_CONF}" != *expandable_segments* ]]; then
+  export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF},expandable_segments:True"
+fi
+
 REPO_URL="https://github.com/GBMe-Build/plinth.git"
 if [ -n "${STUDIO_REPO_URL:-}" ]; then REPO_URL="$STUDIO_REPO_URL"; fi
 STUDIO_DIR="/workspace/sdxl-lora-studio"
