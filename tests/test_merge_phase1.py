@@ -192,10 +192,10 @@ def test_catalog_11_methods_20_blocks_and_classifier() -> None:
     assert classify_sdxl_key("model.diffusion_model.input_blocks.4.0.weight") == "IN04"
     assert classify_sdxl_key("model.diffusion_model.middle_block.1.weight") == "MID"
     assert classify_sdxl_key("model.diffusion_model.output_blocks.7.0.weight") == "OUT07"
-    assert classify_sdxl_key("model.diffusion_model.time_embed.0.weight") == "BASE"
-    assert classify_sdxl_key("conditioner.embedders.0.transformer.text_model.x") == "TE"
+    assert classify_sdxl_key("model.diffusion_model.time_embed.0.weight") == "IN00"  # SuperMerger / Neo Merger: TIME -> IN00
+    assert classify_sdxl_key("conditioner.embedders.0.transformer.text_model.x") == "BASE"  # SuperMerger / Neo Merger: CLIP-L -> BASE
     assert classify_sdxl_key("first_stage_model.encoder.conv_in.weight") == "VAE"
-    assert classify_sdxl_key("lora_te2_text_model_encoder_layers_0") == "TE"
+    assert classify_sdxl_key("lora_te2_text_model_encoder_layers_0") == "BASE"  # CLIP-G -> BASE
     assert classify_sdxl_key("lora_unet_mid_block_attentions_0") == "MID"
 
 

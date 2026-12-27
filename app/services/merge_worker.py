@@ -688,8 +688,15 @@ def run_checkpoint_merge(cfg: dict[str, Any]) -> dict[str, Any]:
                         slot = classify_sdxl_key(key)
                         if slot == "VAE":
                             key_alpha = 0.0 if rvae is not None else global_alpha
-                        elif slot == "TE":
-                            key_alpha = te_weight
+                        elif slot in ("TE", "BASE"):
+                            # BASE == CLIP-L / CLIP-G text encoders (SuperMerger / Neo Merger).
+                            # In 20 Blocks mode the BASE slider is the text-encoder weight;
+                            # Easy / Global modes keep the dedicated Text Encoders slider.
+                            key_alpha = (
+                                block_weights.get("BASE", te_weight)
+                                if slider_mode == "blocks" and not is_sd15
+                                else te_weight
+                            )
                         elif slot in block_weights:
                             key_alpha = block_weights[slot]
                         else:
@@ -810,6 +817,7 @@ LORA_SUFFIXES = (
     ".lokr_w2_a",
     ".lokr_w2_b",
     ".lokr_t2",
+    ".lokr_t1",
 )
 
 
@@ -1017,8 +1025,13 @@ def run_lora_bake(cfg: dict[str, Any]) -> dict[str, Any]:
                 elif key in matched and rckpt.info(key)["dtype"] in FLOAT_ST_DTYPES:
                     prefix, parts = matched[key]
                     slot = classify_sdxl_key(key)
-                    if slot == "TE":
-                        eff_strength = te_weight
+                    if slot in ("TE", "BASE"):
+                        # BASE == text encoders (SuperMerger / Neo Merger mapping)
+                        eff_strength = (
+                            block_weights.get("BASE", te_weight)
+                            if slider_mode == "blocks" and not is_sd15
+                            else te_weight
+                        )
                     elif slot in block_weights:
                         eff_strength = block_weights[slot]
                     else:
@@ -1075,102 +1088,382 @@ def run_lora_bake(cfg: dict[str, Any]) -> dict[str, Any]:
 # Operation 3: LoRA Merge (LoRA + LoRA -> LoRA)
 # ---------------------------------------------------------------------------
 
+
+def _kron_any(w1: np.ndarray, w2: np.ndarray) -> np.ndarray:
+    """Kronecker product matching LyCORIS make_kron (w1 unsqueezed to w2.ndim)."""
+    w1 = np.asarray(w1, dtype=np.float32)
+    w2 = np.asarray(w2, dtype=np.float32)
+    while w1.ndim < w2.ndim:
+        w1 = w1[..., None]
+    while w2.ndim < w1.ndim:
+        w2 = w2[..., None]
+    if w1.ndim == 2:
+        return np.kron(w1, w2)
+    # General n-d Kronecker: interleave axes then reshape
+    out = np.multiply.outer(w1, w2)
+    # multiply.outer shape = w1.shape + w2.shape; interleave axis i with ndim+i
+    nd = w1.ndim
+    perm: list[int] = []
+    for i in range(nd):
+        perm.extend([i, nd + i])
+    out = out.transpose(perm)
+    shape = [w1.shape[i] * w2.shape[i] for i in range(nd)]
+    return out.reshape(shape).astype(np.float32)
+
+
+def _module_kind(parts: dict[str, str]) -> Optional[str]:
+    if (parts.get("lora_down.weight") or parts.get("lora_A.weight")) and (
+        parts.get("lora_up.weight") or parts.get("lora_B.weight")
+    ):
+        return "lora"
+    if any(k in parts for k in ("lokr_w1", "lokr_w1_a")) and any(
+        k in parts for k in ("lokr_w2", "lokr_w2_a", "lokr_t2")
+    ):
+        return "lokr"
+    return None
+
+
+def reconstruct_module_delta(
+    reader: "SafeTensorReader",
+    parts: dict[str, str],
+) -> tuple[np.ndarray, Optional[np.ndarray], int, str]:
+    """Reconstruct a module's exact dense FP32 delta (alpha/rank already applied).
+
+    Returns (delta, dora_scale, rank, kind). Supports standard LoRA / LoCon,
+    Tucker LoCon (lora_mid), DoRA, and LoKr (full, factorized, conv, Tucker t2).
+    """
+    kind = _module_kind(parts)
+    dora_scale = reader.read_f32(parts["dora_scale"]) if "dora_scale" in parts else None
+
+    if kind == "lora":
+        down = reader.read_f32(parts.get("lora_down.weight") or parts["lora_A.weight"])
+        up = reader.read_f32(parts.get("lora_up.weight") or parts["lora_B.weight"])
+        rank = int(down.shape[0])
+        alpha_val = float(reader.read_f32(parts["alpha"]).reshape(-1)[0]) if "alpha" in parts else float(rank)
+        scale = alpha_val / max(1, rank)
+        if "lora_mid.weight" in parts:
+            mid = reader.read_f32(parts["lora_mid.weight"])
+            up_2d = up.reshape(up.shape[0], up.shape[1])
+            down_2d = down.reshape(down.shape[0], down.shape[1])
+            if mid.ndim == 3:  # conv1d Tucker: (r_out, r_in, k)
+                delta = np.einsum("oi,ijk,jc->ock", up_2d, mid, down_2d)
+            else:
+                delta = np.einsum("oi,ijhw,jc->ochw", up_2d, mid, down_2d)
+        elif up.ndim >= 3 and down.ndim >= 3:
+            up_2d = up.reshape(up.shape[0], up.shape[1])
+            down_flat = down.reshape(down.shape[0], -1)
+            delta = (up_2d @ down_flat).reshape((up.shape[0],) + tuple(down.shape[1:]))
+        else:
+            delta = up @ down
+        return (delta * np.float32(scale)).astype(np.float32), dora_scale, rank, kind
+
+    if kind == "lokr":
+        if "lokr_w1" in parts:
+            w1 = reader.read_f32(parts["lokr_w1"])
+        elif "lokr_t1" in parts and "lokr_w1_a" in parts and "lokr_w1_b" in parts:
+            w1 = np.einsum(
+                "ij...,ip,jr->pr...",
+                reader.read_f32(parts["lokr_t1"]),
+                reader.read_f32(parts["lokr_w1_a"]),
+                reader.read_f32(parts["lokr_w1_b"]),
+            )
+        else:
+            w1 = reader.read_f32(parts["lokr_w1_a"]) @ reader.read_f32(parts["lokr_w1_b"])
+
+        if "lokr_w2" in parts:
+            w2 = reader.read_f32(parts["lokr_w2"])
+            rank = int(w2.shape[0])
+        elif "lokr_t2" in parts:
+            w2_a = reader.read_f32(parts["lokr_w2_a"])
+            w2_b = reader.read_f32(parts["lokr_w2_b"])
+            t2 = reader.read_f32(parts["lokr_t2"])
+            rank = int(w2_a.shape[0])
+            w2 = np.einsum("ij...,ip,jr->pr...", t2, w2_a, w2_b)
+        else:
+            w2_a = reader.read_f32(parts["lokr_w2_a"])
+            w2_b = reader.read_f32(parts["lokr_w2_b"])
+            rank = int(w2_a.shape[1])
+            if w2_b.ndim > 2:
+                r_, o_ = w2_b.shape[0], w2_b.shape[1]
+                w2 = (w2_a @ w2_b.reshape(r_, -1)).reshape((-1, o_) + tuple(w2_b.shape[2:]))
+            else:
+                w2 = w2_a @ w2_b
+
+        if "alpha" in parts:
+            alpha_val = float(reader.read_f32(parts["alpha"]).reshape(-1)[0])
+            scale = alpha_val / max(1, rank)
+        else:
+            scale = 1.0
+        delta = _kron_any(w1, w2)
+        return (delta * np.float32(scale)).astype(np.float32), dora_scale, max(1, rank), "lokr"
+
+    raise ValueError(f"Unrecognized LoRA module parts: {sorted(parts.keys())}")
+
+
+def _delta_to_matrix(delta: np.ndarray) -> np.ndarray:
+    if delta.ndim <= 1:
+        return delta.reshape(1, -1) if delta.ndim == 1 else delta.reshape(1, 1)
+    return delta.reshape(delta.shape[0], -1)
+
+
+def factorize_delta_svd(
+    delta: np.ndarray,
+    target_rank: int,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Truncated SVD of a dense delta -> (down, up, rank) with alpha = rank (scale 1).
+
+    Singular values are split evenly (sqrt) between up and down. Linear deltas
+    return 2-D factors; conv deltas return (r, in, kh, kw) / (out, r, 1, 1).
+    """
+    delta = np.asarray(delta, dtype=np.float64)
+    mat = _delta_to_matrix(delta)
+    u, s, vt = np.linalg.svd(mat, full_matrices=False)
+    limit = int(min(mat.shape))
+    r = int(max(1, min(int(target_rank), limit)))
+    # Drop numerically-zero trailing singular values (never below rank 1)
+    if s.size:
+        tol = float(s[0]) * max(mat.shape) * np.finfo(np.float32).eps
+        nz = int(np.sum(s[:r] > tol))
+        r = max(1, nz) if s[0] > 0 else 1
+    sq = np.sqrt(np.maximum(s[:r], 0.0))
+    up = (u[:, :r] * sq[None, :]).astype(np.float32)
+    down = (sq[:, None] * vt[:r, :]).astype(np.float32)
+    if delta.ndim >= 3:
+        up = up.reshape((delta.shape[0], r) + (1,) * (delta.ndim - 2))
+        down = down.reshape((r,) + tuple(delta.shape[1:]))
+    return down, up, r
+
+
+def _scale_single_module(
+    reader: "SafeTensorReader",
+    prefix: str,
+    parts: dict[str, str],
+    weight: float,
+    precision: str,
+) -> dict[str, tuple[np.ndarray, str]]:
+    """Copy a module that only one input defines, scaling its delta by `weight`."""
+    out: dict[str, tuple[np.ndarray, str]] = {}
+    kind = _module_kind(parts)
+    raw = {slot: reader.read_f32(k) for slot, k in parts.items()}
+    if kind == "lora":
+        down_slot = "lora_down.weight" if "lora_down.weight" in parts else "lora_A.weight"
+        up_slot = "lora_up.weight" if "lora_up.weight" in parts else "lora_B.weight"
+        down = raw[down_slot]
+        rank = int(down.shape[0])
+        alpha_val = float(raw["alpha"].reshape(-1)[0]) if "alpha" in raw else float(rank)
+        eff = float(weight) * (alpha_val / max(1, rank))
+        out[f"{prefix}.lora_down.weight"] = ((down * np.float32(eff)).astype(np.float32), precision)
+        out[f"{prefix}.lora_up.weight"] = (raw[up_slot].astype(np.float32), precision)
+        if "lora_mid.weight" in raw:
+            out[f"{prefix}.lora_mid.weight"] = (raw["lora_mid.weight"].astype(np.float32), precision)
+        out[f"{prefix}.alpha"] = (np.array(float(rank), dtype=np.float32), "F32")
+    elif kind == "lokr":
+        # Scale the delta by folding `weight` into w1 (or its 'a' factor).
+        w1_slot = "lokr_w1" if "lokr_w1" in raw else "lokr_w1_a"
+        for slot, arr in raw.items():
+            a = arr.astype(np.float32)
+            if slot == w1_slot:
+                a = (a * np.float32(weight)).astype(np.float32)
+            out[f"{prefix}.{slot}"] = (a, "F32" if slot == "alpha" else precision)
+    else:
+        raise ValueError(f"Unrecognized LoRA module parts: {sorted(parts.keys())}")
+    if "dora_scale" in raw and f"{prefix}.dora_scale" not in out:
+        out[f"{prefix}.dora_scale"] = (raw["dora_scale"].astype(np.float32), precision)
+    return out
+
+
 def run_lora_merge(cfg: dict[str, Any]) -> dict[str, Any]:
-    lora_a_path = Path(cfg["lora_a"])
-    lora_b_path = Path(cfg["lora_b"])
-    weight_a = float(cfg.get("weight_a", 0.5))
-    weight_b = float(cfg.get("weight_b", 0.5))
+    """Merge two (or more) LoRAs module-by-module via exact dense FP32 deltas.
+
+    Modules present in only one input are copied with that input's weight applied
+    (keeping lora_mid / dora_scale / LoKr tensors). Modules present in several
+    inputs are reconstructed as dense deltas (LoRA, Tucker lora_mid, DoRA, LoKr),
+    blended as sum(w_i * delta_i), and re-factorized with truncated SVD at a rank
+    large enough to represent the sum exactly (sum of contributing ranks, unless
+    cfg['target_rank'] is set).
+    """
+    sources: list[tuple[Path, float]] = [
+        (Path(cfg["lora_a"]), float(cfg.get("weight_a", 0.5))),
+        (Path(cfg["lora_b"]), float(cfg.get("weight_b", 0.5))),
+    ]
+    for extra in cfg.get("extra_loras") or []:
+        sources.append((Path(extra["path"]), float(extra.get("weight", 1.0))))
     output_path = Path(cfg["output_path"])
     precision = PRECISION_TO_ST_DTYPE.get(str(cfg.get("precision", "fp16")), "F16")
     save_metadata = bool(cfg.get("save_metadata", True))
     job_id = str(cfg.get("job_id", ""))
+    target_rank_cfg = cfg.get("target_rank")
+    target_rank_cfg = int(target_rank_cfg) if target_rank_cfg not in (None, "", 0) else None
+
+    warnings: list[str] = []
+
+    def warn(msg: str) -> None:
+        warnings.append(msg)
+        emit("log", message=f"WARNING: {msg}")
 
     t0 = time.monotonic()
-    with SafeTensorReader(lora_a_path) as ra, SafeTensorReader(lora_b_path) as rb:
-        groups_a = parse_lora_groups(ra.keys())
-        groups_b = parse_lora_groups(rb.keys())
-        all_prefixes = sorted(set(groups_a.keys()) | set(groups_b.keys()))
+    readers: list[SafeTensorReader] = []
+    try:
+        for p, _w in sources:
+            readers.append(SafeTensorReader(p))
+        groups = [parse_lora_groups(r.keys()) for r in readers]
+        all_prefixes = sorted(set().union(*[set(g.keys()) for g in groups]))
 
-        # Compute merged LoRA tensors (LoRA files are small, typically 10–250 MB)
+        # Keys that belong to no recognized LoRA module: keep them (from the first
+        # input that has them) and warn instead of silently dropping.
+        grouped_keys: set[str] = set()
+        for g in groups:
+            for parts in g.values():
+                grouped_keys.update(parts.values())
+
         out_tensors: dict[str, tuple[np.ndarray, str]] = {}
-        concat_count = 0
+        merged_count = 0
         single_count = 0
 
         for idx, prefix in enumerate(all_prefixes):
             check_cancelled()
-            pa = groups_a.get(prefix)
-            pb = groups_b.get(prefix)
+            contributors: list[tuple[int, dict[str, str], float]] = []
+            for si, g in enumerate(groups):
+                parts = g.get(prefix)
+                if parts:
+                    contributors.append((si, parts, sources[si][1]))
 
-            def _scaled_pair(reader: SafeTensorReader, parts: dict[str, str], w: float) -> tuple[np.ndarray, np.ndarray, int]:
-                dk = parts.get("lora_down.weight") or parts.get("lora_A.weight")
-                uk = parts.get("lora_up.weight") or parts.get("lora_B.weight")
-                down = reader.read_f32(dk)
-                up = reader.read_f32(uk)
-                rank = int(down.shape[0])
-                alpha_val = float(reader.read_f32(parts["alpha"]).reshape(-1)[0]) if "alpha" in parts else float(rank)
-                eff_scale = w * (alpha_val / max(1, rank))
-                return down * np.float32(eff_scale), up, rank
-
-            if pa and pb and (pa.get("lora_down.weight") or pa.get("lora_A.weight")) and (pb.get("lora_down.weight") or pb.get("lora_A.weight")):
-                da, ua, ra_rank = _scaled_pair(ra, pa, weight_a)
-                db, ub, rb_rank = _scaled_pair(rb, pb, weight_b)
-                if da.shape[1:] == db.shape[1:] and ua.shape[0] == ub.shape[0] and ua.shape[2:] == ub.shape[2:]:
-                    # Exact rank concatenation: reproduces w_a * ΔA + w_b * ΔB exactly!
-                    down_cat = np.concatenate([da, db], axis=0)
-                    up_cat = np.concatenate([ua, ub], axis=1)
-                    new_rank = ra_rank + rb_rank
-                    out_tensors[f"{prefix}.lora_down.weight"] = (down_cat, precision)
-                    out_tensors[f"{prefix}.lora_up.weight"] = (up_cat, precision)
-                    out_tensors[f"{prefix}.alpha"] = (np.array(float(new_rank), dtype=np.float32), "F32")
-                    concat_count += 1
-                else:
-                    # Fallback: keep A scaled if shapes differ
-                    out_tensors[f"{prefix}.lora_down.weight"] = (da, precision)
-                    out_tensors[f"{prefix}.lora_up.weight"] = (ua, precision)
-                    out_tensors[f"{prefix}.alpha"] = (np.array(float(ra_rank), dtype=np.float32), "F32")
+            if len(contributors) == 1:
+                si, parts, w = contributors[0]
+                try:
+                    out_tensors.update(_scale_single_module(readers[si], prefix, parts, w, precision))
                     single_count += 1
-            elif pa and (pa.get("lora_down.weight") or pa.get("lora_A.weight")):
-                da, ua, ra_rank = _scaled_pair(ra, pa, weight_a)
-                out_tensors[f"{prefix}.lora_down.weight"] = (da, precision)
-                out_tensors[f"{prefix}.lora_up.weight"] = (ua, precision)
-                out_tensors[f"{prefix}.alpha"] = (np.array(float(ra_rank), dtype=np.float32), "F32")
-                single_count += 1
-            elif pb and (pb.get("lora_down.weight") or pb.get("lora_A.weight")):
-                db, ub, rb_rank = _scaled_pair(rb, pb, weight_b)
-                out_tensors[f"{prefix}.lora_down.weight"] = (db, precision)
-                out_tensors[f"{prefix}.lora_up.weight"] = (ub, precision)
-                out_tensors[f"{prefix}.alpha"] = (np.array(float(rb_rank), dtype=np.float32), "F32")
-                single_count += 1
+                except Exception as exc:  # exotic / incomplete module
+                    warn(f"Module '{prefix}' in {sources[si][0].name} could not be merged ({exc}); tensors kept unscaled.")
+                    for slot, k in parts.items():
+                        out_tensors[k] = (readers[si].read_f32(k), "F32" if slot == "alpha" else precision)
+                    single_count += 1
+            else:
+                deltas: list[np.ndarray] = []
+                weights: list[float] = []
+                ranks: list[int] = []
+                doras: list[tuple[Optional[np.ndarray], float, str]] = []
+                ok = True
+                for si, parts, w in contributors:
+                    try:
+                        d, dora, rank, _kind = reconstruct_module_delta(readers[si], parts)
+                    except Exception as exc:
+                        warn(
+                            f"Module '{prefix}' in {sources[si][0].name} has an unsupported tensor set "
+                            f"{sorted(parts.keys())} ({exc}); skipped from the blend."
+                        )
+                        ok = False
+                        continue
+                    if deltas and d.shape != deltas[0].shape:
+                        warn(
+                            f"Module '{prefix}': incompatible delta shapes {tuple(d.shape)} in "
+                            f"{sources[si][0].name} vs {tuple(deltas[0].shape)}; skipped from the blend."
+                        )
+                        ok = False
+                        continue
+                    deltas.append(d)
+                    weights.append(float(w))
+                    ranks.append(int(rank))
+                    doras.append((dora, float(w), sources[si][0].name))
+
+                if not deltas:
+                    si, parts, _w = contributors[0]
+                    warn(f"Module '{prefix}' could not be reconstructed from any input; kept from {sources[si][0].name}.")
+                    for slot, k in parts.items():
+                        out_tensors[k] = (readers[si].read_f32(k), "F32" if slot == "alpha" else precision)
+                    single_count += 1
+                elif len(deltas) == 1:
+                    # Only one usable contributor after skipping incompatible ones
+                    down, up, new_rank = factorize_delta_svd(deltas[0] * np.float32(weights[0]), max(1, ranks[0]))
+                    out_tensors[f"{prefix}.lora_down.weight"] = (down, precision)
+                    out_tensors[f"{prefix}.lora_up.weight"] = (up, precision)
+                    out_tensors[f"{prefix}.alpha"] = (np.array(float(new_rank), dtype=np.float32), "F32")
+                    single_count += 1
+                else:
+                    blended = np.zeros_like(deltas[0], dtype=np.float32)
+                    for d, w in zip(deltas, weights):
+                        blended += np.float32(w) * d
+                    if target_rank_cfg is not None:
+                        target = target_rank_cfg
+                    else:
+                        target = max(1, sum(ranks))
+                    down, up, new_rank = factorize_delta_svd(blended, target)
+                    out_tensors[f"{prefix}.lora_down.weight"] = (down, precision)
+                    out_tensors[f"{prefix}.lora_up.weight"] = (up, precision)
+                    out_tensors[f"{prefix}.alpha"] = (np.array(float(new_rank), dtype=np.float32), "F32")
+                    merged_count += 1
+
+                # DoRA magnitude vectors
+                present = [(d, w, name) for d, w, name in doras if d is not None]
+                if present and deltas:
+                    if len(present) < len(doras):
+                        missing = [name for d, _w, name in doras if d is None]
+                        warn(
+                            f"Module '{prefix}': dora_scale present in only some inputs (missing in "
+                            f"{', '.join(missing)}); kept the available dora_scale."
+                        )
+                    shapes = {tuple(d.shape) for d, _w, _n in present}
+                    if len(shapes) == 1:
+                        wsum = sum(abs(w) for _d, w, _n in present)
+                        if wsum > 0:
+                            blended_dora = sum(abs(w) * d for d, w, _n in present) / np.float32(wsum)
+                        else:
+                            blended_dora = sum(d for d, _w, _n in present) / np.float32(len(present))
+                        out_tensors[f"{prefix}.dora_scale"] = (np.asarray(blended_dora, dtype=np.float32), precision)
+                    else:
+                        warn(
+                            f"Module '{prefix}': dora_scale shapes differ {sorted(shapes)}; "
+                            f"kept dora_scale from {present[0][2]}."
+                        )
+                        out_tensors[f"{prefix}.dora_scale"] = (present[0][0].astype(np.float32), precision)
 
             if (idx + 1) % 25 == 0 or idx + 1 == len(all_prefixes):
                 pct = int(10 + 75 * ((idx + 1) / max(1, len(all_prefixes))))
                 emit("progress", percent=pct, message=f"Merging LoRA modules ({idx + 1}/{len(all_prefixes)})…")
 
+        # Preserve unrecognized tensors rather than dropping them silently
+        seen_extra: set[str] = set()
+        for si, r in enumerate(readers):
+            for k in r.keys():
+                if k in grouped_keys or k in seen_extra or k in out_tensors:
+                    continue
+                seen_extra.add(k)
+                if r.info(k)["dtype"] in FLOAT_ST_DTYPES:
+                    out_tensors[k] = (r.read_f32(k), precision)
+                    warn(f"Unrecognized LoRA tensor '{k}' in {sources[si][0].name}; copied through unchanged.")
+
         plan = [(k, list(arr.shape), dt) for k, (arr, dt) in out_tensors.items()]
         metadata: dict[str, str] = {}
         if save_metadata:
             metadata["ss_network_module"] = "networks.lora"
-            metadata["plinth_merge_recipe"] = json.dumps({
+            recipe: dict[str, Any] = {
                 "tool": "Plinth LoRA Merge",
-                "lora_a": lora_a_path.name,
-                "weight_a": weight_a,
-                "lora_b": lora_b_path.name,
-                "weight_b": weight_b,
+                "lora_a": sources[0][0].name,
+                "weight_a": sources[0][1],
+                "lora_b": sources[1][0].name,
+                "weight_b": sources[1][1],
                 "precision": precision,
-            })
+            }
+            if len(sources) > 2:
+                recipe["extra_loras"] = [{"lora": p.name, "weight": w} for p, w in sources[2:]]
+            metadata["plinth_merge_recipe"] = json.dumps(recipe)
 
         with StreamSafetensorsWriter(output_path, plan, metadata=metadata if save_metadata else None, job_id=job_id) as writer:
             for k, (arr, dt) in out_tensors.items():
                 writer.write_raw(k, f32_to_raw(arr, dt))
             output_bytes = writer.finish()
+    finally:
+        for r in readers:
+            r.close()
 
     return {
         "output_path": str(output_path),
         "output_filename": output_path.name,
         "output_size_bytes": output_bytes,
-        "merged_modules": concat_count,
+        "merged_modules": merged_count,
         "single_side_modules": single_count,
         "total_tensors": len(plan),
+        "warnings": warnings,
         "elapsed_seconds": round(time.monotonic() - t0, 2),
     }
 
@@ -1222,7 +1515,7 @@ def run_lora_extract(cfg: dict[str, Any]) -> dict[str, Any]:
             slot = classify_sdxl_key(k)
             if slot == "VAE" or slot == "OTHER":
                 continue
-            if slot == "TE" and not include_te:
+            if slot in ("TE", "BASE") and not include_te:
                 continue
             ndim = len(rf.info(k)["shape"])
             if ndim not in (2, 4):

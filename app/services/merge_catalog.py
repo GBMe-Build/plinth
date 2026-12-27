@@ -226,8 +226,8 @@ MERGE_METHODS_BY_ID: dict[str, dict[str, Any]] = {m["id"]: m for m in MERGE_METH
 # ---------------------------------------------------------------------------
 
 SDXL_BLOCKS: list[dict[str, str]] = [
-    {"id": "BASE",  "label": "BASE",  "group": "composition", "description": "Time/label embeddings, input conv, and final output projection"},
-    {"id": "IN00",  "label": "IN00",  "group": "composition", "description": "Early encoder: high-res spatial layout & framing"},
+    {"id": "BASE",  "label": "BASE",  "group": "composition", "description": "Text encoders (CLIP-L / CLIP-G), matching SuperMerger / Neo Merger BASE. In 20 Blocks mode this slider sets the text-encoder blend; the Text Encoders slider applies in Easy and Global modes"},
+    {"id": "IN00",  "label": "IN00",  "group": "composition", "description": "Early encoder: high-res spatial layout & framing (includes time/label embeddings)"},
     {"id": "IN01",  "label": "IN01",  "group": "composition", "description": "Early encoder: broad edges & canvas proportions"},
     {"id": "IN02",  "label": "IN02",  "group": "composition", "description": "Early encoder: downsample transition & scene layout"},
     {"id": "IN03",  "label": "IN03",  "group": "anatomy",     "description": "Mid encoder: coarse subject structure"},
@@ -245,7 +245,7 @@ SDXL_BLOCKS: list[dict[str, str]] = [
     {"id": "OUT05", "label": "OUT05", "group": "style",       "description": "Mid decoder: fine surface texture & upsample"},
     {"id": "OUT06", "label": "OUT06", "group": "lighting",    "description": "Late decoder: lighting, shadows & tonal contrast"},
     {"id": "OUT07", "label": "OUT07", "group": "lighting",    "description": "Late decoder: color grading & skin micro-detail"},
-    {"id": "OUT08", "label": "OUT08", "group": "lighting",    "description": "Late decoder: final sharpness, grain & crisp finish"},
+    {"id": "OUT08", "label": "OUT08", "group": "lighting",    "description": "Late decoder: final sharpness, grain & crisp finish (includes the final output projection)"},
 ]
 
 SDXL_BLOCK_IDS: list[str] = [b["id"] for b in SDXL_BLOCKS]
@@ -329,24 +329,57 @@ def resolve_block_weights(
 # Key -> SDXL Block Classifier (Checkpoints & Kohya/PEFT LoRAs)
 # ---------------------------------------------------------------------------
 
-_CKPT_IN_RE = re.compile(r"(?:model\.diffusion_model\.|unet\.)?input_blocks\.(\d+)\.")
-_CKPT_OUT_RE = re.compile(r"(?:model\.diffusion_model\.|unet\.)?output_blocks\.(\d+)\.")
+_CKPT_IN_RE = re.compile(r"(?:model\.diffusion_model\.|unet\.)?input_blocks[._](\d+)[._]")
+_CKPT_OUT_RE = re.compile(r"(?:model\.diffusion_model\.|unet\.)?output_blocks[._](\d+)[._]")
 
 # Diffusers / Kohya SDXL UNet down_blocks (3 stages x 3 slots = 0..8) and up_blocks (3 stages x 3 slots = 0..8)
 _LORA_DOWN_RE = re.compile(r"down_blocks[._](\d+)[._](resnets|attentions|downsamplers)[._](\d+)")
 _LORA_UP_RE = re.compile(r"up_blocks[._](\d+)[._](resnets|attentions|upsamplers)[._](\d+)")
 
+# Text encoder keys: checkpoint (conditioner / cond_stage_model), Kohya (lora_te, lora_te1, lora_te2),
+# Diffusers / PEFT (text_encoder, text_encoder_2, base_model.model.text_encoder...).
+_TE_RE = re.compile(
+    r"(?:^|\.)(?:conditioner|cond_stage_model|text_encoder|text_encoder_2|text_model)\."
+    r"|(?:^|\.)lora_te\d?_"
+    r"|^lora_te"
+)
+# time_embed / label_emb, including Kohya underscore-flattened names and Diffusers aliases
+_TIME_LABEL_RE = re.compile(
+    r"(?:^|[._])(?:time_embed|label_emb|time_embedding|add_embedding)(?:[._]|$)"
+)
+# Final UNet output projection: "model.diffusion_model.out.N", "unet.out.N", "lora_unet_out_N_...",
+# Diffusers "conv_out" / "conv_norm_out". Checked after output_blocks so those never match.
+_FINAL_OUT_RE = re.compile(
+    r"(?:^|\.)(?:model\.)?(?:diffusion_model|unet)\.out\."
+    r"|(?:^|\.)lora_unet_out_\d"
+    r"|(?:^|[._])conv_(?:norm_)?out(?:[._]|$)"
+)
+_CONV_IN_RE = re.compile(r"(?:^|[._])conv_in(?:[._]|$)")
 
-def classify_sdxl_key(key: str) -> str:
-    """Classify a checkpoint or LoRA key into one of the 20 SDXL UNet blocks, 'TE', 'VAE', or 'OTHER'."""
-    # Text Encoders
+
+def _is_text_encoder_key(key: str) -> bool:
     if key.startswith((
-        "conditioner.embedders.",
+        "conditioner.",
         "cond_stage_model.",
         "lora_te",
         "text_encoder",
     )):
-        return "TE"
+        return True
+    return bool(_TE_RE.search(key))
+
+
+def classify_sdxl_key(key: str) -> str:
+    """Classify a checkpoint or LoRA key into one of the 20 SDXL blocks ('BASE', 'IN00'–'IN08',
+    'MID', 'OUT00'–'OUT08'), 'VAE', or 'OTHER'.
+
+    SuperMerger / Neo Merger SDXL block mapping (so imported recipes match 1:1):
+      - BASE            -> CLIP-L / CLIP-G text encoders
+      - time_embed / label_emb (and Diffusers time_embedding / add_embedding) -> IN00
+      - out.* (final output norm/conv, Diffusers conv_norm_out / conv_out)     -> OUT08
+    """
+    # Text Encoders -> BASE (SuperMerger / Neo Merger convention)
+    if _is_text_encoder_key(key):
+        return "BASE"
 
     # VAE
     if key.startswith(("first_stage_model.", "vae.")):
@@ -358,7 +391,7 @@ def classify_sdxl_key(key: str) -> str:
         idx = int(m.group(1))
         return f"IN{min(max(idx, 0), 8):02d}"
 
-    if "middle_block." in key or "mid_block" in key:
+    if "middle_block." in key or "middle_block_" in key or "mid_block" in key:
         return "MID"
 
     m = _CKPT_OUT_RE.search(key)
@@ -385,12 +418,23 @@ def classify_sdxl_key(key: str) -> str:
             slot = stage * 3 + sub
         return f"OUT{min(max(slot, 0), 8):02d}"
 
-    # UNet base keys (time_embed, label_emb, conv_in, conv_out, out.*)
+    # time_embed / label_emb -> IN00 (SuperMerger: "TIME"/"LABEL" -> IN00)
+    if _TIME_LABEL_RE.search(key):
+        return "IN00"
+
+    # UNet final output projection out.* -> OUT08 (SuperMerger: "OUT9" -> OUT08)
+    if _FINAL_OUT_RE.search(key):
+        return "OUT08"
+
+    # Diffusers conv_in lives in IN00 (checkpoint input_blocks.0.0)
+    if _CONV_IN_RE.search(key):
+        return "IN00"
+
+    # Other UNet keys outside the named blocks
     if key.startswith(("model.diffusion_model.", "unet.", "lora_unet_")):
-        return "BASE"
+        return "OTHER"
 
     return "OTHER"
-
 
 
 # ---------------------------------------------------------------------------
