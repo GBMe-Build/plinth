@@ -167,6 +167,17 @@ if ! PYTHONPATH="/workspace/plinth/native_extras" "$NATIVE_PY" -c "import compel
   tail -n 3 /tmp/plinth_compel_import.err 2>/dev/null || true
 fi
 
+# Pre-cache lightweight (~230 KB) OpenCV YuNet ONNX face detector for ADetailer-level Face Detailer
+YUNET_DIR="/workspace/models/face_detection"
+YUNET_FILE="$YUNET_DIR/face_detection_yunet_2023mar.onnx"
+if [ ! -s "$YUNET_FILE" ]; then
+  mkdir -p "$YUNET_DIR"
+  curl -fsSL --max-time 15 \
+    "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx" \
+    -o "$YUNET_FILE.tmp" && mv "$YUNET_FILE.tmp" "$YUNET_FILE" || \
+    rm -f "$YUNET_FILE.tmp"
+fi
+
 echo "[Plinth] Starting Plinth Native on port 8080..."
 export STUDIO_WORKSPACE_ROOT="/workspace"
 "$STUDIO_DIR/.venv/bin/uvicorn" app.main:app --host 0.0.0.0 --port 8080 > "$LOG_DIR/studio.log" 2>&1 &

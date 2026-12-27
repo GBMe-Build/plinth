@@ -32,10 +32,14 @@ NATIVE_SAMPLERS = [
 
 NATIVE_SCHEDULERS = [
     "Automatic",
+    "Normal",
     "Karras",
     "Exponential",
-    "Simple",
     "SGM Uniform",
+    "Polyexponential",
+    "Beta",
+    "AYS",
+    "Simple",
 ]
 
 
@@ -543,6 +547,10 @@ class NativeEngineManager:
         root = get_workspace_root()
         return [str(root / "models" / "ESRGAN"), str(root / "models" / "upscalers")]
 
+    def _embeddings_dirs(self) -> list[str]:
+        root = get_workspace_root()
+        return [str(root / "models" / "embeddings")]
+
     # ------------------------------------------------------------------
     # Public Engine Operations
     # ------------------------------------------------------------------
@@ -848,6 +856,7 @@ class NativeEngineManager:
                 "face_max_faces": int(payload.get("face_max_faces", 3)),
                 "torch_compile": bool(payload.get("torch_compile", False)),
                 "upscaler_dirs": self._upscaler_dirs(),
+                "embeddings_dirs": self._embeddings_dirs(),
             }
             resp = self._send_command("txt2img", req)
             result = resp.get("result") or {}
@@ -944,6 +953,7 @@ class NativeEngineManager:
                 "hr_cfg": float(payload.get("hr_cfg") or 0),
                 "torch_compile": bool(payload.get("torch_compile", False)),
                 "upscaler_dirs": self._upscaler_dirs(),
+                "embeddings_dirs": self._embeddings_dirs(),
             }
             resp = self._send_command("hires_fix", req)
             result = resp.get("result") or {}
@@ -1032,6 +1042,7 @@ class NativeEngineManager:
                 "output_format": payload.get("output_format") or "png",
                 "jpg_quality": int(payload.get("jpg_quality") or 95),
                 "upscaler_dirs": self._upscaler_dirs(),
+                "embeddings_dirs": self._embeddings_dirs(),
             }
             resp = self._send_command("upscale", req, progress_cb=progress_cb)
             result = resp.get("result") or {}

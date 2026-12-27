@@ -39,7 +39,9 @@ from PIL import Image, ImageFilter, ImageOps
 from app.services.native_prompt import (
     blend_face_crop_feathered,
     build_a1111_parameters,
+    build_token_chunks,
     checkpoint_autov2,
+    compute_aspect_preserving_crop_size,
     embed_png_parameters,
     extract_loras_and_clean_prompt,
     parse_weighted_prompt,
@@ -373,6 +375,323 @@ def _latent_to_preview_b64(latents: Any, arch: str = "sdxl") -> Optional[str]:
         return None
 
 
+# NVIDIA Align Your Steps (AYS) published SDXL 10-step noise schedule
+AYS_SDXL_SIGMAS: tuple[float, ...] = (
+    14.615,
+    6.315,
+    3.771,
+    2.181,
+    1.342,
+    0.862,
+    0.555,
+    0.380,
+    0.234,
+    0.113,
+    0.029,
+)
+
+_BETA_CDF_CACHE: dict[tuple[float, float], tuple[list[float], list[float]]] = {}
+
+
+def _beta_ppf(q: float, alpha: float = 0.6, beta: float = 0.6) -> float:
+    """Pure-Python inverse CDF (PPF) for Beta(alpha, beta) with zero scipy dependency.
+
+    Uses t = sin^2(theta) substitution on [0, pi/2] so alpha=0.6, beta=0.6 endpoints are
+    completely smooth and singularity-free.
+    """
+    qf = max(0.0, min(1.0, float(q)))
+    if qf <= 0.0:
+        return 0.0
+    if qf >= 1.0:
+        return 1.0
+
+    key = (round(float(alpha), 6), round(float(beta), 6))
+    cached = _BETA_CDF_CACHE.get(key)
+    if cached is None:
+        steps = 256
+        half_pi = math.pi * 0.5
+        a2 = 2.0 * float(alpha) - 1.0
+        b2 = 2.0 * float(beta) - 1.0
+        ts: list[float] = [0.0]
+        cdfs: list[float] = [0.0]
+
+        def _integrand(theta: float) -> float:
+            s = math.sin(theta)
+            c = math.cos(theta)
+            if s <= 0.0 or c <= 0.0:
+                return 0.0
+            return 2.0 * (s ** a2) * (c ** b2)
+
+        acc = 0.0
+        h = half_pi / steps
+        prev_val = _integrand(0.0)
+        for i in range(1, steps + 1):
+            th_mid = (i - 0.5) * h
+            th_end = i * h
+            mid_val = _integrand(th_mid)
+            end_val = _integrand(th_end)
+            acc += (h / 6.0) * (prev_val + 4.0 * mid_val + end_val)
+            ts.append(math.sin(th_end) ** 2)
+            cdfs.append(acc)
+            prev_val = end_val
+
+        total = cdfs[-1] if cdfs[-1] > 0.0 else 1.0
+        cdfs = [v / total for v in cdfs]
+        cdfs[-1] = 1.0
+        ts[-1] = 1.0
+        cached = (ts, cdfs)
+        _BETA_CDF_CACHE[key] = cached
+
+    ts, cdfs = cached
+    lo, hi = 0, len(cdfs) - 1
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if cdfs[mid] < qf:
+            lo = mid
+        else:
+            hi = mid
+    c0, c1 = cdfs[lo], cdfs[hi]
+    if c1 <= c0:
+        return ts[lo]
+    frac = (qf - c0) / (c1 - c0)
+    return ts[lo] + frac * (ts[hi] - ts[lo])
+
+
+def _default_sdxl_full_sigmas(num_train_timesteps: int = 1000, beta_start: float = 0.00085, beta_end: float = 0.012) -> list[float]:
+    """Compute ascending SDXL scaled-linear DDPM sigma table of length num_train_timesteps."""
+    n = max(2, int(num_train_timesteps))
+    bs = math.sqrt(float(beta_start))
+    be = math.sqrt(float(beta_end))
+    alpha_bar = 1.0
+    sigmas: list[float] = []
+    for i in range(n):
+        b = (bs + (be - bs) * (i / float(n - 1))) ** 2
+        alpha_bar *= max(1e-12, 1.0 - b)
+        sigmas.append(math.sqrt(max(1e-12, (1.0 - alpha_bar) / alpha_bar)))
+    return sigmas
+
+
+def _interp_sigma_table(full_sigmas: list[float], t_pos: float) -> float:
+    """Linearly interpolate ascending full_sigmas at continuous index t_pos in [0, len-1]."""
+    n = len(full_sigmas)
+    if n == 0:
+        return 0.0
+    p = max(0.0, min(float(n - 1), float(t_pos)))
+    lo = int(math.floor(p))
+    hi = min(n - 1, lo + 1)
+    frac = p - lo
+    return full_sigmas[lo] * (1.0 - frac) + full_sigmas[hi] * frac
+
+
+def compute_schedule_sigmas(
+    schedule_name: str,
+    num_steps: int,
+    full_sigmas: Optional[list[float]] = None,
+    *,
+    rho_karras: float = 7.0,
+    rho_poly: float = 2.0,
+    beta_alpha: float = 0.6,
+    beta_beta: float = 0.6,
+) -> list[float]:
+    """Compute descending sigma schedule of length num_steps + 1 (ending with 0.0).
+
+    Supports: Automatic, Normal, Karras, Exponential, SGM Uniform, Polyexponential, Beta, AYS, Simple.
+    """
+    n = max(1, int(num_steps))
+    table = list(full_sigmas) if full_sigmas else _default_sdxl_full_sigmas()
+    if len(table) < 2:
+        table = _default_sdxl_full_sigmas()
+    s_min = max(1e-6, float(table[0]))
+    s_max = max(s_min + 1e-6, float(table[-1]))
+    sch = (schedule_name or "Automatic").strip().lower()
+    t_max = float(len(table) - 1)
+
+    if n == 1:
+        return [s_max, 0.0]
+
+    if sch == "karras":
+        inv_rho = 1.0 / float(rho_karras)
+        min_inv = s_min ** inv_rho
+        max_inv = s_max ** inv_rho
+        vals = [(max_inv + (i / float(n - 1)) * (min_inv - max_inv)) ** float(rho_karras) for i in range(n)]
+        return vals + [0.0]
+
+    if sch == "exponential":
+        log_max = math.log(s_max)
+        log_min = math.log(s_min)
+        vals = [math.exp(log_max + (i / float(n - 1)) * (log_min - log_max)) for i in range(n)]
+        return vals + [0.0]
+
+    if sch == "polyexponential":
+        # k-diffusion get_sigmas_polyexponential with polynomial curvature rho_poly (default 2.0
+        # so Polyexponential is genuinely distinct from pure Exponential rho=1.0).
+        log_max = math.log(s_max)
+        log_min = math.log(s_min)
+        vals = []
+        for i in range(n):
+            ramp = (1.0 - (i / float(n - 1))) ** float(rho_poly)
+            vals.append(math.exp(ramp * (log_max - log_min) + log_min))
+        return vals + [0.0]
+
+    if sch == "beta":
+        # k-diffusion / Forge get_sigmas_beta(n, alpha=0.6, beta=0.6)
+        vals = []
+        for i in range(n):
+            q = 1.0 - (i / float(n))
+            ts = _beta_ppf(q, alpha=beta_alpha, beta=beta_beta)
+            vals.append(_interp_sigma_table(table, ts * t_max))
+        return vals + [0.0]
+
+    if sch == "ays":
+        # NVIDIA Align Your Steps (SDXL) log-linearly interpolated to arbitrary num_steps
+        log_ays = [math.log(max(1e-6, v)) for v in AYS_SDXL_SIGMAS]
+        m = len(log_ays) - 1
+        vals = []
+        for i in range(n):
+            pos = (i / float(n - 1)) * m
+            lo = int(math.floor(pos))
+            hi = min(m, lo + 1)
+            frac = pos - lo
+            vals.append(math.exp(log_ays[lo] * (1.0 - frac) + log_ays[hi] * frac))
+        return vals + [0.0]
+
+    if sch == "sgm uniform":
+        # Diffusers / Forge trailing spacing: t_i = (N - 1) - i * (N / n)
+        step = len(table) / float(n)
+        vals = [_interp_sigma_table(table, t_max - i * step) for i in range(n)]
+        return vals + [0.0]
+
+    if sch == "simple":
+        # ComfyUI / Forge simple_scheduler: integer stride over ascending sigma table
+        ss = len(table) / float(n)
+        vals = [table[max(0, min(len(table) - 1, int(len(table) - 1 - int(i * ss))))] for i in range(n)]
+        return vals + [0.0]
+
+    if sch == "normal":
+        # Explicit linspace from t=N-1 down to t=0
+        vals = [_interp_sigma_table(table, t_max * (1.0 - i / float(n - 1))) for i in range(n)]
+        return vals + [0.0]
+
+    # Automatic: leading timestep spacing (matches Diffusers/Forge default leading)
+    step = len(table) // n
+    if step < 1:
+        vals = [_interp_sigma_table(table, t_max * (1.0 - i / float(n - 1))) for i in range(n)]
+    else:
+        ts_leading = [min(len(table) - 1, i * step) for i in range(n)]
+        vals = [table[t] for t in reversed(ts_leading)]
+    return vals + [0.0]
+
+
+def _extract_scheduler_full_sigmas(scheduler: Any) -> list[float]:
+    """Read ascending full sigma table from a Diffusers scheduler's alphas_cumprod."""
+    acp = getattr(scheduler, "alphas_cumprod", None)
+    if acp is not None:
+        try:
+            vals = acp.detach().cpu().tolist() if hasattr(acp, "detach") else list(acp)
+            if len(vals) >= 2:
+                return [math.sqrt(max(1e-12, (1.0 - float(a)) / max(1e-12, float(a)))) for a in vals]
+        except Exception:
+            pass
+    cfg = getattr(scheduler, "config", {}) or {}
+    return _default_sdxl_full_sigmas(
+        num_train_timesteps=int(cfg.get("num_train_timesteps", 1000)),
+        beta_start=float(cfg.get("beta_start", 0.00085)),
+        beta_end=float(cfg.get("beta_end", 0.012)),
+    )
+
+
+def _attach_custom_sigma_schedule(scheduler: Any, schedule_name: str, sampler_label: str) -> Any:
+    """Wrap scheduler.set_timesteps so custom schedules (Polyexponential, Beta, AYS, Simple, etc.)
+    work uniformly across every Diffusers sampler without silently dropping flags."""
+    orig_set_timesteps = scheduler.set_timesteps
+
+    def _custom_set_timesteps(
+        num_inference_steps: Optional[int] = None,
+        device: Any = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        # Honor caller-provided explicit sigmas/timesteps untouched
+        if num_inference_steps is None or kwargs.get("sigmas") is not None or kwargs.get("timesteps") is not None:
+            return orig_set_timesteps(num_inference_steps, device=device, *args, **kwargs)
+
+        full_sigmas = _extract_scheduler_full_sigmas(scheduler)
+        custom_sigmas = compute_schedule_sigmas(schedule_name, int(num_inference_steps), full_sigmas)
+        active_sigmas = custom_sigmas[:-1]
+
+        # 1) Prefer Diffusers native set_timesteps(sigmas=...) when supported by the scheduler
+        try:
+            return orig_set_timesteps(num_inference_steps=None, device=device, sigmas=active_sigmas, **kwargs)
+        except Exception:
+            pass
+
+        # 2) Fallback: run base set_timesteps then inject exact sigmas + matching timesteps
+        res = orig_set_timesteps(num_inference_steps, device=device, *args, **kwargs)
+        try:
+            import torch
+
+            if hasattr(scheduler, "sigmas") and hasattr(scheduler, "_sigma_to_t"):
+                sig_t = torch.tensor(custom_sigmas, dtype=torch.float32, device=device)
+                scheduler.sigmas = sig_t
+                # Map each active sigma to its continuous timestep via ascending full_sigmas
+                mapped_t: list[float] = []
+                n_tbl = len(full_sigmas)
+                for s in active_sigmas:
+                    lo, hi = 0, n_tbl - 1
+                    while lo + 1 < hi:
+                        mid = (lo + hi) // 2
+                        if full_sigmas[mid] < s:
+                            lo = mid
+                        else:
+                            hi = mid
+                    s0, s1 = full_sigmas[lo], full_sigmas[hi]
+                    frac = 0.0 if s1 <= s0 else max(0.0, min(1.0, (s - s0) / (s1 - s0)))
+                    mapped_t.append(lo + frac)
+                scheduler.timesteps = torch.tensor(mapped_t, dtype=torch.float32, device=device)
+                if hasattr(scheduler, "_step_index"):
+                    scheduler._step_index = None
+                if hasattr(scheduler, "_begin_index"):
+                    scheduler._begin_index = None
+                return res
+
+            # Discrete-timestep schedulers (e.g. DDIMScheduler): map custom sigmas to nearest integer timesteps
+            if hasattr(scheduler, "timesteps"):
+                mapped_int: list[int] = []
+                n_tbl = len(full_sigmas)
+                for s in active_sigmas:
+                    best_i = min(range(n_tbl), key=lambda idx: abs(full_sigmas[idx] - s))
+                    mapped_int.append(best_i)
+                scheduler.timesteps = torch.tensor(mapped_int, dtype=torch.long, device=device)
+                print(
+                    f"[native_worker] warning: Sampler '{sampler_label}' uses discrete timesteps; "
+                    f"mapped '{schedule_name}' sigmas to nearest integer timesteps.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except Exception as exc:
+            print(
+                f"[native_worker] warning: Custom schedule '{schedule_name}' could not be applied to "
+                f"'{sampler_label}' ({exc}); using default timesteps.",
+                file=sys.stderr,
+                flush=True,
+            )
+        return res
+
+    scheduler.set_timesteps = _custom_set_timesteps
+    scheduler._plinth_schedule_name = schedule_name
+    return scheduler
+
+
+def _deterministic_face_sampler(sampler_name: str) -> str:
+    """Map ancestral/stochastic samplers to a deterministic counterpart for Face Detailer."""
+    s = (sampler_name or "Euler").strip().lower()
+    if s in ("euler a", "euler_a", "euler ancestral"):
+        return "Euler"
+    if s in ("dpm++ 2m sde", "dpmpp_2m_sde", "dpm++ sde", "dpmpp_sde"):
+        return "DPM++ 2M"
+    return sampler_name or "Euler"
+
+
 def _build_scheduler(pipe: Any, sampler_name: str, scheduler_name: str) -> Any:
     """Map A1111/Forge sampler + scheduler names to a configured diffusers scheduler with Forge parity."""
     from diffusers import (
@@ -388,25 +707,41 @@ def _build_scheduler(pipe: Any, sampler_name: str, scheduler_name: str) -> Any:
     for stale in (
         "use_karras_sigmas",
         "use_exponential_sigmas",
+        "use_beta_sigmas",
         "algorithm_type",
         "timestep_spacing",
         "solver_order",
     ):
         base_cfg.pop(stale, None)
 
-    s = (sampler_name or "Euler a").strip().lower()
-    sch = (scheduler_name or "Automatic").strip().lower()
+    raw_sampler = (sampler_name or "Euler a").strip()
+    raw_sched = (scheduler_name or "Automatic").strip()
+    s = raw_sampler.lower()
+    sch = raw_sched.lower()
 
-    # Default to "leading" timestep_spacing to match A1111 / Forge noise schedule crispness
+    # Default to "leading" timestep_spacing for Automatic (A1111 / Forge noise schedule crispness)
     extra: dict[str, Any] = {"timestep_spacing": "leading"}
-    if sch == "karras":
+    custom_schedule: Optional[str] = None
+
+    if sch == "automatic":
+        extra["timestep_spacing"] = "leading"
+    elif sch == "normal":
+        extra["timestep_spacing"] = "linspace"
+    elif sch == "sgm uniform":
+        extra["timestep_spacing"] = "trailing"
+    elif sch == "karras":
         extra["use_karras_sigmas"] = True
     elif sch == "exponential":
         extra["use_exponential_sigmas"] = True
-    elif sch == "sgm uniform":
-        extra["timestep_spacing"] = "leading"
-    elif sch == "simple":
-        extra["timestep_spacing"] = "linspace"
+    elif sch in ("polyexponential", "beta", "ays", "simple"):
+        custom_schedule = sch
+    else:
+        print(
+            f"[native_worker] warning: Unknown scheduler '{raw_sched}'; falling back to 'Automatic'.",
+            file=sys.stderr,
+            flush=True,
+        )
+        sch = "automatic"
 
     if s in ("euler a", "euler_a", "euler ancestral"):
         cls = EulerAncestralDiscreteScheduler
@@ -424,22 +759,53 @@ def _build_scheduler(pipe: Any, sampler_name: str, scheduler_name: str) -> Any:
         cls = DPMSolverSinglestepScheduler
     elif s == "ddim":
         cls = DDIMScheduler
-        extra.pop("use_karras_sigmas", None)
-        extra.pop("use_exponential_sigmas", None)
+        if sch in ("karras", "exponential"):
+            extra.pop("use_karras_sigmas", None)
+            extra.pop("use_exponential_sigmas", None)
+            custom_schedule = sch
+            print(
+                f"[native_worker] warning: DDIM does not support native '{raw_sched}' sigmas; "
+                f"mapping '{raw_sched}' schedule to nearest DDIM timesteps.",
+                file=sys.stderr,
+                flush=True,
+            )
     elif s == "unipc":
         cls = UniPCMultistepScheduler
     else:
+        print(
+            f"[native_worker] warning: Unknown sampler '{raw_sampler}'; falling back to 'Euler a'.",
+            file=sys.stderr,
+            flush=True,
+        )
         cls = EulerAncestralDiscreteScheduler
 
     try:
-        return cls.from_config(base_cfg, **extra)
-    except Exception:
-        # Older diffusers builds may not accept use_karras_sigmas on EulerAncestral; strip only sigma flags first
-        fallback_extra = {k: v for k, v in extra.items() if k not in ("use_karras_sigmas", "use_exponential_sigmas")}
+        sched = cls.from_config(base_cfg, **extra)
+    except Exception as exc:
+        # Older diffusers builds may not accept sigma flags on some schedulers; attach custom schedule instead of silently dropping
+        print(
+            f"[native_worker] warning: Sampler '{raw_sampler}' rejected scheduler kwargs {list(extra.keys())} ({exc}); "
+            f"retrying with clean config.",
+            file=sys.stderr,
+            flush=True,
+        )
+        fallback_extra = {
+            k: v
+            for k, v in extra.items()
+            if k not in ("use_karras_sigmas", "use_exponential_sigmas", "use_beta_sigmas")
+        }
         try:
-            return cls.from_config(base_cfg, **fallback_extra)
+            sched = cls.from_config(base_cfg, **fallback_extra)
         except Exception:
-            return cls.from_config(base_cfg)
+            sched = cls.from_config(base_cfg)
+        if sch in ("karras", "exponential") and custom_schedule is None:
+            custom_schedule = sch
+
+    if custom_schedule is not None:
+        sched = _attach_custom_sigma_schedule(sched, custom_schedule, raw_sampler)
+    else:
+        sched._plinth_schedule_name = sch
+    return sched
 
 def _strip_prefix(key: str, prefixes: tuple[str, ...]) -> str:
     for p in prefixes:
@@ -485,10 +851,105 @@ def _apply_text_encoder_override(pipe: Any, te_path: str, role: str, device: Any
     return True
 
 
-def _detect_faces_boxes(img: Image.Image, padding: int = 48, max_faces: int = 3) -> tuple[list[tuple[int, int, int, int]], str]:
-    """Detect face bounding boxes using OpenCV Haar cascade (if installed).
+YUNET_MODEL_FILENAME = "face_detection_yunet_2023mar.onnx"
+YUNET_MODEL_URL = (
+    "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/"
+    "face_detection_yunet_2023mar.onnx"
+)
 
-    Returns (boxes, status_note) where each box is (x1, y1, x2, y2) with padding applied.
+
+def _get_yunet_model_path() -> Optional[Path]:
+    """Locate (or lazily download) the lightweight ~230 KB OpenCV YuNet ONNX face detector."""
+    env_path = os.environ.get("PLINTH_YUNET_MODEL_PATH", "").strip()
+    if env_path:
+        p = Path(env_path)
+        return p if p.is_file() else None
+
+    ws_root = Path(os.environ.get("STUDIO_WORKSPACE_ROOT", "/workspace"))
+    model_path = ws_root / "models" / "face_detection" / YUNET_MODEL_FILENAME
+    if model_path.is_file() and model_path.stat().st_size > 10_000:
+        return model_path
+
+    if os.environ.get("PLINTH_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
+        return None
+
+    try:
+        import urllib.request
+
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = model_path.with_name(f"{model_path.name}.{os.getpid()}.tmp")
+        with urllib.request.urlopen(YUNET_MODEL_URL, timeout=10) as resp:
+            data = resp.read()
+        if len(data) > 10_000:
+            tmp.write_bytes(data)
+            tmp.replace(model_path)
+            return model_path
+        tmp.unlink(missing_ok=True)
+    except Exception as exc:
+        print(
+            f"[native_worker] YuNet face detector download unavailable ({exc}); falling back to Haar cascade.",
+            file=sys.stderr,
+            flush=True,
+        )
+    return None
+
+
+def _box_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    iw = max(0, ix2 - ix1)
+    ih = max(0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    area_a = max(1, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / float(area_a + area_b - inter)
+
+
+def _pad_face_box(
+    x: int,
+    y: int,
+    fw: int,
+    fh: int,
+    img_w: int,
+    img_h: int,
+    padding: int,
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    """Build (padded_crop_box, face_rect) keeping full padding when possible without squashing edge crops."""
+    fx1 = max(0, min(img_w - 1, int(round(x))))
+    fy1 = max(0, min(img_h - 1, int(round(y))))
+    fx2 = max(fx1 + 1, min(img_w, int(round(x + fw))))
+    fy2 = max(fy1 + 1, min(img_h, int(round(y + fh))))
+
+    cx = (fx1 + fx2) / 2.0
+    cy = (fy1 + fy2) / 2.0
+    pad = max(0, int(padding))
+    side = max(fx2 - fx1, fy2 - fy1) + pad * 2
+    x1 = int(round(cx - side / 2.0))
+    y1 = int(round(cy - side / 2.0))
+    x2 = int(round(cx + side / 2.0))
+    y2 = int(round(cy + side / 2.0))
+
+    # Clamp to image bounds; downstream compute_aspect_preserving_crop_size handles non-square edge crops cleanly
+    x1 = max(0, x1)
+    y1 = max(0, y1)
+    x2 = min(img_w, x2)
+    y2 = min(img_h, y2)
+    return (x1, y1, x2, y2), (fx1, fy1, fx2, fy2)
+
+
+def _detect_faces_detailed(
+    img: Image.Image,
+    padding: int = 48,
+    max_faces: int = 3,
+) -> tuple[list[tuple[tuple[int, int, int, int], tuple[int, int, int, int]]], str]:
+    """Detect faces with OpenCV YuNet (FaceDetectorYN) for frontal/profile/tilted faces,
+    gracefully falling back to OpenCV Haar (frontal + profile cascades).
+
+    Returns ([(crop_box, face_rect), ...], status_note).
     """
     try:
         import cv2
@@ -496,33 +957,85 @@ def _detect_faces_boxes(img: Image.Image, padding: int = 48, max_faces: int = 3)
     except ImportError:
         return [], "Face Detailer skipped: opencv-python not installed in worker environment."
 
-    cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
-    if not os.path.isfile(cascade_path):
-        return [], "Face Detailer skipped: Haar face cascade file not found."
+    rgb = np.array(img.convert("RGB"))
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    raw_faces: list[tuple[int, int, int, int, float]] = []
+    detector_used = ""
 
-    detector = cv2.CascadeClassifier(cascade_path)
-    arr = np.array(img.convert("RGB"))
-    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
-    min_dim = max(32, min(img.width, img.height) // 16)
-    faces = detector.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(min_dim, min_dim))
-    if len(faces) == 0:
-        return [], "Face Detailer: no faces detected."
+    # 1) Primary: OpenCV YuNet (handles profiles, tilted faces, small faces reliably)
+    if hasattr(cv2, "FaceDetectorYN"):
+        yunet_path = _get_yunet_model_path()
+        if yunet_path is not None:
+            try:
+                det = cv2.FaceDetectorYN.create(
+                    str(yunet_path),
+                    "",
+                    (img.width, img.height),
+                    score_threshold=0.6,
+                    nms_threshold=0.3,
+                    top_k=5000,
+                )
+                _, dets = det.detect(bgr)
+                detector_used = "YuNet"
+                if dets is not None and len(dets) > 0:
+                    for row in dets:
+                        rx, ry, rw, rh = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+                        score = float(row[-1]) if len(row) > 4 else 1.0
+                        if rw >= 24 and rh >= 24:
+                            raw_faces.append((int(round(rx)), int(round(ry)), int(round(rw)), int(round(rh)), score))
+            except Exception as exc:
+                print(
+                    f"[native_worker] YuNet detection error ({exc}); falling back to Haar cascade.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                detector_used = ""
+
+    # 2) Graceful fallback: OpenCV Haar frontal + profile cascades with IoU NMS
+    if not detector_used:
+        detector_used = "Haar"
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        min_dim = max(32, min(img.width, img.height) // 16)
+        cascades_dir = getattr(getattr(cv2, "data", None), "haarcascades", "")
+        frontal_path = os.path.join(cascades_dir, "haarcascade_frontalface_default.xml") if cascades_dir else ""
+        profile_path = os.path.join(cascades_dir, "haarcascade_profileface.xml") if cascades_dir else ""
+        if not frontal_path or not os.path.isfile(frontal_path):
+            return [], "Face Detailer skipped: face detector model/cascade not found."
+
+        frontal = cv2.CascadeClassifier(frontal_path)
+        f_boxes = frontal.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(min_dim, min_dim))
+        for (x, y, w, h) in f_boxes:
+            raw_faces.append((int(x), int(y), int(w), int(h), 1.0))
+
+        if profile_path and os.path.isfile(profile_path):
+            prof = cv2.CascadeClassifier(profile_path)
+            p_boxes = prof.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(min_dim, min_dim))
+            for (x, y, w, h) in p_boxes:
+                cand = (int(x), int(y), int(x + w), int(y + h))
+                if all(_box_iou(cand, (fx, fy, fx + fw, fy + fh)) < 0.35 for fx, fy, fw, fh, _ in raw_faces):
+                    raw_faces.append((int(x), int(y), int(w), int(h), 0.85))
+
+    if not raw_faces:
+        return [], f"Face Detailer: no faces detected ({detector_used})."
 
     # Sort largest faces first
-    sorted_faces = sorted(faces, key=lambda f: int(f[2]) * int(f[3]), reverse=True)[: max(1, int(max_faces))]
-    boxes: list[tuple[int, int, int, int]] = []
-    pad = max(0, int(padding))
-    for (x, y, w, h) in sorted_faces:
-        cx = x + w / 2.0
-        cy = y + h / 2.0
-        side = max(w, h) + pad * 2
-        x1 = max(0, int(round(cx - side / 2.0)))
-        y1 = max(0, int(round(cy - side / 2.0)))
-        x2 = min(img.width, int(round(cx + side / 2.0)))
-        y2 = min(img.height, int(round(cy + side / 2.0)))
-        if x2 - x1 >= 32 and y2 - y1 >= 32:
-            boxes.append((x1, y1, x2, y2))
-    return boxes, f"Face Detailer refined {len(boxes)} face(s)."
+    sorted_faces = sorted(raw_faces, key=lambda f: int(f[2]) * int(f[3]), reverse=True)[: max(1, int(max_faces))]
+    entries: list[tuple[tuple[int, int, int, int], tuple[int, int, int, int]]] = []
+    for (x, y, fw, fh, _score) in sorted_faces:
+        crop_box, face_rect = _pad_face_box(x, y, fw, fh, img.width, img.height, padding)
+        if crop_box[2] - crop_box[0] >= 32 and crop_box[3] - crop_box[1] >= 32:
+            entries.append((crop_box, face_rect))
+
+    return entries, f"Face Detailer refined {len(entries)} face(s) ({detector_used})."
+
+
+def _detect_faces_boxes(img: Image.Image, padding: int = 48, max_faces: int = 3) -> tuple[list[tuple[int, int, int, int]], str]:
+    """Detect face bounding boxes (YuNet primary, Haar fallback).
+
+    Returns (boxes, status_note) where each box is (x1, y1, x2, y2) with padding applied.
+    """
+    entries, note = _detect_faces_detailed(img, padding=padding, max_faces=max_faces)
+    return [crop_box for crop_box, _ in entries], note
 
 
 def compute_tile_grid(
@@ -1375,6 +1888,7 @@ class NativeWorker:
         # Sticky for the life of this process: torch.compile leaves Inductor/Triton/CUDA state that
         # in-process teardown cannot fully release, so the engine recycles the process instead.
         self.compile_used_ever: bool = False
+        self.loaded_embeddings: dict[str, str] = {}  # trigger.lower() -> file stamp
         self.compel_cache_key: Optional[str] = None
         self.compel_instance: Any = None
 
@@ -1623,6 +2137,7 @@ class NativeWorker:
         self.loaded_lora_stamps = {}
         self.active_lora_signature = ""
 
+        self.loaded_embeddings = {}
         # Break compel references BEFORE moving/tearing down the pipeline
         self.compel_instance = None
         self.compel_cache_key = ""
@@ -1803,6 +2318,7 @@ class NativeWorker:
             self.loaded_loras = {}
             self.loaded_lora_stamps = {}
             self.active_lora_signature = ""
+            self.loaded_embeddings = {}
             self.compel_cache_key = ""
             self.compel_instance = None
             del pipe, img2img_pipe
@@ -1822,7 +2338,8 @@ class NativeWorker:
         keep_compiled: when False, a compiled UNet is restored to eager and NOT recompiled afterwards
         (the request turned torch.compile off). None keeps the previous compiled/eager state.
         """
-        resolved: list[tuple[str, str, float, str]] = []
+        # Each tuple: (adapter_name, resolved_path, unet_weight, te_weight, file_stamp)
+        resolved: list[tuple[str, str, float, float, str]] = []
         self.lora_warnings = []
         for idx, item in enumerate(loras or []):
             fpath = str(item.get("path") or "").strip()
@@ -1845,12 +2362,14 @@ class NativeWorker:
                 })
                 continue
             adapter_name = f"lora_{idx}_{Path(fpath).stem[:24]}".replace(".", "_").replace("-", "_")
-            weight = float(item.get("weight", 1.0))
+            unet_weight = float(item.get("weight", 1.0))
+            te_raw = item.get("te_weight")
+            te_weight = float(te_raw) if te_raw is not None else unet_weight
             resolved_path = str(Path(fpath).resolve())
             # Include mtime + size so a LoRA file re-written in place (e.g. re-trained epoch
             # with the same filename) changes the signature and is reloaded instead of
             # keeping the stale adapter weights.
-            resolved.append((adapter_name, resolved_path, weight, _lora_file_stamp(resolved_path)))
+            resolved.append((adapter_name, resolved_path, unet_weight, te_weight, _lora_file_stamp(resolved_path)))
 
         sig = json.dumps(resolved)
         if sig == self.active_lora_signature:
@@ -1889,11 +2408,11 @@ class NativeWorker:
             return
 
         # Check if same files are already loaded and only weights changed (instant set_adapters!)
-        desired_paths = {a: p for a, p, _, _ in resolved}
-        desired_stamps = {a: st for a, _, _, st in resolved}
+        desired_paths = {a: p for a, p, _, _, _ in resolved}
+        desired_stamps = {a: st for a, _, _, _, st in resolved}
         if desired_paths != self.loaded_loras or desired_stamps != self.loaded_lora_stamps:
             _clear_active_loras()
-            for adapter_name, fpath, _, stamp in resolved:
+            for adapter_name, fpath, _, _, stamp in resolved:
                 self.pipe.load_lora_weights(
                     str(Path(fpath).parent),
                     weight_name=Path(fpath).name,
@@ -1903,108 +2422,443 @@ class NativeWorker:
                 self.loaded_lora_stamps[adapter_name] = stamp
             self._release_cuda_memory(full=False)
 
-        names = [a for a, _, _, _ in resolved]
-        weights = [w for _, _, w, _ in resolved]
-        self.pipe.set_adapters(names, adapter_weights=weights)
+        names = [a for a, _, _, _, _ in resolved]
+        unet_weights = [uw for _, _, uw, _, _ in resolved]
+        te_weights = [tw for _, _, _, tw, _ in resolved]
+        has_split = any(abs(uw - tw) > 1e-6 for uw, tw in zip(unet_weights, te_weights))
+        te_components = [c for c in ("text_encoder", "text_encoder_2") if getattr(self.pipe, c, None) is not None]
 
-        # Fuse active LoRA weights directly into UNet/TE weights to eliminate per-step PEFT overhead
-        if hasattr(self.pipe, "fuse_lora"):
+        def _apply_component_te_weights() -> None:
+            set_w_fn = None
             try:
-                self.pipe.fuse_lora()
-                self.loras_fused = True
-            except Exception as exc:
-                self.loras_fused = False
-                print(
-                    f"[native_worker] LoRA fuse_lora unavailable (falling back to unfused adapters): {exc}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                from diffusers.utils import set_weights_and_activate_adapters as set_w_fn  # type: ignore
+            except Exception:
+                set_w_fn = None
+            for comp_name in te_components:
+                comp = getattr(self.pipe, comp_name, None)
+                if comp is None:
+                    continue
+                if hasattr(comp, "set_adapters"):
+                    try:
+                        comp.set_adapters(names, te_weights)
+                        continue
+                    except Exception:
+                        pass
+                if set_w_fn is not None:
+                    try:
+                        set_w_fn(comp, names, te_weights)
+                    except Exception:
+                        pass
+
+        if not has_split:
+            self.pipe.set_adapters(names, adapter_weights=unet_weights)
+            if hasattr(self.pipe, "fuse_lora"):
+                try:
+                    self.pipe.fuse_lora()
+                    self.loras_fused = True
+                except Exception as exc:
+                    self.loras_fused = False
+                    print(
+                        f"[native_worker] LoRA fuse_lora unavailable (falling back to unfused adapters): {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        else:
+            # Split UNet / Text Encoder weights (<lora:name:unet_w:te_w>)
+            fused_split = False
+            if hasattr(self.pipe, "fuse_lora"):
+                try:
+                    self.pipe.set_adapters(names, adapter_weights=unet_weights)
+                    self.pipe.fuse_lora(components=["unet"])
+                    if te_components:
+                        self.pipe.set_adapters(names, adapter_weights=te_weights)
+                        self.pipe.fuse_lora(components=te_components)
+                    self.loras_fused = True
+                    fused_split = True
+                except TypeError:
+                    # Fallback if fuse_lora does not accept components=...
+                    self._unfuse_loras_if_needed()
+                except Exception as exc:
+                    self._unfuse_loras_if_needed()
+                    print(
+                        f"[native_worker] Split LoRA fuse_lora fallback ({exc}); applying per-component adapters.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+            if not fused_split:
+                self.pipe.set_adapters(names, adapter_weights=unet_weights)
+                _apply_component_te_weights()
+                if hasattr(self.pipe, "fuse_lora"):
+                    try:
+                        self.pipe.fuse_lora()
+                        self.loras_fused = True
+                    except Exception as exc:
+                        self.loras_fused = False
+                        print(
+                            f"[native_worker] LoRA fuse_lora unavailable (using unfused split adapters): {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
 
         self.active_lora_signature = sig
         if recompile_after:
             self._sync_torch_compile(True)
-        for _adapter_name, fpath, weight, _stamp in resolved:
+        for _adapter_name, fpath, unet_w, te_w, _stamp in resolved:
+            w_desc = f"unet={unet_w}, te={te_w}" if abs(unet_w - te_w) > 1e-6 else f"weight={unet_w}"
             print(
-                f"[native_worker] Loaded LoRA: {Path(fpath).stem} (weight={weight}) from {fpath}",
+                f"[native_worker] Loaded LoRA: {Path(fpath).stem} ({w_desc}) from {fpath}",
                 file=sys.stderr,
                 flush=True,
             )
 
-    def _encode_prompts(self, prompt: str, negative_prompt: str, clip_skip: int) -> dict[str, Any]:
-        """Use Compel when installed for exact prompt weighting; fall back cleanly to built-in weighting."""
-        try:
-            from compel import Compel, ReturnedEmbeddingsType
+    def _resolve_embeddings_dirs(self, embeddings_dirs: Optional[list[Any]] = None) -> list[Path]:
+        if embeddings_dirs:
+            return [Path(str(d)) for d in embeddings_dirs if d]
+        ws_root = Path(os.environ.get("STUDIO_WORKSPACE_ROOT", "/workspace"))
+        return [ws_root / "models" / "embeddings"]
 
-            cache_key = f"{self.arch}:{clip_skip}:{self.loaded_checkpoint}"
-            if self.compel_cache_key != cache_key or self.compel_instance is None:
-                if self.arch == "sdxl":
-                    self.compel_instance = Compel(
-                        tokenizer=[self.pipe.tokenizer, self.pipe.tokenizer_2],
-                        text_encoder=[self.pipe.text_encoder, self.pipe.text_encoder_2],
-                        returned_embeddings_type=ReturnedEmbeddingsType.PENULTIMATE_HIDDEN_STATES_NON_NORMALIZED,
-                        requires_pooled=[False, True],
-                        truncate_long_prompts=False,
-                    )
-                else:
-                    self.compel_instance = Compel(
-                        tokenizer=self.pipe.tokenizer,
-                        text_encoder=self.pipe.text_encoder,
-                        truncate_long_prompts=False,
-                    )
-                self.compel_cache_key = cache_key
+    def _load_textual_inversion_embeddings(
+        self,
+        prompt: str,
+        negative_prompt: str,
+        embeddings_dirs: Optional[list[Any]] = None,
+    ) -> tuple[str, str]:
+        """Load matching Textual-Inversion embeddings (.safetensors/.pt/.bin) from Plinth's embeddings folder.
 
-            import torch
+        Safe no-op when no embeddings exist or none match the prompt/negative prompt.
+        """
+        if self.pipe is None or not hasattr(self.pipe, "load_textual_inversion"):
+            return prompt, negative_prompt
+        combined = f"{prompt or ''} {negative_prompt or ''}"
+        if not combined.strip():
+            return prompt, negative_prompt
 
-            pos_c = to_compel_prompt(prompt)
-            neg_c = to_compel_prompt(negative_prompt) if negative_prompt else ""
-            with torch.inference_mode():
-                if self.arch == "sdxl":
-                    pos_embeds, pos_pooled = self.compel_instance(pos_c)
-                    neg_embeds, neg_pooled = self.compel_instance(neg_c)
-                    pos_embeds, neg_embeds = self.compel_instance.pad_conditioning_tensors_to_same_length(
-                        [pos_embeds, neg_embeds]
-                    )
-                    return {
-                        "prompt_embeds": pos_embeds.detach(),
-                        "pooled_prompt_embeds": pos_pooled.detach(),
-                        "negative_prompt_embeds": neg_embeds.detach(),
-                        "negative_pooled_prompt_embeds": neg_pooled.detach(),
-                    }
-                else:
-                    pos_embeds = self.compel_instance(pos_c)
-                    neg_embeds = self.compel_instance(neg_c)
-                    pos_embeds, neg_embeds = self.compel_instance.pad_conditioning_tensors_to_same_length(
-                        [pos_embeds, neg_embeds]
-                    )
-                    return {
-                        "prompt_embeds": pos_embeds.detach(),
-                        "negative_prompt_embeds": neg_embeds.detach(),
-                    }
-        except Exception as exc:
-            # Built-in fallback: strip weight syntax cleanly into chunked prompt string + pass clip_skip
-            print(
-                f"[native_worker] Compel unavailable/failed ({exc}); using Diffusers prompt encoder.",
-                file=sys.stderr,
-            )
-            chunks = parse_weighted_prompt(prompt)
-            flat_pos = ", ".join("".join(t for t, _ in c).strip() for c in chunks if c)
-            neg_chunks = parse_weighted_prompt(negative_prompt) if negative_prompt else []
-            flat_neg = ", ".join("".join(t for t, _ in c).strip() for c in neg_chunks if c)
-            out: dict[str, Any] = {"prompt": flat_pos, "negative_prompt": flat_neg}
-            # Map A1111/Forge-style CLIP Skip to Diffusers' clip_skip argument.
-            # SDXL: Diffusers already uses hidden_states[-2] (A1111 CLIP Skip 2) when clip_skip is None,
-            #       and indexes hidden_states[-(clip_skip + 2)] otherwise -> pass clip_skip - 2 only above 2.
-            # SD1.5: Diffusers indexes hidden_states[-(clip_skip + 1)] -> pass clip_skip - 1 above 1.
+        dirs = self._resolve_embeddings_dirs(embeddings_dirs)
+        candidates: list[Path] = []
+        for d in dirs:
+            if d.is_dir():
+                for f in sorted(d.iterdir()):
+                    if f.is_file() and f.suffix.lower() in (".safetensors", ".pt", ".bin"):
+                        candidates.append(f)
+        if not candidates:
+            return prompt, negative_prompt
+
+        pos_out = str(prompt or "")
+        neg_out = str(negative_prompt or "")
+
+        for fpath in candidates:
+            trigger = fpath.stem
+            if not trigger:
+                continue
+            pat = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(trigger) + r"(?![A-Za-z0-9_])", re.IGNORECASE)
+            if not pat.search(combined):
+                continue
+
+            # Normalize case in prompts to the canonical trigger token registered on the tokenizer
+            pos_out = pat.sub(trigger, pos_out)
+            neg_out = pat.sub(trigger, neg_out)
+
+            key = trigger.lower()
+            stamp = _lora_file_stamp(str(fpath))
+            if self.loaded_embeddings.get(key) == stamp:
+                continue
+
             try:
-                cs = int(clip_skip) if clip_skip else 0
-            except (TypeError, ValueError):
-                cs = 0
-            if self.arch == "sdxl":
-                if cs > 2:
-                    out["clip_skip"] = cs - 2
-            elif cs > 1:
-                out["clip_skip"] = cs - 1
-            return out
+                import torch
+
+                state: Any = None
+                if fpath.suffix.lower() == ".safetensors":
+                    from safetensors.torch import load_file as _st_load_file
+
+                    state = _st_load_file(str(fpath), device="cpu")
+                else:
+                    try:
+                        state = torch.load(str(fpath), map_location="cpu", weights_only=True)
+                    except TypeError:
+                        state = torch.load(str(fpath), map_location="cpu")
+
+                if isinstance(state, dict) and "clip_l" in state and "clip_g" in state and self.arch == "sdxl":
+                    self.pipe.load_textual_inversion(
+                        state["clip_l"],
+                        token=trigger,
+                        text_encoder=self.pipe.text_encoder,
+                        tokenizer=self.pipe.tokenizer,
+                    )
+                    self.pipe.load_textual_inversion(
+                        state["clip_g"],
+                        token=trigger,
+                        text_encoder=self.pipe.text_encoder_2,
+                        tokenizer=self.pipe.tokenizer_2,
+                    )
+                else:
+                    # Extract single-encoder embedding tensor if wrapped in A1111 dict
+                    emb_tensor: Any = None
+                    if isinstance(state, dict):
+                        if isinstance(state.get("string_to_param"), dict):
+                            vals = list(state["string_to_param"].values())
+                            if vals:
+                                emb_tensor = vals[0]
+                        elif "emb_params" in state:
+                            emb_tensor = state["emb_params"]
+                        elif len(state) == 1:
+                            emb_tensor = next(iter(state.values()))
+                    elif hasattr(state, "shape"):
+                        emb_tensor = state
+
+                    if emb_tensor is not None and hasattr(emb_tensor, "shape") and self.arch == "sdxl":
+                        dim = int(emb_tensor.shape[-1])
+                        te1_dim = getattr(getattr(self.pipe.text_encoder, "config", None), "hidden_size", 768)
+                        te2_dim = getattr(getattr(self.pipe.text_encoder_2, "config", None), "hidden_size", 1280)
+                        if dim == te2_dim and getattr(self.pipe, "text_encoder_2", None) is not None:
+                            self.pipe.load_textual_inversion(
+                                emb_tensor,
+                                token=trigger,
+                                text_encoder=self.pipe.text_encoder_2,
+                                tokenizer=self.pipe.tokenizer_2,
+                            )
+                        elif dim == te1_dim:
+                            self.pipe.load_textual_inversion(
+                                emb_tensor,
+                                token=trigger,
+                                text_encoder=self.pipe.text_encoder,
+                                tokenizer=self.pipe.tokenizer,
+                            )
+                        else:
+                            print(
+                                f"[native_worker] warning: Embedding '{trigger}' dim {dim} does not match SDXL "
+                                f"CLIP-L ({te1_dim}) or CLIP-G ({te2_dim}); skipping.",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            continue
+                    else:
+                        self.pipe.load_textual_inversion(
+                            emb_tensor if emb_tensor is not None else str(fpath),
+                            token=trigger,
+                            text_encoder=self.pipe.text_encoder,
+                            tokenizer=self.pipe.tokenizer,
+                        )
+
+                self.loaded_embeddings[key] = stamp
+                print(
+                    f"[native_worker] Loaded Textual-Inversion embedding '{trigger}' from {fpath}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except Exception as exc:
+                print(
+                    f"[native_worker] warning: Failed to load embedding '{trigger}' ({exc}); continuing without it.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        return pos_out, neg_out
+
+    @staticmethod
+    def _tokenize_span(tokenizer: Any, text: str) -> list[int]:
+        if hasattr(tokenizer, "encode"):
+            try:
+                return list(tokenizer.encode(text, add_special_tokens=False))
+            except TypeError:
+                pass
+        out = tokenizer(text, add_special_tokens=False)
+        ids = out["input_ids"] if isinstance(out, dict) else getattr(out, "input_ids", [])
+        if ids and isinstance(ids[0], list):
+            return list(ids[0])
+        return list(ids)
+
+    @staticmethod
+    def _encode_clip_chunks(
+        chunks: list[tuple[list[int], list[float], bool]],
+        text_encoder: Any,
+        *,
+        arch: str,
+        clip_skip: int,
+        return_pooled: bool = False,
+    ) -> tuple[Any, Any]:
+        """Encode 77-token chunks with real clip_skip and A1111/Forge mean-preserving token scaling."""
+        import torch
+
+        device = getattr(text_encoder, "device", None)
+        if device is None:
+            try:
+                device = next(text_encoder.parameters()).device
+            except Exception:
+                device = "cpu"
+
+        cs = max(1, int(clip_skip or 1))
+        chunk_hidden: list[Any] = []
+        pooled_list: list[tuple[Any, float, bool]] = []
+
+        for ids, weights, has_content in chunks:
+            input_ids = torch.tensor([ids], dtype=torch.long, device=device)
+            enc_out = text_encoder(input_ids, output_hidden_states=True)
+            hidden_states = getattr(enc_out, "hidden_states", None)
+
+            if hidden_states is not None and len(hidden_states) > 0:
+                if arch == "sdxl":
+                    # SDXL standard: clip_skip=1 -> -2 (penultimate), 2 -> -3, 3 -> -4, 4 -> -5
+                    idx = max(-len(hidden_states), -(cs + 1))
+                    z = hidden_states[idx]
+                else:
+                    # SD 1.5 standard: clip_skip=1 -> -1, 2 -> -2, 3 -> -3, 4 -> -4 (+ final_layer_norm)
+                    idx = max(-len(hidden_states), -cs)
+                    z = hidden_states[idx]
+                    final_ln = getattr(getattr(text_encoder, "text_model", None), "final_layer_norm", None)
+                    if callable(final_ln):
+                        z = final_ln(z)
+            else:
+                z = getattr(enc_out, "last_hidden_state", enc_out[0])
+
+            # A1111/Forge mean-preserving per-token emphasis scaling (computed in fp32 for stability)
+            if any(abs(w - 1.0) > 1e-6 for w in weights):
+                z_f = z.float()
+                orig_mean = z_f.mean()
+                w_t = torch.tensor(weights, dtype=torch.float32, device=z.device).view(1, -1, 1)
+                z_w = z_f * w_t
+                new_mean = z_w.mean()
+                if abs(float(new_mean)) > 1e-7:
+                    z_w = z_w * (orig_mean / new_mean)
+                z = z_w.to(dtype=z.dtype)
+
+            chunk_hidden.append(z)
+
+            if return_pooled:
+                p = getattr(enc_out, "text_embeds", None)
+                if p is None:
+                    p = getattr(enc_out, "pooler_output", None)
+                if p is None and isinstance(enc_out, (tuple, list)) and len(enc_out) > 0:
+                    p = enc_out[0]
+                # Compute chunk's mean content weight for multi-chunk pooled weighting
+                content_w = [w for w in weights[1:-1] if abs(w - 1.0) > 1e-6]
+                chunk_w = (sum(content_w) / len(content_w)) if content_w else 1.0
+                pooled_list.append((p, max(0.05, float(chunk_w)), has_content))
+
+        concat_hidden = torch.cat(chunk_hidden, dim=1).detach()
+
+        pooled_out: Any = None
+        if return_pooled and pooled_list:
+            active = [(p, cw) for p, cw, hc in pooled_list if hc and p is not None]
+            if not active:
+                pooled_out = pooled_list[0][0].detach() if pooled_list[0][0] is not None else None
+            elif len(active) == 1:
+                pooled_out = active[0][0].detach()
+            else:
+                total_w = sum(cw for _, cw in active)
+                acc = active[0][0].float() * (active[0][1] / total_w)
+                for p, cw in active[1:]:
+                    acc = acc + p.float() * (cw / total_w)
+                pooled_out = acc.to(dtype=active[0][0].dtype).detach()
+
+        return concat_hidden, pooled_out
+
+    def _encode_prompts(
+        self,
+        prompt: str,
+        negative_prompt: str,
+        clip_skip: int,
+        *,
+        embeddings_dirs: Optional[list[Any]] = None,
+    ) -> dict[str, Any]:
+        r"""Native A1111/Forge-compatible 75-token chunked SDXL & SD 1.5 prompt encoder.
+
+        Supports:
+          - (word:1.3), ((word)), [word], nested emphasis, escaped \(cat\) with mean-preserving scaling
+          - Real 75-token BREAK chunk boundaries (never flattened to ", ")
+          - Real clip_skip layer selection on CLIP-L & CLIP-G
+          - Weighted SDXL pooled embeddings
+          - Textual-Inversion embeddings from Plinth's embeddings directory
+        """
+        pos_text, neg_text = self._load_textual_inversion_embeddings(
+            prompt, negative_prompt, embeddings_dirs=embeddings_dirs
+        )
+
+        tokenizer = getattr(self.pipe, "tokenizer", None)
+        text_encoder = getattr(self.pipe, "text_encoder", None)
+        if tokenizer is None or text_encoder is None:
+            # Minimal fallback for mock pipelines without tokenizer/text_encoder
+            chunks = parse_weighted_prompt(pos_text)
+            flat_pos = ", ".join("".join(t for t, _ in c).strip() for c in chunks if c)
+            neg_chunks = parse_weighted_prompt(neg_text) if neg_text else []
+            flat_neg = ", ".join("".join(t for t, _ in c).strip() for c in neg_chunks if c)
+            return {"prompt": flat_pos, "negative_prompt": flat_neg}
+
+        import torch
+
+        def _make_chunks(tok: Any, text: str) -> list[tuple[list[int], list[float], bool]]:
+            max_len = int(getattr(tok, "model_max_length", 77) or 77)
+            bos = int(getattr(tok, "bos_token_id", 49406) if getattr(tok, "bos_token_id", None) is not None else 49406)
+            eos = int(getattr(tok, "eos_token_id", 49407) if getattr(tok, "eos_token_id", None) is not None else 49407)
+            pad_raw = getattr(tok, "pad_token_id", None)
+            pad = int(pad_raw) if pad_raw is not None else eos
+            return build_token_chunks(
+                text,
+                lambda s: self._tokenize_span(tok, s),
+                bos_id=bos,
+                eos_id=eos,
+                pad_id=pad,
+                max_length=max_len,
+            )
+
+        def _pad_chunk_list(
+            chunks: list[tuple[list[int], list[float], bool]],
+            target_count: int,
+            tok: Any,
+        ) -> list[tuple[list[int], list[float], bool]]:
+            if len(chunks) >= target_count:
+                return chunks
+            max_len = int(getattr(tok, "model_max_length", 77) or 77)
+            bos = int(getattr(tok, "bos_token_id", 49406) if getattr(tok, "bos_token_id", None) is not None else 49406)
+            eos = int(getattr(tok, "eos_token_id", 49407) if getattr(tok, "eos_token_id", None) is not None else 49407)
+            pad_raw = getattr(tok, "pad_token_id", None)
+            pad = int(pad_raw) if pad_raw is not None else eos
+            empty_ids = [bos, eos] + [pad] * max(0, max_len - 2)
+            empty_w = [1.0] * len(empty_ids)
+            return chunks + [(empty_ids, empty_w, False)] * (target_count - len(chunks))
+
+        with torch.inference_mode():
+            if self.arch == "sdxl" and getattr(self.pipe, "tokenizer_2", None) is not None and getattr(self.pipe, "text_encoder_2", None) is not None:
+                tok1, te1 = self.pipe.tokenizer, self.pipe.text_encoder
+                tok2, te2 = self.pipe.tokenizer_2, self.pipe.text_encoder_2
+
+                pos_l = _make_chunks(tok1, pos_text)
+                neg_l = _make_chunks(tok1, neg_text)
+                pos_g = _make_chunks(tok2, pos_text)
+                neg_g = _make_chunks(tok2, neg_text)
+
+                num_chunks = max(len(pos_l), len(neg_l), len(pos_g), len(neg_g), 1)
+                pos_l = _pad_chunk_list(pos_l, num_chunks, tok1)
+                neg_l = _pad_chunk_list(neg_l, num_chunks, tok1)
+                pos_g = _pad_chunk_list(pos_g, num_chunks, tok2)
+                neg_g = _pad_chunk_list(neg_g, num_chunks, tok2)
+
+                pos_l_h, _ = self._encode_clip_chunks(pos_l, te1, arch="sdxl", clip_skip=clip_skip, return_pooled=False)
+                neg_l_h, _ = self._encode_clip_chunks(neg_l, te1, arch="sdxl", clip_skip=clip_skip, return_pooled=False)
+                pos_g_h, pos_pooled = self._encode_clip_chunks(pos_g, te2, arch="sdxl", clip_skip=clip_skip, return_pooled=True)
+                neg_g_h, neg_pooled = self._encode_clip_chunks(neg_g, te2, arch="sdxl", clip_skip=clip_skip, return_pooled=True)
+
+                pos_embeds = torch.cat([pos_l_h, pos_g_h], dim=-1).detach()
+                neg_embeds = torch.cat([neg_l_h, neg_g_h], dim=-1).detach()
+                return {
+                    "prompt_embeds": pos_embeds,
+                    "pooled_prompt_embeds": pos_pooled,
+                    "negative_prompt_embeds": neg_embeds,
+                    "negative_pooled_prompt_embeds": neg_pooled,
+                }
+
+            pos_c = _make_chunks(tokenizer, pos_text)
+            neg_c = _make_chunks(tokenizer, neg_text)
+            num_chunks = max(len(pos_c), len(neg_c), 1)
+            pos_c = _pad_chunk_list(pos_c, num_chunks, tokenizer)
+            neg_c = _pad_chunk_list(neg_c, num_chunks, tokenizer)
+
+            pos_embeds, _ = self._encode_clip_chunks(pos_c, text_encoder, arch=self.arch, clip_skip=clip_skip, return_pooled=False)
+            neg_embeds, _ = self._encode_clip_chunks(neg_c, text_encoder, arch=self.arch, clip_skip=clip_skip, return_pooled=False)
+            return {
+                "prompt_embeds": pos_embeds,
+                "negative_prompt_embeds": neg_embeds,
+            }
 
     def _make_step_callback(self, total_steps: int, phase: str, base_pct: float, span_pct: float):
         def _cb(pipe: Any, step_index: int, timestep: Any, callback_kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -2042,42 +2896,80 @@ class NativeWorker:
         face_steps: int,
         face_padding: int,
         face_max_faces: int,
+        sampler_name: str = "Euler",
+        scheduler_name: str = "Automatic",
+        face_cfg: Optional[float] = None,
     ) -> tuple[Image.Image, str]:
         import torch
 
-        boxes, note = _detect_faces_boxes(img, padding=face_padding, max_faces=face_max_faces)
-        if not boxes:
+        entries, note = _detect_faces_detailed(img, padding=face_padding, max_faces=face_max_faces)
+        if not entries:
             return img, note
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        crop_size = 768 if self.arch == "sdxl" else 512
+        target_long_side = 768 if self.arch == "sdxl" else 512
+        # Sensible softer face CFG (caps high base CFG at 5.0 to avoid overcooked skin/eyes)
+        eff_cfg = float(face_cfg) if face_cfg is not None else min(float(cfg_scale), 5.0)
         out = img.copy()
 
-        for i, box in enumerate(boxes):
-            if self._is_cancelled():
-                raise GenerationCancelled("Generation cancelled by user.")
-            x1, y1, x2, y2 = box
-            crop = out.crop((x1, y1, x2, y2)).resize((crop_size, crop_size), Image.Resampling.LANCZOS)
-            gen = torch.Generator(device=device).manual_seed(int(seed) + 101 + i)
-            fd_diff_steps, fd_actual_steps = compute_hires_steps(face_steps, face_steps, face_denoise)
-            cb = self._make_step_callback(fd_actual_steps, f"face_detailer ({i + 1}/{len(boxes)})", 85.0, 14.0)
-            kwargs: dict[str, Any] = {
-                **cond_kwargs,
-                "image": crop,
-                "strength": float(face_denoise),
-                "num_inference_steps": fd_diff_steps,
-                "guidance_scale": float(cfg_scale),
-                "generator": gen,
-                "callback_on_step_end": cb,
-                "callback_on_step_end_tensor_inputs": ["latents"],
-            }
-            if self.arch == "sdxl":
-                kwargs["original_size"] = (crop_size, crop_size)
-                kwargs["target_size"] = (crop_size, crop_size)
-                kwargs["crops_coords_top_left"] = (0, 0)
-            with torch.inference_mode():
-                refined = self.img2img_pipe(**kwargs).images[0]
-            out = blend_face_crop_feathered(out, refined, box, feather_ratio=0.18)
+        # Use a deterministic sampler during face detailing to avoid ancestral gaze/skin drift
+        det_sampler = _deterministic_face_sampler(sampler_name)
+        orig_scheduler = getattr(self.img2img_pipe, "scheduler", None)
+        swapped_scheduler = False
+        if orig_scheduler is not None and det_sampler.lower() != (sampler_name or "").strip().lower():
+            try:
+                self.img2img_pipe.scheduler = _build_scheduler(self.img2img_pipe, det_sampler, scheduler_name)
+                swapped_scheduler = True
+            except Exception as exc:
+                print(
+                    f"[native_worker] warning: Face Detailer could not switch to deterministic sampler "
+                    f"'{det_sampler}' ({exc}); keeping current scheduler.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        try:
+            for i, (box, face_rect) in enumerate(entries):
+                if self._is_cancelled():
+                    raise GenerationCancelled("Generation cancelled by user.")
+                x1, y1, x2, y2 = box
+                crop_w, crop_h = compute_aspect_preserving_crop_size(
+                    x2 - x1,
+                    y2 - y1,
+                    target_long_side=target_long_side,
+                    multiple=8,
+                )
+                crop = out.crop((x1, y1, x2, y2)).resize((crop_w, crop_h), Image.Resampling.LANCZOS)
+                gen = torch.Generator(device=device).manual_seed(int(seed) + 101 + i)
+                fd_diff_steps, fd_actual_steps = compute_hires_steps(face_steps, face_steps, face_denoise)
+                cb = self._make_step_callback(fd_actual_steps, f"face_detailer ({i + 1}/{len(entries)})", 85.0, 14.0)
+                kwargs: dict[str, Any] = {
+                    **cond_kwargs,
+                    "image": crop,
+                    "strength": float(face_denoise),
+                    "num_inference_steps": fd_diff_steps,
+                    "guidance_scale": eff_cfg,
+                    "generator": gen,
+                    "callback_on_step_end": cb,
+                    "callback_on_step_end_tensor_inputs": ["latents"],
+                }
+                if self.arch == "sdxl":
+                    # Full-image original_size + exact crop top-left coords for SDXL micro-conditioning
+                    kwargs["original_size"] = (img.height, img.width)
+                    kwargs["target_size"] = (crop_h, crop_w)
+                    kwargs["crops_coords_top_left"] = (y1, x1)
+                with torch.inference_mode():
+                    refined = self.img2img_pipe(**kwargs).images[0]
+                out = blend_face_crop_feathered(
+                    out,
+                    refined,
+                    box,
+                    feather_ratio=0.18,
+                    face_rect=face_rect,
+                )
+        finally:
+            if swapped_scheduler and orig_scheduler is not None:
+                self.img2img_pipe.scheduler = orig_scheduler
 
         return out, note
 
@@ -2136,7 +3028,12 @@ class NativeWorker:
         img: Any = None
         had_error = False
         try:
-            cond_kwargs = self._encode_prompts(clean_prompt, req.get("negative_prompt", ""), clip_skip)
+            cond_kwargs = self._encode_prompts(
+                clean_prompt,
+                req.get("negative_prompt", ""),
+                clip_skip,
+                embeddings_dirs=req.get("embeddings_dirs"),
+            )
             device = "cuda" if torch.cuda.is_available() else "cpu"
             upscaler_dirs = [Path(p) for p in (req.get("upscaler_dirs") or [])]
             use_latent_hr = enable_hr and is_latent_upscaler(hr_upscaler)
@@ -2333,6 +3230,8 @@ class NativeWorker:
                             face_steps=face_steps,
                             face_padding=face_padding,
                             face_max_faces=face_max_faces,
+                            sampler_name=sampler_name,
+                            scheduler_name=scheduler_name,
                         )
                         if fd_note:
                             notes.append(fd_note)
@@ -2460,7 +3359,12 @@ class NativeWorker:
             src_img = None
             if self._is_cancelled():
                 raise GenerationCancelled("Generation cancelled by user.")
-            cond_kwargs = self._encode_prompts(clean_prompt, req.get("negative_prompt", ""), clip_skip)
+            cond_kwargs = self._encode_prompts(
+                clean_prompt,
+                req.get("negative_prompt", ""),
+                clip_skip,
+                embeddings_dirs=req.get("embeddings_dirs"),
+            )
             device = "cuda" if torch.cuda.is_available() else "cpu"
             gen = torch.Generator(device=device).manual_seed(used_seed)
             cb = self._make_step_callback(hr_actual_steps, "hires", 5.0, 92.0)
