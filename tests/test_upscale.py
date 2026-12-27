@@ -886,3 +886,299 @@ def test_tile_batching_active_on_photo_aspect_ratios_832x1152_and_1664x2304() ->
         assert out.size == (1664, 2304)
         assert stats["tile_batch"] == 6
         assert stats["batched_calls"] >= 1 and max(calls) > 1, (stats, calls)
+
+
+# ---------------------------------------------------------------------------
+# Upscaler model switching (frontend field -> route -> job -> worker -> output)
+# ---------------------------------------------------------------------------
+
+def _wait_upscale_job(client: TestClient, job_id: str, timeout: float = 600.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        job = client.get(f"/api/upscale/jobs/{job_id}").json()["job"]
+        if job["status"] in ("done", "error", "canceled"):
+            return job
+        time.sleep(0.1)
+    raise AssertionError(f"Upscale job {job_id} did not finish")
+
+
+def test_upscale_frontend_reads_selected_model_fresh_on_each_submit() -> None:
+    js = (Path(__file__).resolve().parents[1] / "app" / "static" / "upscale.js").read_text(encoding="utf-8")
+    start = js.index("async function startUpscaleRun()")
+    body = js[start : js.index("function pollActiveJob()", start)]
+    # The model is read from the <select> at submit time, not from a cached state variable.
+    assert 'const modelSel = $("upscaleModelSelect");' in body
+    assert "const upscalerModel = modelSel ? modelSel.value : \"\";" in body
+    assert 'fd.append("upscaler_model", upscalerModel);' in body
+    assert "preferredUpscaler" not in body
+
+
+def test_upscale_api_forwards_each_selected_model_to_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STUDIO_WORKSPACE_ROOT", str(tmp_path))
+    seen: list[str] = []
+
+    def fake_engine_upscale(payload, *, progress_cb=None):
+        seen.append(str(payload.get("upscaler_model")))
+        src = Image.open(payload["image_path"]).convert("RGB")
+        out_path = Path(payload["output_path"])
+        src.resize((src.width * 2, src.height * 2), Image.Resampling.LANCZOS).save(out_path, format="PNG")
+        return {"output_path": str(out_path), "output_width": src.width * 2, "output_height": src.height * 2}
+
+    monkeypatch.setattr("app.services.upscale_jobs.native_engine.upscale", fake_engine_upscale)
+    client = TestClient(app)
+    png_bytes = _make_gradient_png(48, 64)
+    chosen = ["4xNomosWebPhoto_RealPLKSR", "4x-UltraSharp", "4xRealWebPhoto_v4_dat2", "4xNomosWebPhoto_RealPLKSR"]
+    for model in chosen:
+        resp = client.post(
+            "/api/upscale/jobs",
+            files={"file": ("photo.png", png_bytes, "image/png")},
+            data={"upscaler_model": model, "scale": "2.0", "detail_strength": "0.0"},
+        )
+        assert resp.status_code == 200, resp.text
+        job = _wait_upscale_job(client, resp.json()["job"]["job_id"], timeout=10.0)
+        assert job["status"] == "done", job
+        assert job["upscaler_model"] == model
+    assert seen == chosen
+
+
+def test_upscaler_name_resolves_to_its_own_model_file(tmp_path: Path) -> None:
+    from app.services.native_worker import _find_upscaler_model_path
+
+    up_dir = tmp_path / "upscalers"
+    esrgan = tmp_path / "ESRGAN"
+    up_dir.mkdir()
+    esrgan.mkdir()
+    files = {
+        "4xNomosWebPhoto_RealPLKSR": up_dir / "4xNomosWebPhoto_RealPLKSR.safetensors",
+        "4x-UltraSharp": up_dir / "4x-UltraSharp.pth",
+        "4x_NMKD-Siax_200k": esrgan / "4x_NMKD-Siax_200k.pth",
+    }
+    for i, p in enumerate(files.values()):
+        p.write_bytes(bytes([i]) * 16)
+    for name, expected in files.items():
+        assert _find_upscaler_model_path(name, [esrgan, up_dir]) == expected
+        assert _find_upscaler_model_path(expected.name, [esrgan, up_dir]) == expected
+    assert _find_upscaler_model_path("not-installed", [esrgan, up_dir]) is None
+
+
+def _find_spandrel_python() -> tuple[str, str] | None:
+    """Find a Python that can import torch + spandrel (repo venv normally cannot)."""
+    import os
+    import subprocess
+
+    candidates = [
+        os.environ.get("PLINTH_NATIVE_PYTHON", ""),
+        "/workspace/pc9-spandrel/.venv/bin/python",
+        str(Path(__file__).resolve().parents[1] / ".venv" / "bin" / "python"),
+    ]
+    extra_paths = ["", "/workspace/pc9-spandrel/sim_extras", "/workspace/plinth/native_extras"]
+    for py in candidates:
+        if not py or not Path(py).is_file():
+            continue
+        for extra in extra_paths:
+            if extra and not Path(extra).is_dir():
+                continue
+            env = dict(os.environ)
+            if extra:
+                env["PYTHONPATH"] = extra + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            try:
+                r = subprocess.run(
+                    [py, "-c", "import torch, spandrel, numpy"],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=60,
+                )
+            except Exception:
+                continue
+            if r.returncode == 0:
+                return py, extra
+    return None
+
+
+def _real_upscaler_models_dir() -> Path | None:
+    for d in (Path("/workspace/pc9-spandrel/models"), Path("/workspace/models/upscalers")):
+        if d.is_dir() and len([f for f in d.iterdir() if f.suffix.lower() in (".pth", ".safetensors")]) >= 2:
+            return d
+    return None
+
+
+def test_switching_real_upscaler_models_changes_loaded_file_and_pixels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end: same source, switch models A -> B -> A -> C through the API and worker.
+
+    Verifies each job reports the exact resolved model file, the cached spandrel model is
+    invalidated when the selection changes (and reused when it does not), and outputs from
+    different models are genuinely different while the same model is deterministic.
+    """
+    import json
+    import os
+    import subprocess
+
+    from PIL import ImageChops, ImageStat
+
+    found = _find_spandrel_python()
+    models_dir = _real_upscaler_models_dir()
+    if not found or models_dir is None:
+        pytest.skip("torch/spandrel or real upscaler model files not available")
+    py, extra = found
+
+    preferred = [
+        "4xNomosWebPhoto_RealPLKSR",
+        "4x-UltraSharp",
+        "4xRealWebPhoto_v4_dat2",
+        "4x_NMKD-Siax_200k",
+    ]
+    installed = {f.stem for f in models_dir.iterdir() if f.is_file()}
+    picks = [m for m in preferred if m in installed]
+    if len(picks) < 2:
+        picks = sorted(installed)[:3]
+    if len(picks) < 2:
+        pytest.skip("need at least two installed upscaler models")
+    a, b = picks[0], picks[1]
+    c = picks[2] if len(picks) > 2 else b
+    seq = [a, b, a, c]
+
+    ws = tmp_path / "ws"
+    (ws / "models" / "upscalers").mkdir(parents=True)
+    for f in models_dir.iterdir():
+        if f.is_file():
+            (ws / "models" / "upscalers" / f.name).symlink_to(f.resolve())
+    if extra:
+        extras_link = ws / "plinth" / "native_extras"
+        extras_link.parent.mkdir(parents=True, exist_ok=True)
+        extras_link.symlink_to(Path(extra).resolve())
+
+    monkeypatch.setenv("STUDIO_WORKSPACE_ROOT", str(ws))
+    monkeypatch.setenv("PLINTH_NATIVE_PYTHON", py)
+
+    # Small textured source so CPU spandrel finishes in seconds.
+    im = Image.new("RGB", (96, 96))
+    px = im.load()
+    for y in range(96):
+        for x in range(96):
+            px[x, y] = ((x * 7 + y * 3) % 256, (x * x + y * 5) % 256, ((x // 8 + y // 8) % 2) * 180 + (x * y) % 60)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    src_bytes = buf.getvalue()
+
+    def diff(p1, p2) -> dict:
+        i1 = Image.open(p1).convert("RGB")
+        i2 = Image.open(p2).convert("RGB")
+        dd = ImageChops.difference(i1, i2)
+        st = ImageStat.Stat(dd)
+        mask = dd.convert("L").point(lambda v: 255 if v > 0 else 0)
+        return {
+            "mean": sum(st.mean) / 3.0,
+            "max": max(e[1] for e in dd.getextrema()),
+            "pct": ImageStat.Stat(mask).mean[0] / 255.0 * 100.0,
+        }
+
+    # --- API path: route -> job -> native engine subprocess -> worker ---
+    from app.services.native_engine import native_engine
+
+    client = TestClient(app)
+    api_runs = []
+    try:
+        for i, model in enumerate(seq):
+            resp = client.post(
+                "/api/upscale/jobs",
+                files={"file": ("src.png", src_bytes, "image/png")},
+                data={"upscaler_model": model, "scale": "2.0", "detail_strength": "0.0"},
+            )
+            assert resp.status_code == 200, resp.text
+            job = _wait_upscale_job(client, resp.json()["job"]["job_id"])
+            assert job["status"] == "done", job
+            out = tmp_path / f"api_{i}.png"
+            out.write_bytes(client.get(job["result_url"]).content)
+            diag = job.get("diagnostics") or {}
+            api_runs.append(
+                {
+                    "model": model,
+                    "job_model": job["upscaler_model"],
+                    "model_file": diag.get("model_file", ""),
+                    "model_path": diag.get("model_path", ""),
+                    "arch": diag.get("model_arch", ""),
+                    "out": out,
+                }
+            )
+    finally:
+        try:
+            native_engine.stop()
+        except Exception:
+            pass
+
+    for run in api_runs:
+        assert run["job_model"] == run["model"]
+        assert run["model_file"], run
+        assert Path(run["model_file"]).stem == run["model"], run
+        assert Path(run["model_path"]).is_file(), run
+    assert api_runs[0]["model_path"] != api_runs[1]["model_path"]
+    assert api_runs[0]["model_path"] == api_runs[2]["model_path"]
+    for x, y in ((0, 1), (1, 2), (0, 3)):
+        if api_runs[x]["model"] == api_runs[y]["model"]:
+            continue
+        d = diff(api_runs[x]["out"], api_runs[y]["out"])
+        assert d["max"] > 0 and d["pct"] > 50.0, (api_runs[x]["model"], api_runs[y]["model"], d)
+    assert diff(api_runs[0]["out"], api_runs[2]["out"])["max"] == 0
+
+    # --- Worker path with GPU-style model caching forced on (cache invalidation) ---
+    repo = Path(__file__).resolve().parents[1]
+    src_png = tmp_path / "src.png"
+    src_png.write_bytes(src_bytes)
+    script = tmp_path / "worker_switch.py"
+    script.write_text(
+        """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from PIL import Image
+from app.services import native_worker as nw
+
+seq = json.loads(sys.argv[2])
+img = Image.open(sys.argv[3]).convert("RGB")
+models_dir = Path(sys.argv[4])
+out_dir = Path(sys.argv[5])
+runs = []
+for i, m in enumerate(seq):
+    st = {}
+    out = nw._upscale_image(img, m, img.width * 2, img.height * 2, [models_dir], cache_model=True, stats=st)
+    p = out_dir / f"worker_{i}.png"
+    out.save(p)
+    key = nw._SPANDREL_CACHE.get("key")
+    runs.append({"requested": m, "cache_hit": bool(st.get("cache_hit")), "model_file": st.get("model_file"),
+                 "cache_key_path": key[0] if key else None, "out": str(p)})
+print("REPORT_JSON=" + json.dumps(runs))
+""",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    if extra:
+        env["PYTHONPATH"] = extra + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    worker_seq = seq + [seq[-1]]
+    proc = subprocess.run(
+        [py, str(script), str(repo), json.dumps(worker_seq), str(src_png), str(ws / "models" / "upscalers"), str(tmp_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    marker = "REPORT_JSON="
+    combined = proc.stdout + "\n" + proc.stderr
+    lines = [ln for ln in combined.splitlines() if marker in ln]
+    assert lines, combined[-3000:]
+    line = lines[-1]
+    worker = json.loads(line[line.index(marker) + len(marker) :])
+
+    hits = [w["cache_hit"] for w in worker]
+    assert hits[4] is True, hits  # same model again reuses the cached model
+    for i in range(1, 4):
+        if worker[i]["requested"] != worker[i - 1]["requested"]:
+            assert hits[i] is False, (i, hits)  # switching models never reuses the previous model
+    for w in worker:
+        assert Path(w["model_file"]).stem == w["requested"], w
+        assert Path(w["cache_key_path"]).stem == w["requested"], w
+    assert diff(worker[0]["out"], worker[1]["out"])["max"] > 0
+    assert diff(worker[0]["out"], worker[2]["out"])["max"] == 0

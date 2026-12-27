@@ -618,12 +618,17 @@
     if (metaEl) {
       const detailTxt = job.detail_strength > 0 ? "Detail " + Number(job.detail_strength).toFixed(2) : "Pure upscale";
       const elapsedTxt = typeof job.elapsed_sec === "number" ? job.elapsed_sec.toFixed(1) + "s" : "";
+      const diag = job.diagnostics && typeof job.diagnostics === "object" ? job.diagnostics : {};
+      const modelFile = String(diag.model_file || "");
+      const modelArch = String(diag.model_arch || "");
+      const modelLabel = (job.upscaler_model || "Upscaler") + (modelArch && modelArch !== "resample" ? " (" + modelArch + ")" : "");
       metaEl.textContent = [
-        job.upscaler_model || "Upscaler",
+        modelLabel,
         Number(job.scale || 2).toFixed(1).replace(/\.0$/, "") + "×",
         detailTxt,
         elapsedTxt,
       ].filter(Boolean).join(" · ");
+      if (modelFile) metaEl.title = "Upscaler file: " + String(diag.model_path || modelFile);
     }
   }
 

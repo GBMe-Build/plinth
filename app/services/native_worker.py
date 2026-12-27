@@ -1177,7 +1177,17 @@ def _upscale_image(
         if progress_cb is not None:
             progress_cb(1, 1)
         if stats is not None:
-            stats.update({"device": "cpu", "dtype": "lanczos", "tile_batch": 1, "model_cached": False})
+            stats.update(
+                {
+                    "device": "cpu",
+                    "dtype": "lanczos",
+                    "tile_batch": 1,
+                    "model_cached": False,
+                    "model_path": "",
+                    "model_file": "",
+                    "model_arch": "resample",
+                }
+            )
         return img.resize((target_w, target_h), resample)
 
     model_path = _find_upscaler_model_path(name, upscaler_dirs)
@@ -1292,6 +1302,14 @@ def _upscale_image(
                     "cache_hit": bool(cache_hit),
                     "free_vram_gb": round(free_vram / (1024 ** 3), 2),
                     "total_vram_gb": round(total_vram / (1024 ** 3), 2),
+                    # Exact file that produced this result, so model switches are verifiable.
+                    "model_path": resolved_str,
+                    "model_file": model_path.name,
+                    "model_arch": str(
+                        getattr(model_desc, "architecture", None)
+                        and getattr(model_desc.architecture, "name", "")
+                        or type(getattr(model_desc, "model", model_desc)).__name__
+                    ),
                 }
             )
         if up_img.size != (target_w, target_h):
@@ -2885,6 +2903,9 @@ class NativeWorker:
                 "model_dtype": up_stats.get("model_dtype", ""),
                 "model_cached": bool(up_stats.get("model_cached", False)),
                 "cache_hit": bool(up_stats.get("cache_hit", False)),
+                "model_path": str(up_stats.get("model_path", "") or ""),
+                "model_file": str(up_stats.get("model_file", "") or ""),
+                "model_arch": str(up_stats.get("model_arch", "") or ""),
                 "tile_size": tile_size,
                 "tile_overlap": tile_overlap,
                 "tiles": int(up_stats.get("tiles", 0) or 0),
@@ -2902,7 +2923,8 @@ class NativeWorker:
             print(
                 "[native_worker] upscale "
                 f"in={src_w}x{src_h} target={target_w}x{target_h} out={out_img.width}x{out_img.height} "
-                f"model={upscaler_name} scale={scale:.2f} device={diag['device']} dtype={diag['dtype']} "
+                f"model={upscaler_name} model_file={diag['model_file'] or '-'} model_path={diag['model_path'] or '-'} "
+                f"arch={diag['model_arch'] or '-'} scale={scale:.2f} device={diag['device']} dtype={diag['dtype']} "
                 f"model_device={diag['model_device']} tile_batch={diag['tile_batch']} tiles={diag['tiles']} "
                 f"batched_calls={diag['batched_tile_calls']} single_calls={diag['single_tile_calls']} "
                 f"cache_hit={diag['cache_hit']} free_vram_gb={diag['free_vram_gb']} "
