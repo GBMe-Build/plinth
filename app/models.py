@@ -149,6 +149,7 @@ class TrainingOverrides(BaseModel):
     keep_tokens: Optional[int] = Field(default=None, ge=0, le=10)
     use_locon: Optional[bool] = None
     enable_bucket: Optional[bool] = None
+    bucket_no_upscale: Optional[bool] = None
     save_every_n_epochs: Optional[int] = Field(default=None, ge=1, le=10)
     sample_every_n_epochs: Optional[int] = Field(default=None, ge=0, le=10)
     noise_offset: Optional[float] = Field(default=None, ge=0.0, le=0.5)
@@ -157,6 +158,14 @@ class TrainingOverrides(BaseModel):
     optimizer: Optional[Literal["adamw_fused", "adamw8bit", "adafactor", "prodigy"]] = None
     lr_scheduler: Optional[Literal["cosine", "cosine_with_restarts", "constant_with_warmup"]] = None
     loss_type: Optional[Literal["mse", "huber"]] = None
+    huber_schedule: Optional[Literal["snr", "constant", "exponential"]] = None
+    huber_c: Optional[float] = Field(default=None, gt=0.0, le=2.0)
+    ip_noise_gamma: Optional[float] = Field(default=None, ge=0.0, le=0.5)
+    flip_aug: Optional[bool] = None
+    network_dropout: Optional[float] = Field(default=None, ge=0.0, le=0.5)
+    enable_face_loss_mask: Optional[bool] = None
+    face_loss_weight: Optional[float] = Field(default=None, ge=1.0, le=5.0)
+    ema_decay: Optional[float] = Field(default=None, ge=0.0, le=0.9999)
     tag_dropout_rate: Optional[float] = Field(default=None, ge=0.0, le=0.9)
     shuffle_tags: Optional[bool] = None
     gradient_checkpointing: Optional[Literal["auto", "on", "off"]] = None

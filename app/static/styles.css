@@ -613,6 +613,20 @@ input[type="range"] { width: 100%; accent-color: var(--primary); }
 .train-metrics { display: flex; align-items: center; gap: 10px; }
 
 .epochs-list { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.epoch-row.epoch-row-best {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.10), rgba(16, 185, 129, 0.02));
+}
+.epoch-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.epoch-best-badge {
+  font-size: 11px;
+  padding: 2px 7px;
+}
 .epoch-row {
   display: flex;
   align-items: center;

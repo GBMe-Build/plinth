@@ -1977,11 +1977,19 @@ async function pollTrainingStatus(keepPolling = true) {
     if (st.epochs && st.epochs.length) {
       epochsEl.innerHTML = "";
       st.epochs.forEach((ep) => {
+        const isBest = Boolean(ep.is_recommended_best);
+        const simPct = typeof ep.face_similarity === "number" && Number.isFinite(ep.face_similarity)
+          ? Math.round(ep.face_similarity * 100)
+          : null;
+        const bestBadge = isBest
+          ? ' <span class="badge emerald epoch-best-badge" title="Highest face likeness against your training photos">★ Best match</span>'
+          : "";
+        const simMeta = simPct !== null ? " · Likeness " + simPct + "%" : "";
         const row = document.createElement("div");
-        row.className = "epoch-row";
+        row.className = "epoch-row" + (isBest ? " epoch-row-best" : "");
         row.innerHTML =
-          '<div class="epoch-info"><strong>' + ep.filename + '</strong><span class="muted small">' +
-          ep.size_mb + ' MB · Ready in Plinth Native</span></div>' +
+          '<div class="epoch-info"><div class="epoch-title-line"><strong>' + ep.filename + '</strong>' + bestBadge + '</div><span class="muted small">' +
+          ep.size_mb + ' MB' + simMeta + ' · Ready in Plinth Native</span></div>' +
           '<div class="row-actions">' +
           '<button type="button" class="btn secondary sm copy-prompt-btn">Copy Test Prompt</button>' +
           '<a href="/api/projects/' + encodeURIComponent(state.project.slug) + "/epochs/" + encodeURIComponent(ep.filename) +

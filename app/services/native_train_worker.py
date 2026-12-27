@@ -34,6 +34,23 @@ if _EXTRAS and os.path.isdir(_EXTRAS) and _EXTRAS not in sys.path:
 
 from PIL import Image, ImageOps
 
+from app.services.train_helpers import (
+    DEFAULT_CACHED_CAPTION_VARIANTS,
+    FaceSimilarityScorer,
+    LoRAWeightEMA,
+    add_ip_noise_gamma,
+    build_face_loss_mask,
+    build_lora_safetensors_metadata,
+    compute_huber_c_for_timesteps,
+    compute_pseudo_huber_loss,
+    compute_sdxl_time_ids,
+    cosine_similarity,
+    detect_face_boxes_for_training,
+    pad_prompt_embeds_batch,
+    select_recommended_best_epoch,
+    strip_inner_chunk_bos_eos,
+)
+
 
 def clear_frozen_te_grads(te_params: list[Any]) -> None:
     """Drop any pending gradients on frozen TE LoRA params, leaving optimizer groups intact.
@@ -68,8 +85,9 @@ def compute_bucket_size(
     target_h: int,
     enable_bucket: bool,
     max_bucket_area: int = 0,
+    bucket_no_upscale: bool = True,
 ) -> tuple[int, int]:
-    """Compute snap_to_64 bucket dimensions preserving aspect ratio, respecting max_bucket_area."""
+    """Compute snap_to_64 bucket dimensions preserving aspect ratio, respecting max_bucket_area and bucket_no_upscale."""
     base_w = snap_to_64(target_w)
     base_h = snap_to_64(target_h)
     if not enable_bucket or img_w <= 0 or img_h <= 0:
@@ -89,9 +107,16 @@ def compute_bucket_size(
     target_area = float(base_w * base_h)
     if max_bucket_area > 0:
         target_area = min(target_area, float(max_bucket_area))
+    if bucket_no_upscale:
+        target_area = min(target_area, float(img_w * img_h))
     aspect = float(img_w) / float(img_h)
     bw = snap_to_64(int(round(math.sqrt(target_area * aspect))))
     bh = snap_to_64(int(round(math.sqrt(target_area / aspect))))
+    if bucket_no_upscale:
+        max_w = max(256, (int(img_w) // 64) * 64) if img_w >= 256 else 256
+        max_h = max(256, (int(img_h) // 64) * 64) if img_h >= 256 else 256
+        bw = min(bw, max_w)
+        bh = min(bh, max_h)
     if max_bucket_area > 0:
         while bw * bh > max_bucket_area and (bw > 256 or bh > 256):
             if bw >= bh and bw > 256:
@@ -580,6 +605,7 @@ def run_training(cfg: dict[str, Any]) -> int:
     target_w = int(cfg.get("resolution_width", 832))
     target_h = int(cfg.get("resolution_height", 1152))
     enable_bucket = bool(cfg.get("enable_bucket", True))
+    bucket_no_upscale = bool(cfg.get("bucket_no_upscale", True))
     repeats = max(1, int(cfg.get("repeats", 10)))
     epochs = max(1, int(cfg.get("epochs", 10)))
     batch_size = max(1, int(cfg.get("batch_size") or tier_profile.get("train_batch_size", 1)))
@@ -605,6 +631,25 @@ def run_training(cfg: dict[str, Any]) -> int:
         if raw_loss_type in ("mse", "huber")
         else ("huber" if training_routine in ("person", "detail") else "mse")
     )
+    huber_schedule = str(cfg.get("huber_schedule") or "snr").strip().lower()
+    huber_c = max(1e-4, float(cfg.get("huber_c", 0.1) or 0.1))
+    ip_noise_gamma = max(
+        0.0,
+        float(
+            cfg["ip_noise_gamma"]
+            if cfg.get("ip_noise_gamma") is not None
+            else (0.05 if training_goal == "person" else 0.0)
+        ),
+    )
+    flip_aug = bool(cfg.get("flip_aug", False))
+    network_dropout = max(0.0, min(0.5, float(cfg.get("network_dropout", 0.0) or 0.0)))
+    enable_face_loss_mask = bool(
+        cfg["enable_face_loss_mask"]
+        if cfg.get("enable_face_loss_mask") is not None
+        else (training_goal == "person")
+    )
+    face_loss_weight = max(1.0, float(cfg.get("face_loss_weight", 2.25) or 2.25))
+    ema_decay = max(0.0, min(0.99999, float(cfg["ema_decay"] if cfg.get("ema_decay") is not None else 0.995)))
     if training_routine == "style":
         noise_offset = max(noise_offset, 0.03)
     te_freeze_ratio = (
@@ -643,7 +688,7 @@ def run_training(cfg: dict[str, Any]) -> int:
         with Image.open(img_path) as im:
             im = ImageOps.exif_transpose(im)
             orig_w, orig_h = im.size
-        bw, bh = compute_bucket_size(orig_w, orig_h, target_w, target_h, enable_bucket, max_bucket_area=max_bucket_area)
+        bw, bh = compute_bucket_size(orig_w, orig_h, target_w, target_h, enable_bucket, max_bucket_area=max_bucket_area, bucket_no_upscale=bucket_no_upscale)
         st = img_path.stat()
         hash_acc.update(f"{img_path.name}:{st.st_size}:{int(st.st_mtime)}:{bw}x{bh}:{caption}\n".encode("utf-8"))
         raw_items.append(
@@ -705,7 +750,7 @@ def run_training(cfg: dict[str, Any]) -> int:
 
     vae_fp = _file_fingerprint(vae_path) if vae_path else _file_fingerprint(ckpt_path)
     latent_key = hashlib.sha256(
-        f"latents_v2|{dataset_sha}|{vae_fp}|{target_w}x{target_h}|b={int(enable_bucket)}|mba={max_bucket_area}".encode("utf-8")
+        f"latents_v3|{dataset_sha}|{vae_fp}|{target_w}x{target_h}|b={int(enable_bucket)}|bnu={int(bucket_no_upscale)}|mba={max_bucket_area}|flm={int(enable_face_loss_mask)}|flw={face_loss_weight:.2f}".encode("utf-8")
     ).hexdigest()[:20]
     latent_cache_path = cache_root / f"latents_{latent_key}.pt"
 
@@ -728,6 +773,7 @@ def run_training(cfg: dict[str, Any]) -> int:
 
         latents_by_idx: dict[int, dict[str, Any]] = {}
         done = 0
+        faces_detected = 0
         vae_bs = vae_encode_batch
 
         import numpy as np
@@ -751,20 +797,38 @@ def run_training(cfg: dict[str, Any]) -> int:
                             left = max(0, (rw - bw) // 2)
                             top = max(0, (rh - bh) // 2)
                             im = im.crop((left, top, left + bw, top + bh))
+                            f_mask: Optional[torch.Tensor] = None
+                            if enable_face_loss_mask and face_loss_weight > 1.0:
+                                f_boxes = detect_face_boxes_for_training(im)
+                                if f_boxes:
+                                    faces_detected += 1
+                                f_mask = build_face_loss_mask(
+                                    bh // 8,
+                                    bw // 8,
+                                    f_boxes,
+                                    bw,
+                                    bh,
+                                    face_weight=face_loss_weight,
+                                ).to(dtype=torch.bfloat16)
                             arr = np.asarray(im, dtype=np.float32) / 127.5 - 1.0
                             t = torch.from_numpy(arr).permute(2, 0, 1)
                             batch_tensors.append(t)
-                            meta_chunk.append((idx, rh, rw, top, left, bh, bw))
+                            # Kohya/Stability SDXL time_ids: [orig_h, orig_w, crop_top, crop_left, bucket_h, bucket_w]
+                            meta_chunk.append((idx, oh, ow, top, left, bh, bw, f_mask))
 
                     pixel_batch = torch.stack(batch_tensors, dim=0).to(device=device, dtype=torch.float32)
                     dist = vae.encode(pixel_batch).latent_dist
                     lat_batch = (dist.sample() * scaling_factor).to(dtype=torch.bfloat16).cpu()
-                    for b_i, (idx, rh_, rw_, top, left, bh_, bw_) in enumerate(meta_chunk):
-                        latents_by_idx[idx] = {
+                    for b_i, (idx, oh_, ow_, top, left, bh_, bw_, f_mask) in enumerate(meta_chunk):
+                        tid = compute_sdxl_time_ids(oh_, ow_, top, left, bh_, bw_)
+                        entry: dict[str, Any] = {
                             "latent": lat_batch[b_i],
-                            "time_ids": torch.tensor([rh_, rw_, top, left, bh_, bw_], dtype=torch.bfloat16),
+                            "time_ids": torch.tensor(tid, dtype=torch.bfloat16),
                             "bucket": (bw_, bh_),
                         }
+                        if f_mask is not None:
+                            entry["face_mask"] = f_mask
+                        latents_by_idx[idx] = entry
                     done += len(chunk)
                     emit_event({"event": "cache", "phase": "latents", "done": done, "total": len(raw_items), "cache_hit": False})
 
@@ -772,6 +836,8 @@ def run_training(cfg: dict[str, Any]) -> int:
         tmp_cache = latent_cache_path.with_suffix(".pt.part")
         torch.save(latents_data, tmp_cache)
         tmp_cache.replace(latent_cache_path)
+        if enable_face_loss_mask and face_loss_weight > 1.0:
+            log_line(f"Face-weighted loss masking ({face_loss_weight:.2f}x): detected faces in {faces_detected}/{len(raw_items)} images")
         log_line(f"Saved latent cache to {latent_cache_path.name}")
 
     # Offload VAE to CPU (0 MB GPU VRAM!) when per-epoch previews are enabled, else free completely
@@ -841,12 +907,12 @@ def run_training(cfg: dict[str, Any]) -> int:
                         if c_idx == 0:
                             pooled_first = out[0]
                     else:
-                        # CLIP-L: penultimate (-2) for clip_skip=2 (Pony), or -2 standard SDXL
-                        hs_idx = -2 if clip_skip >= 2 else -2
+                        # CLIP-L: penultimate (-2) for standard SDXL/Pony, honor deeper clip_skip > 2
+                        hs_idx = -max(2, clip_skip)
                         hidden = out.hidden_states[hs_idx]
                     chunk_embeds.append(hidden)
 
-                return torch.cat(chunk_embeds, dim=1), pooled_first
+                return strip_inner_chunk_bos_eos(chunk_embeds), pooled_first
 
             e1, _ = _encode_one(tokenizer, te1, is_te2=False)
             e2, pooled = _encode_one(tokenizer_2, te2, is_te2=True)
@@ -860,12 +926,13 @@ def run_training(cfg: dict[str, Any]) -> int:
     # so we get full caption regularization AND unload TEs to 0 MB VRAM!
     te_cache: Optional[list[list[tuple[torch.Tensor, torch.Tensor]]]] = None
     uncond_te_cache: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+    pad_token_embed: Optional[torch.Tensor] = None
     sample_te_cache: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
     if not train_te:
-        n_variants = 4 if (shuffle_tags or tag_dropout_rate > 0.0) else 1
+        n_variants = DEFAULT_CACHED_CAPTION_VARIANTS if (shuffle_tags or tag_dropout_rate > 0.0) else 1
         te_key = hashlib.sha256(
-            f"te_v2|{dataset_sha}|{_file_fingerprint(ckpt_path)}|cs={clip_skip}|kt={keep_tokens}|"
+            f"te_v3|{dataset_sha}|{_file_fingerprint(ckpt_path)}|cs={clip_skip}|kt={keep_tokens}|"
             f"sh={int(shuffle_tags)}|td={tag_dropout_rate}|nv={n_variants}".encode("utf-8")
         ).hexdigest()[:20]
         te_cache_path = cache_root / f"te_{te_key}.pt"
@@ -876,6 +943,7 @@ def run_training(cfg: dict[str, Any]) -> int:
             loaded_te = torch.load(te_cache_path, map_location="cpu", weights_only=False)
             te_cache = loaded_te["variants"]
             uncond_te_cache = loaded_te["uncond"]
+            pad_token_embed = uncond_te_cache[0][-1].detach().clone()
         else:
             log_line(f"Pre-encoding {len(raw_items)} captions ({n_variants} variant(s) each) with CLIP-L + CLIP-G...")
             text_encoder.to(device=device, dtype=torch.bfloat16).eval().requires_grad_(False)
@@ -884,6 +952,7 @@ def run_training(cfg: dict[str, Any]) -> int:
             var_rng = random.Random(seed + 1337)
             ue, up = encode_prompt_batch([""], text_encoder, text_encoder_2, no_grad=True)
             uncond_te_cache = (ue[0].to(torch.bfloat16).cpu(), up[0].to(torch.bfloat16).cpu())
+            pad_token_embed = uncond_te_cache[0][-1].detach().clone()
 
             te_cache = []
             for idx, item in enumerate(raw_items):
@@ -949,6 +1018,8 @@ def run_training(cfg: dict[str, Any]) -> int:
         for d in latents_data:
             d["latent"] = d["latent"].to(device=device, non_blocking=True)
             d["time_ids"] = d["time_ids"].to(device=device, non_blocking=True)
+            if "face_mask" in d and d["face_mask"] is not None:
+                d["face_mask"] = d["face_mask"].to(device=device, non_blocking=True)
         if te_cache is not None:
             te_cache = [
                 [(pe.to(device=device, non_blocking=True), po.to(device=device, non_blocking=True)) for pe, po in vlist]
@@ -959,6 +1030,8 @@ def run_training(cfg: dict[str, Any]) -> int:
                 uncond_te_cache[0].to(device=device, non_blocking=True),
                 uncond_te_cache[1].to(device=device, non_blocking=True),
             )
+        if pad_token_embed is not None:
+            pad_token_embed = pad_token_embed.to(device=device, non_blocking=True)
         log_line(f"Pinned {cache_bytes / (1024 ** 2):.1f} MB dataset cache directly in GPU VRAM (zero PCIe overhead)")
 
     # ------------------------------------------------------------------
@@ -990,13 +1063,14 @@ def run_training(cfg: dict[str, Any]) -> int:
         text_encoder_2.train()
 
     class LoRALinear(nn.Module):
-        def __init__(self, base: nn.Linear, kohya_name: str, rank: int, alpha: int) -> None:
+        def __init__(self, base: nn.Linear, kohya_name: str, rank: int, alpha: int, dropout: float = 0.0) -> None:
             super().__init__()
             self.base = base
             self.kohya_name = kohya_name
             self.rank = rank
             self.alpha = float(alpha)
             self.scale = float(alpha) / float(rank)
+            self.dropout = float(dropout)
             # Keep LoRA weights in fp32 for rock-solid optimizer precision (tiny VRAM footprint)
             self.lora_down = nn.Linear(base.in_features, rank, bias=False, dtype=torch.float32, device=device)
             self.lora_up = nn.Linear(rank, base.out_features, bias=False, dtype=torch.float32, device=device)
@@ -1005,17 +1079,21 @@ def run_training(cfg: dict[str, Any]) -> int:
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             base_out = self.base(x)
-            lora_out = self.lora_up(self.lora_down(x.to(torch.float32))) * self.scale
+            lx = x.to(torch.float32)
+            if self.dropout > 0.0 and self.training:
+                lx = F.dropout(lx, p=self.dropout, training=True)
+            lora_out = self.lora_up(self.lora_down(lx)) * self.scale
             return base_out + lora_out.to(base_out.dtype)
 
     class LoRAConv2d(nn.Module):
-        def __init__(self, base: nn.Conv2d, kohya_name: str, rank: int, alpha: int) -> None:
+        def __init__(self, base: nn.Conv2d, kohya_name: str, rank: int, alpha: int, dropout: float = 0.0) -> None:
             super().__init__()
             self.base = base
             self.kohya_name = kohya_name
             self.rank = rank
             self.alpha = float(alpha)
             self.scale = float(alpha) / float(rank)
+            self.dropout = float(dropout)
             self.lora_down = nn.Conv2d(
                 base.in_channels,
                 rank,
@@ -1043,7 +1121,10 @@ def run_training(cfg: dict[str, Any]) -> int:
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             base_out = self.base(x)
-            lora_out = self.lora_up(self.lora_down(x.to(torch.float32))) * self.scale
+            lx = x.to(torch.float32)
+            if self.dropout > 0.0 and self.training:
+                lx = F.dropout(lx, p=self.dropout, training=True)
+            lora_out = self.lora_up(self.lora_down(lx)) * self.scale
             return base_out + lora_out.to(base_out.dtype)
 
     lora_modules: list[nn.Module] = []
@@ -1088,9 +1169,9 @@ def run_training(cfg: dict[str, Any]) -> int:
             else:
                 export_key = kohya_name
             if isinstance(mod, nn.Linear):
-                wrapper: nn.Module = LoRALinear(mod, kohya_name, network_dim, network_alpha)
+                wrapper: nn.Module = LoRALinear(mod, kohya_name, network_dim, network_alpha, dropout=network_dropout)
             else:
-                wrapper = LoRAConv2d(mod, kohya_name, conv_dim, conv_alpha)  # type: ignore[arg-type]
+                wrapper = LoRAConv2d(mod, kohya_name, conv_dim, conv_alpha, dropout=network_dropout)  # type: ignore[arg-type]
             wrapper.export_key = export_key  # type: ignore[attr-defined]
             setattr(parent, attr, wrapper)
             lora_modules.append(wrapper)
@@ -1241,6 +1322,15 @@ def run_training(cfg: dict[str, Any]) -> int:
 
     lr_scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambdas)
 
+    # Weight EMA over trainable LoRA weights (raw weights remain untouched for optimizer steps)
+    ema_named_params: dict[str, nn.Parameter] = {}
+    for _m in lora_modules:
+        ema_named_params[f"{_m.kohya_name}.down"] = _m.lora_down.weight  # type: ignore[attr-defined]
+        ema_named_params[f"{_m.kohya_name}.up"] = _m.lora_up.weight  # type: ignore[attr-defined]
+    lora_ema: Optional[LoRAWeightEMA] = (
+        LoRAWeightEMA(ema_named_params, decay=ema_decay) if ema_decay > 0.0 else None
+    )
+
     # ------------------------------------------------------------------
     # Optional Resume from Checkpoint
     # ------------------------------------------------------------------
@@ -1259,6 +1349,8 @@ def run_training(cfg: dict[str, Any]) -> int:
             optimizer.load_state_dict(ckpt_state["optimizer"])
         if "scheduler" in ckpt_state:
             lr_scheduler.load_state_dict(ckpt_state["scheduler"])
+        if lora_ema is not None and ckpt_state.get("ema"):
+            lora_ema.load_state_dict(ckpt_state["ema"], device=device)
         start_epoch = int(ckpt_state.get("next_epoch", 1))
         global_step = int(ckpt_state.get("global_step", 0))
 
@@ -1266,28 +1358,62 @@ def run_training(cfg: dict[str, Any]) -> int:
     alphas_cumprod = noise_scheduler.alphas_cumprod.to(device=device, dtype=torch.float32)
     num_train_timesteps = int(noise_scheduler.config.num_train_timesteps)
 
+    all_captions = [item["caption"] for item in raw_items]
+    base_model_name = Path(ckpt_path).name if ckpt_path else ""
+
     def export_kohya_lora(filename: str, epoch_num: int, step_num: int) -> Path:
         tensors: dict[str, torch.Tensor] = {}
         for mod in lora_modules:
             kname = getattr(mod, "export_key", None) or mod.kohya_name  # type: ignore[attr-defined]
-            tensors[f"{kname}.lora_down.weight"] = mod.lora_down.weight.detach().to(torch.float16).cpu().contiguous()  # type: ignore[attr-defined]
-            tensors[f"{kname}.lora_up.weight"] = mod.lora_up.weight.detach().to(torch.float16).cpu().contiguous()  # type: ignore[attr-defined]
+            raw_down = mod.lora_down.weight  # type: ignore[attr-defined]
+            raw_up = mod.lora_up.weight  # type: ignore[attr-defined]
+            w_down = (
+                lora_ema.export_weight(f"{mod.kohya_name}.down", raw_down)  # type: ignore[attr-defined]
+                if lora_ema is not None
+                else raw_down
+            )
+            w_up = (
+                lora_ema.export_weight(f"{mod.kohya_name}.up", raw_up)  # type: ignore[attr-defined]
+                if lora_ema is not None
+                else raw_up
+            )
+            tensors[f"{kname}.lora_down.weight"] = w_down.detach().to(torch.float16).cpu().contiguous()
+            tensors[f"{kname}.lora_up.weight"] = w_up.detach().to(torch.float16).cpu().contiguous()
             tensors[f"{kname}.alpha"] = torch.tensor(float(mod.alpha), dtype=torch.float32)  # type: ignore[attr-defined]
 
-        metadata = {
-            "ss_network_module": "networks.lora",
-            "ss_network_dim": str(network_dim),
-            "ss_network_alpha": str(network_alpha),
-            "ss_base_model_version": "sdxl_base_v1-0",
-            "ss_learning_rate": str(unet_lr),
-            "ss_text_encoder_lr": str(te_lr),
-            "ss_epoch": str(epoch_num),
-            "ss_steps": str(step_num),
-            "ss_resolution": f"({target_w}, {target_h})",
-            "plinth_engine": "native",
-            "plinth_dataset_sha256": dataset_sha,
-            "plinth_training_goal": str(cfg.get("training_goal", "person")),
-        }
+        metadata = build_lora_safetensors_metadata(
+            slug=slug,
+            network_dim=network_dim,
+            network_alpha=network_alpha,
+            unet_lr=unet_lr,
+            text_encoder_lr=te_lr,
+            min_snr_gamma=min_snr_gamma,
+            huber_schedule=huber_schedule,
+            huber_c=huber_c,
+            ip_noise_gamma=ip_noise_gamma,
+            captions=all_captions,
+            repeats=repeats,
+            target_w=target_w,
+            target_h=target_h,
+            enable_bucket=enable_bucket,
+            bucket_no_upscale=bucket_no_upscale,
+            clip_skip=clip_skip,
+            epoch_num=epoch_num,
+            num_epochs=epochs,
+            step_num=step_num,
+            lr_scheduler=lr_scheduler_name,
+            optimizer_name=opt_name,
+            noise_offset=noise_offset,
+            flip_aug=flip_aug,
+            network_dropout=network_dropout,
+            base_model_name=base_model_name,
+            prediction_type=pred_type,
+            dataset_sha=dataset_sha,
+            training_goal=training_goal,
+            ema_decay=ema_decay,
+            face_loss_weight=face_loss_weight if enable_face_loss_mask else 1.0,
+            loss_type=loss_type,
+        )
         dest = output_dir / filename
         _save_safetensors_atomic(tensors, metadata, dest)
         return dest
@@ -1307,12 +1433,33 @@ def run_training(cfg: dict[str, Any]) -> int:
                 "lora_weights": lora_w,
                 "optimizer": optimizer.state_dict(),
                 "scheduler": lr_scheduler.state_dict(),
+                "ema": lora_ema.state_dict() if lora_ema is not None else None,
                 "next_epoch": next_epoch,
                 "global_step": step_num,
             },
             tmp_path,
         )
         tmp_path.replace(state_path)
+
+    face_scorer: Optional[FaceSimilarityScorer] = None
+    epoch_face_scores: dict[int, float] = {}
+    epoch_saved_filenames: dict[int, str] = {}
+    if do_samples:
+        try:
+            _scorer = FaceSimilarityScorer()
+            _ref_imgs: list[Image.Image] = []
+            for _item in raw_items[:24]:
+                try:
+                    with Image.open(_item["path"]) as _im:
+                        _ref_imgs.append(ImageOps.exif_transpose(_im).convert("RGB"))
+                except Exception:
+                    continue
+            n_ref = _scorer.fit_reference_images(_ref_imgs)
+            if n_ref > 0:
+                face_scorer = _scorer
+                log_line(f"Auto best-epoch scorer ready ({_scorer.backend}, {n_ref} reference portrait(s))")
+        except Exception as _exc:
+            log_line(f"Auto best-epoch scorer skipped (non-fatal): {_exc}")
 
     def render_epoch_samples(epoch_num: int) -> None:
         if not do_samples or vae is None:
@@ -1322,6 +1469,7 @@ def run_training(cfg: dict[str, Any]) -> int:
         sample_dir = output_dir / "sample"
         sample_dir.mkdir(parents=True, exist_ok=True)
         log_line(f"Rendering {len(parsed_samples)} per-epoch preview(s) for epoch {epoch_num}...")
+        rendered_previews: list[Image.Image] = []
 
         was_unet_training = unet.training
         unet.eval()
@@ -1401,14 +1549,42 @@ def run_training(cfg: dict[str, Any]) -> int:
                     out_name = f"{slug}_e{epoch_num:02d}_p{p_idx:02d}.png"
                     out_path = sample_dir / out_name
                     tmp_png = sample_dir / f".{out_name}.part"
-                    Image.fromarray(arr, mode="RGB").save(tmp_png, format="PNG")
+                    pil_preview = Image.fromarray(arr, mode="RGB")
+                    pil_preview.save(tmp_png, format="PNG")
                     tmp_png.replace(out_path)
+                    rendered_previews.append(pil_preview)
                     emit_event(
                         {
                             "event": "sample_saved",
                             "epoch": epoch_num,
                             "filename": out_name,
                             "prompt_index": p_idx,
+                        }
+                    )
+            if face_scorer is not None and rendered_previews:
+                ep_score = face_scorer.score_previews(rendered_previews)
+                if ep_score is not None:
+                    epoch_face_scores[epoch_num] = ep_score
+                    best_ep = select_recommended_best_epoch(epoch_face_scores)
+                    scores_payload = {
+                        "backend": face_scorer.backend,
+                        "total_epochs": epochs,
+                        "epoch_scores": {str(k): v for k, v in sorted(epoch_face_scores.items())},
+                        "epoch_filenames": {str(k): v for k, v in sorted(epoch_saved_filenames.items())},
+                        "recommended_best_epoch": best_ep,
+                    }
+                    scores_path = output_dir / "epoch_scores.json"
+                    tmp_scores = output_dir / ".epoch_scores.json.part"
+                    tmp_scores.write_text(json.dumps(scores_payload, indent=2), encoding="utf-8")
+                    tmp_scores.replace(scores_path)
+                    log_line(f"Epoch {epoch_num} face likeness score: {ep_score:.4f} (best so far: epoch {best_ep})")
+                    emit_event(
+                        {
+                            "event": "epoch_scored",
+                            "epoch": epoch_num,
+                            "face_similarity": ep_score,
+                            "epoch_scores": {str(k): v for k, v in sorted(epoch_face_scores.items())},
+                            "recommended_best_epoch": best_ep,
                         }
                     )
         except Exception as exc:
@@ -1490,11 +1666,12 @@ def run_training(cfg: dict[str, Any]) -> int:
             # Pre-encode trained-TE embeddings + preview prompts, then offload TEs to CPU
             if not te_offloaded and text_encoder is not None and text_encoder_2 is not None:
                 log_line(f"Epoch {epoch}/{epochs}: Freezing TEs — caching trained text embeddings and offloading CLIP-L/G from GPU...")
-                n_variants = 4 if (cur_shuffle or cur_tag_drop > 0.0) else 1
+                n_variants = DEFAULT_CACHED_CAPTION_VARIANTS if (cur_shuffle or cur_tag_drop > 0.0) else 1
                 var_rng = random.Random(seed + 4242 + epoch)
                 ue, up = encode_prompt_batch([""], text_encoder, text_encoder_2, no_grad=True)
                 target_dev = device if gpu_resident_cache else torch.device("cpu")
                 uncond_te_cache = (ue[0].to(device=target_dev, dtype=torch.bfloat16), up[0].to(device=target_dev, dtype=torch.bfloat16))
+                pad_token_embed = uncond_te_cache[0][-1].detach().clone()
                 cached_variants: list[list[tuple[torch.Tensor, torch.Tensor]]] = []
                 for item in raw_items:
                     cap = item["caption"]
@@ -1575,14 +1752,36 @@ def run_training(cfg: dict[str, Any]) -> int:
                 break
 
             # Assemble batch (already GPU-resident if cache < 2 GB!)
+            has_face_masks = enable_face_loss_mask and all(latents_data[i].get("face_mask") is not None for i in batch_idxs)
             if gpu_resident_cache:
                 latents = torch.stack([latents_data[i]["latent"] for i in batch_idxs], dim=0)
                 time_ids = torch.stack([latents_data[i]["time_ids"] for i in batch_idxs], dim=0)
+                face_masks = (
+                    torch.stack([latents_data[i]["face_mask"] for i in batch_idxs], dim=0)
+                    if has_face_masks
+                    else None
+                )
             else:
                 latents = torch.stack([latents_data[i]["latent"] for i in batch_idxs], dim=0).to(device, non_blocking=True)
                 time_ids = torch.stack([latents_data[i]["time_ids"] for i in batch_idxs], dim=0).to(device, non_blocking=True)
+                face_masks = (
+                    torch.stack([latents_data[i]["face_mask"] for i in batch_idxs], dim=0).to(device, non_blocking=True)
+                    if has_face_masks
+                    else None
+                )
 
             bsz = latents.shape[0]
+            if flip_aug:
+                flip_flags = [cap_rng.random() < 0.5 for _ in range(bsz)]
+                if any(flip_flags):
+                    latents = latents.clone()
+                    if face_masks is not None:
+                        face_masks = face_masks.clone()
+                    for fi, do_flip in enumerate(flip_flags):
+                        if do_flip:
+                            latents[fi] = torch.flip(latents[fi], dims=[-1])
+                            if face_masks is not None:
+                                face_masks[fi] = torch.flip(face_masks[fi], dims=[-1])
 
             if te_cache is not None and uncond_te_cache is not None:
                 pe_list = []
@@ -1595,14 +1794,9 @@ def run_training(cfg: dict[str, Any]) -> int:
                         pe, po = vlist[cap_rng.randrange(len(vlist))]
                     pe_list.append(pe)
                     po_list.append(po)
-                # Pad prompt_embeds sequence length within batch if chunk counts differ
-                max_seq = max(t.shape[0] for t in pe_list)
-                if any(t.shape[0] != max_seq for t in pe_list):
-                    pe_list = [
-                        F.pad(t, (0, 0, 0, max_seq - t.shape[0])) if t.shape[0] < max_seq else t
-                        for t in pe_list
-                    ]
-                prompt_embeds = torch.stack(pe_list, dim=0)
+                # Pad prompt_embeds with true CLIP pad-token hidden states (EOS for CLIP-L, 0 for CLIP-G)
+                _pad_vec = pad_token_embed if pad_token_embed is not None else uncond_te_cache[0][-1]
+                prompt_embeds = pad_prompt_embeds_batch(pe_list, _pad_vec)
                 pooled_embeds = torch.stack(po_list, dim=0)
                 if not gpu_resident_cache:
                     prompt_embeds = prompt_embeds.to(device, non_blocking=True)
@@ -1651,7 +1845,7 @@ def run_training(cfg: dict[str, Any]) -> int:
             alpha_t = alphas_cumprod[timesteps].view(bsz, 1, 1, 1)
             sqrt_alpha = alpha_t.sqrt().to(latents.dtype)
             sqrt_one_minus_alpha = (1.0 - alpha_t).sqrt().to(latents.dtype)
-            noisy_latents = sqrt_alpha * latents + sqrt_one_minus_alpha * noise
+            noisy_latents = add_ip_noise_gamma(latents, noise, sqrt_alpha, sqrt_one_minus_alpha, ip_noise_gamma=ip_noise_gamma)
 
             if pred_type == "v_prediction":
                 target = sqrt_alpha * noise - sqrt_one_minus_alpha * latents
@@ -1671,11 +1865,20 @@ def run_training(cfg: dict[str, Any]) -> int:
                     added_cond_kwargs=added_cond_kwargs,
                 ).sample
 
-            # Compute per-sample loss in fp32 for stability + Min-SNR Gamma
+            # Compute per-sample loss in fp32 (SNR-scheduled pseudo-Huber or MSE) + face weighting + Min-SNR Gamma
             if loss_type == "huber":
-                per_elem = F.huber_loss(model_pred.float(), target.float(), reduction="none", delta=0.1)
+                per_elem = compute_pseudo_huber_loss(
+                    model_pred,
+                    target,
+                    huber_c=huber_c,
+                    huber_schedule=huber_schedule,
+                    alphas_cumprod=alphas_cumprod,
+                    timesteps=timesteps,
+                )
             else:
                 per_elem = F.mse_loss(model_pred.float(), target.float(), reduction="none")
+            if face_masks is not None:
+                per_elem = per_elem * face_masks.float()
             per_sample = per_elem.mean(dim=(1, 2, 3))
 
             if min_snr_gamma > 0.0:
@@ -1702,6 +1905,8 @@ def run_training(cfg: dict[str, Any]) -> int:
             optimizer.step()
             lr_scheduler.step()
             optimizer.zero_grad(set_to_none=True)
+            if lora_ema is not None:
+                lora_ema.update(ema_named_params)
 
             global_step += 1
             steps_since_start += 1
@@ -1757,6 +1962,7 @@ def run_training(cfg: dict[str, Any]) -> int:
         # End of epoch: save Kohya-compatible LoRA (< 1s, LoRA tensors only!)
         if (epoch % save_every == 0) or (epoch == epochs):
             fname = f"{slug}-{epoch:06d}.safetensors" if epoch < epochs else f"{slug}.safetensors"
+            epoch_saved_filenames[epoch] = fname
             saved_path = export_kohya_lora(fname, epoch, global_step)
             size_mb = round(saved_path.stat().st_size / (1024 * 1024), 1)
             log_line(f"Saved epoch {epoch}/{epochs}: {saved_path.name} ({size_mb} MB)")

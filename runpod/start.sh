@@ -178,6 +178,16 @@ if [ ! -s "$YUNET_FILE" ]; then
     rm -f "$YUNET_FILE.tmp"
 fi
 
+# Pre-cache lightweight OpenCV SFace ONNX recognizer for auto best-epoch face-likeness scoring
+SFACE_FILE="$YUNET_DIR/face_recognition_sface_2021dec.onnx"
+if [ ! -s "$SFACE_FILE" ]; then
+  mkdir -p "$YUNET_DIR"
+  curl -fsSL --max-time 30 \
+    "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx" \
+    -o "$SFACE_FILE.tmp" && mv "$SFACE_FILE.tmp" "$SFACE_FILE" || \
+    rm -f "$SFACE_FILE.tmp"
+fi
+
 echo "[Plinth] Starting Plinth Native on port 8080..."
 export STUDIO_WORKSPACE_ROOT="/workspace"
 "$STUDIO_DIR/.venv/bin/uvicorn" app.main:app --host 0.0.0.0 --port 8080 > "$LOG_DIR/studio.log" 2>&1 &

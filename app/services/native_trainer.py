@@ -56,6 +56,12 @@ def clear_previous_epoch_files(slug: str, output_dir: Path) -> list[str]:
                 removed.append(str(f))
             except OSError:
                 pass
+    scores_file = output_dir / "epoch_scores.json"
+    if scores_file.is_file():
+        try:
+            scores_file.unlink()
+        except OSError:
+            pass
     return removed
 
 class NativeTrainingRunner:
@@ -76,6 +82,30 @@ class NativeTrainingRunner:
 
         trigger = (project or {}).get("trigger_word", "ohwx")
         family = (project or {}).get("model_family", "pony")
+
+        # Load persisted per-epoch face similarity scores + recommended best epoch (if present)
+        persisted_scores: dict[int, float] = {}
+        persisted_best: Optional[int] = None
+        persisted_filenames: dict[str, int] = {}
+        scores_file = dirs["output"] / "epoch_scores.json"
+        if scores_file.is_file():
+            try:
+                sdata = json.loads(scores_file.read_text(encoding="utf-8"))
+                for k, v in (sdata.get("epoch_scores") or {}).items():
+                    try:
+                        persisted_scores[int(k)] = float(v)
+                    except (TypeError, ValueError):
+                        pass
+                if sdata.get("recommended_best_epoch") is not None:
+                    persisted_best = int(sdata["recommended_best_epoch"])
+                for k_ep, fname in (sdata.get("epoch_filenames") or {}).items():
+                    try:
+                        persisted_filenames[str(fname)] = int(k_ep)
+                    except (TypeError, ValueError):
+                        pass
+            except Exception:
+                pass
+
         for ep in epochs:
             ep["forge_prompt"] = build_forge_prompt(ep["filename"], trigger, family)
 
@@ -112,10 +142,40 @@ class NativeTrainingRunner:
             )
             logs = list(self._logs.get(slug, deque()))
 
+        # Merge live & persisted face-similarity scores onto state and individual epoch entries
+        merged_scores: dict[int, float] = dict(persisted_scores)
+        for k, v in (state.get("epoch_scores") or {}).items():
+            try:
+                merged_scores[int(k)] = float(v)
+            except (TypeError, ValueError):
+                pass
+        best_epoch = state.get("recommended_best_epoch")
+        if best_epoch is None:
+            best_epoch = persisted_best
+        if best_epoch is None and merged_scores:
+            best_epoch = max(sorted(merged_scores.keys()), key=lambda e: merged_scores[e])
+
+        ep_num_re = re.compile(rf"^{re.escape(slug)}-(\d{{6}})\.safetensors$")
+        final_ep_guess = int(state.get("total_epochs") or 0) or (max(merged_scores.keys()) if merged_scores else 0)
+        for ep in epochs:
+            fname = ep["filename"]
+            ep_num: Optional[int] = persisted_filenames.get(fname)
+            if ep_num is None:
+                m_ep = ep_num_re.match(fname)
+                if m_ep:
+                    ep_num = int(m_ep.group(1))
+                elif fname == f"{slug}.safetensors" and final_ep_guess > 0:
+                    ep_num = final_ep_guess
+            ep["epoch_number"] = ep_num
+            ep["face_similarity"] = merged_scores.get(ep_num) if ep_num is not None else None
+            ep["is_recommended_best"] = bool(best_epoch is not None and ep_num == int(best_epoch))
+
         state["engine"] = "native"
         state["epochs"] = epochs
         state["samples"] = samples
         state["logs"] = logs
+        state["epoch_scores"] = {str(k): v for k, v in sorted(merged_scores.items())}
+        state["recommended_best_epoch"] = int(best_epoch) if best_epoch is not None else None
         state["resume_available"] = (dirs["output"] / "resume_state.pt").is_file()
         return state
 
@@ -218,6 +278,7 @@ class NativeTrainingRunner:
             "resolution_width": int(plan.get("resolution_width", 832)),
             "resolution_height": int(plan.get("resolution_height", 1152)),
             "enable_bucket": bool(plan.get("enable_bucket", True)),
+            "bucket_no_upscale": bool(ov.get("bucket_no_upscale") if ov.get("bucket_no_upscale") is not None else plan.get("bucket_no_upscale", True)),
             "max_bucket_area": int(plan.get("max_bucket_area", 0)),
             "repeats": int(plan.get("repeats", 10)),
             "epochs": int(plan.get("epochs", 10)),
@@ -245,6 +306,14 @@ class NativeTrainingRunner:
             "optimizer_type": resolved_optimizer,
             "lr_scheduler": resolved_lr_scheduler,
             "loss_type": resolved_loss_type,
+            "huber_schedule": str(ov.get("huber_schedule") or plan.get("huber_schedule") or "snr").strip().lower(),
+            "huber_c": float(ov["huber_c"]) if ov.get("huber_c") is not None else float(plan.get("huber_c", 0.1)),
+            "ip_noise_gamma": float(ov["ip_noise_gamma"]) if ov.get("ip_noise_gamma") is not None else float(plan.get("ip_noise_gamma", 0.0)),
+            "flip_aug": bool(ov["flip_aug"]) if ov.get("flip_aug") is not None else bool(plan.get("flip_aug", False)),
+            "network_dropout": float(ov["network_dropout"]) if ov.get("network_dropout") is not None else float(plan.get("network_dropout", 0.0)),
+            "enable_face_loss_mask": bool(ov["enable_face_loss_mask"]) if ov.get("enable_face_loss_mask") is not None else bool(plan.get("enable_face_loss_mask", project.get("training_goal", "person") == "person")),
+            "face_loss_weight": float(ov["face_loss_weight"]) if ov.get("face_loss_weight") is not None else float(plan.get("face_loss_weight", 2.25)),
+            "ema_decay": float(ov["ema_decay"]) if ov.get("ema_decay") is not None else float(plan.get("ema_decay", 0.995)),
             "shuffle_tags": bool(ov.get("shuffle_tags", plan.get("shuffle_tags", False))),
             "gradient_checkpointing": resolved_grad_ckpt,
             "vram_tier": str(plan.get("vram_tier", "")),
@@ -463,6 +532,15 @@ class NativeTrainingRunner:
             elif etype == "sample_saved":
                 # get_status() scans <output_dir>/sample automatically; just keep stage fresh
                 st["last_sample"] = ev.get("filename") or ""
+            elif etype == "epoch_scored":
+                scores = st.setdefault("epoch_scores", {})
+                if isinstance(ev.get("epoch_scores"), dict):
+                    for k, v in ev["epoch_scores"].items():
+                        scores[str(k)] = v
+                elif ev.get("epoch") is not None and ev.get("face_similarity") is not None:
+                    scores[str(ev["epoch"])] = float(ev["face_similarity"])
+                if ev.get("recommended_best_epoch") is not None:
+                    st["recommended_best_epoch"] = int(ev["recommended_best_epoch"])
             elif etype == "stage":
                 st["stage"] = ev.get("stage") or st.get("stage") or "Training"
             elif etype == "error":
