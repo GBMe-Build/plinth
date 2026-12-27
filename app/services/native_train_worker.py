@@ -35,6 +35,17 @@ if _EXTRAS and os.path.isdir(_EXTRAS) and _EXTRAS not in sys.path:
 from PIL import Image, ImageOps
 
 
+def clear_frozen_te_grads(te_params: list[Any]) -> None:
+    """Drop any pending gradients on frozen TE LoRA params, leaving optimizer groups intact.
+
+    The TE params must stay in ``optimizer.param_groups`` so ``optimizer.state_dict()`` can
+    map every entry of ``optimizer.state`` back to a parameter. With ``grad=None`` the
+    optimizer step skips them, even once the text encoders have been offloaded to CPU.
+    """
+    for p in te_params:
+        p.grad = None
+
+
 def emit_event(payload: dict[str, Any]) -> None:
     """Emit a single-line structured JSON event for native_trainer.py."""
     print("PLINTH_EVENT:" + json.dumps(payload, ensure_ascii=False), flush=True)
@@ -1520,10 +1531,13 @@ def run_training(cfg: dict[str, Any]) -> int:
                                 neg_p.to(torch.bfloat16).cpu(),
                             )
                         )
-                # Detach frozen TE params from optimizer so step() never touches offloaded CPU tensors
-                for idx_g, gkind in enumerate(group_kinds):
-                    if gkind == "te" and idx_g < len(optimizer.param_groups):
-                        optimizer.param_groups[idx_g]["params"] = []
+                # Keep frozen TE params registered in their optimizer param group.
+                # Emptying the group (params = []) left the TE tensors behind in optimizer.state,
+                # and Optimizer.state_dict() then raised KeyError(<param id>) on every later
+                # save_resume_state() (mid-run stop or end of run). They are already
+                # requires_grad=False with grad=None, and Adam/AdamW/AdamW8bit skip params whose
+                # grad is None, so step() never touches them after the TEs move to CPU.
+                clear_frozen_te_grads(te_params)
                 text_encoder.to("cpu")
                 text_encoder_2.to("cpu")
                 te_offloaded = True
