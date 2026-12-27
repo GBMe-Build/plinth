@@ -1249,6 +1249,9 @@ class NativeWorker:
         self.loras_fused: bool = False
         self._uncompiled_unet: Any = None
         self.unet_compiled: bool = False
+        # Sticky for the life of this process: torch.compile leaves Inductor/Triton/CUDA state that
+        # in-process teardown cannot fully release, so the engine recycles the process instead.
+        self.compile_used_ever: bool = False
         self.compel_cache_key: Optional[str] = None
         self.compel_instance: Any = None
 
@@ -1317,6 +1320,57 @@ class NativeWorker:
         except Exception:
             pass
 
+    @staticmethod
+    def _unwrap_compiled_module(mod: Any) -> Any:
+        """Return the eager nn.Module underneath a torch.compile OptimizedModule wrapper (if any)."""
+        seen: set[int] = set()
+        while mod is not None and id(mod) not in seen and hasattr(mod, "_orig_mod"):
+            seen.add(id(mod))
+            inner = getattr(mod, "_orig_mod", None)
+            if inner is None or inner is mod:
+                break
+            mod = inner
+        return mod
+
+    def _compiled_wrapper_present(self) -> bool:
+        for p in (self.pipe, self.img2img_pipe):
+            unet = getattr(p, "unet", None) if p is not None else None
+            if unet is not None and hasattr(unet, "_orig_mod"):
+                return True
+        return False
+
+    def _eager_unet(self) -> Any:
+        """Best available eager UNet: the saved reference, else unwrap whatever the pipelines hold."""
+        eager = self._uncompiled_unet
+        if eager is None and self.pipe is not None:
+            eager = getattr(self.pipe, "unet", None)
+        if eager is None and self.img2img_pipe is not None:
+            eager = getattr(self.img2img_pipe, "unet", None)
+        return self._unwrap_compiled_module(eager)
+
+    def _restore_eager_unet(self) -> bool:
+        """Put the eager UNet back on both pipelines and drop every compiled reference.
+
+        Returns True if this worker had a compiled UNet (flag or wrapper) before the restore.
+        """
+        was_compiled = bool(self.unet_compiled or self._uncompiled_unet is not None or self._compiled_wrapper_present())
+        eager = self._eager_unet()
+        if eager is not None:
+            for p in (self.pipe, self.img2img_pipe):
+                if p is None:
+                    continue
+                try:
+                    if getattr(p, "unet", None) is not eager:
+                        p.unet = eager
+                except Exception as exc:
+                    print(f"[native_worker] Could not restore eager UNet: {exc}", file=sys.stderr, flush=True)
+        self._uncompiled_unet = None
+        self.unet_compiled = False
+        if was_compiled:
+            self._reset_torch_dynamo()
+            self._release_cuda_memory(full=True)
+        return was_compiled
+
     def _sync_torch_compile(self, enable: bool) -> None:
         """Opt-in torch.compile(pipe.unet, mode='default', dynamic=True) on CUDA with clean reset.
 
@@ -1328,16 +1382,8 @@ class NativeWorker:
             return
         want = bool(enable)
         if not want:
-            if self.unet_compiled and self._uncompiled_unet is not None:
-                try:
-                    self.pipe.unet = self._uncompiled_unet
-                    if self.img2img_pipe is not None:
-                        self.img2img_pipe.unet = self._uncompiled_unet
-                except Exception:
-                    pass
-                self._uncompiled_unet = None
-                self.unet_compiled = False
-                self._reset_torch_dynamo()
+            if self.unet_compiled or self._uncompiled_unet is not None or self._compiled_wrapper_present():
+                self._restore_eager_unet()
             return
         if self.unet_compiled:
             return
@@ -1346,7 +1392,7 @@ class NativeWorker:
 
             if not torch.cuda.is_available() or not hasattr(torch, "compile"):
                 return
-            unet = getattr(self.pipe, "unet", None)
+            unet = self._unwrap_compiled_module(getattr(self.pipe, "unet", None))
             if unet is None:
                 return
             emit(
@@ -1367,25 +1413,25 @@ class NativeWorker:
             if self.img2img_pipe is not None:
                 self.img2img_pipe.unet = unet
             self.unet_compiled = True
+            self.compile_used_ever = True
         except Exception as exc:
+            # Never leave a half-installed compiled wrapper behind with the flag cleared.
+            eager = self._uncompiled_unet
+            if eager is not None:
+                try:
+                    self.pipe.unet = eager
+                    if self.img2img_pipe is not None:
+                        self.img2img_pipe.unet = eager
+                except Exception:
+                    pass
             self._uncompiled_unet = None
             self.unet_compiled = False
             print(f"[native_worker] torch.compile skipped (using eager UNet): {exc}", file=sys.stderr, flush=True)
 
     def _unload(self) -> None:
-        # Restore uncompiled UNet and unfuse LoRAs before detaching adapters
-        if self.unet_compiled and self._uncompiled_unet is not None and self.pipe is not None:
-            try:
-                self.pipe.unet = self._uncompiled_unet
-                if self.img2img_pipe is not None:
-                    self.img2img_pipe.unet = self._uncompiled_unet
-            except Exception:
-                pass
-        was_compiled = self.unet_compiled
-        self._uncompiled_unet = None
-        self.unet_compiled = False
-        if was_compiled:
-            self._reset_torch_dynamo()
+        # Restore the eager UNet (unwrapping any compiled wrapper) BEFORE unfusing LoRAs or
+        # detaching adapters, so fuse/unfuse/delete never operate on a compiled wrapper.
+        self._restore_eager_unet()
         self._unfuse_loras_if_needed()
 
         # Explicitly detach any loaded LoRA / PEFT adapters before dropping pipeline refs
@@ -1589,8 +1635,12 @@ class NativeWorker:
             self._unload()
             raise
 
-    def _sync_loras(self, loras: list[dict[str, Any]]) -> None:
-        """Hot-swap LoRA adapters on the pinned pipeline without reloading the base checkpoint."""
+    def _sync_loras(self, loras: list[dict[str, Any]], *, keep_compiled: Optional[bool] = None) -> None:
+        """Hot-swap LoRA adapters on the pinned pipeline without reloading the base checkpoint.
+
+        keep_compiled: when False, a compiled UNet is restored to eager and NOT recompiled afterwards
+        (the request turned torch.compile off). None keeps the previous compiled/eager state.
+        """
         resolved: list[tuple[str, str, float, str]] = []
         self.lora_warnings = []
         for idx, item in enumerate(loras or []):
@@ -1626,9 +1676,10 @@ class NativeWorker:
             return
 
         # Mutate LoRA adapters on the uncompiled base UNet so fuse/unfuse never touches a compiled wrapper
-        was_compiled = self.unet_compiled
-        if was_compiled:
-            self._sync_torch_compile(False)
+        was_compiled = bool(self.unet_compiled or self._compiled_wrapper_present())
+        if was_compiled or self._uncompiled_unet is not None:
+            self._restore_eager_unet()
+        recompile_after = was_compiled and keep_compiled is not False
 
         # Always unfuse previously fused LoRAs before changing weights, swapping adapters, or clearing
         self._unfuse_loras_if_needed()
@@ -1652,7 +1703,7 @@ class NativeWorker:
         if not resolved:
             _clear_active_loras()
             self.active_lora_signature = sig
-            if was_compiled:
+            if recompile_after:
                 self._sync_torch_compile(True)
             return
 
@@ -1689,7 +1740,7 @@ class NativeWorker:
                 )
 
         self.active_lora_signature = sig
-        if was_compiled:
+        if recompile_after:
             self._sync_torch_compile(True)
         for _adapter_name, fpath, weight, _stamp in resolved:
             print(
@@ -1864,8 +1915,11 @@ class NativeWorker:
         )
         # Merge resolved paths from req["resolved_loras"] if provided
         resolved_loras = req.get("resolved_loras") or prompt_loras
-        self._sync_loras(resolved_loras)
-        self._sync_torch_compile(bool(req.get("torch_compile", False)))
+        want_compile = bool(req.get("torch_compile", False))
+        # Apply the compile toggle BEFORE LoRA sync so turning compile off never recompiles mid-sync.
+        self._sync_torch_compile(want_compile)
+        self._sync_loras(resolved_loras, keep_compiled=want_compile)
+        self._sync_torch_compile(want_compile)
 
         sampler_name = req.get("sampler_name") or "Euler a"
         scheduler_name = req.get("scheduler") or "Karras"
@@ -2150,8 +2204,11 @@ class NativeWorker:
             extra_loras=req.get("loras") or [],
         )
         resolved_loras = req.get("resolved_loras") or prompt_loras
-        self._sync_loras(resolved_loras)
-        self._sync_torch_compile(bool(req.get("torch_compile", False)))
+        want_compile = bool(req.get("torch_compile", False))
+        # Apply the compile toggle BEFORE LoRA sync so turning compile off never recompiles mid-sync.
+        self._sync_torch_compile(want_compile)
+        self._sync_loras(resolved_loras, keep_compiled=want_compile)
+        self._sync_torch_compile(want_compile)
 
         sampler_name = req.get("sampler_name") or "Euler a"
         scheduler_name = req.get("scheduler") or "Karras"
@@ -2701,6 +2758,8 @@ class NativeWorker:
                             "loaded_vae": self.loaded_vae,
                             "loaded_modules": self.loaded_modules,
                             "arch": self.arch,
+                            "unet_compiled": self.unet_compiled,
+                            "compile_used_ever": self.compile_used_ever,
                             "vram": _vram_stats_mb(),
                         }
                     )
@@ -2722,13 +2781,13 @@ class NativeWorker:
                     )
                 elif cmd == "txt2img":
                     res = self.handle_txt2img(msg)
-                    emit({"type": "response", "id": req_id, "ok": True, "result": res, "vram": _vram_stats_mb()})
+                    emit({"type": "response", "id": req_id, "ok": True, "result": res, "compile_used_ever": self.compile_used_ever, "vram": _vram_stats_mb()})
                 elif cmd == "hires_fix":
                     res = self.handle_hires_fix(msg)
-                    emit({"type": "response", "id": req_id, "ok": True, "result": res, "vram": _vram_stats_mb()})
+                    emit({"type": "response", "id": req_id, "ok": True, "result": res, "compile_used_ever": self.compile_used_ever, "vram": _vram_stats_mb()})
                 elif cmd == "upscale":
                     res = self.handle_upscale(msg)
-                    emit({"type": "response", "id": req_id, "ok": True, "result": res, "vram": _vram_stats_mb()})
+                    emit({"type": "response", "id": req_id, "ok": True, "result": res, "compile_used_ever": self.compile_used_ever, "vram": _vram_stats_mb()})
                 elif cmd == "unload":
                     self._unload()
                     emit({"type": "response", "id": req_id, "ok": True, "unloaded": True, "vram": _vram_stats_mb()})

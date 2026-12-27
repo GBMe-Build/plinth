@@ -117,6 +117,13 @@ class NativeEngineManager:
         self._last_error: Optional[str] = None
         self._stderr_tail: deque[str] = deque(maxlen=200)
         self._stderr_thread: Optional[threading.Thread] = None
+        # True once the CURRENT worker process has been asked to torch.compile (sticky until that
+        # process exits). torch.compile leaves Inductor/Triton/CUDA allocator state that an
+        # in-process uncompile cannot fully release, so the process is recycled instead.
+        self._worker_used_compile: bool = False
+        self._worker_compile_enabled: bool = False
+        self._worker_restarts_after_compile: int = 0
+        self._worker_compile_requested_pending: bool = False
 
     # ------------------------------------------------------------------
     # Engine Selection Persistence (default: "forge" until verified)
@@ -226,6 +233,8 @@ class NativeEngineManager:
             start_new_session=True,
         )
         self._start_stderr_drain(self._proc)
+        self._worker_used_compile = False
+        self._worker_compile_enabled = False
         # Wait for initial {"type": "ready"} handshake
         assert self._proc.stdout is not None
         ready_line = self._proc.stdout.readline()
@@ -243,6 +252,38 @@ class NativeEngineManager:
         self._state = "idle"
         return self._proc
 
+    def _recycle_worker_after_compile_locked(self, reason: str) -> None:
+        """Terminate the compiled worker process so the OS frees 100% of its CUDA/Inductor memory.
+
+        Caller must hold self._io_lock so no command is in flight. Does NOT set the cancel flag
+        (unlike interrupt), so the next command runs normally in a fresh worker process.
+        """
+        proc = self._proc
+        if proc is None:
+            self._worker_used_compile = False
+            self._worker_compile_enabled = False
+            return
+        print(f"[native_engine] Recycling native worker after torch.compile ({reason}).", file=sys.stderr, flush=True)
+        self._terminate_worker_locked_refs(proc)
+        self._worker_restarts_after_compile += 1
+
+    def _prepare_worker_for_command_locked(self, cmd: str, payload: dict[str, Any]) -> None:
+        """Recycle a worker that has used torch.compile when compile is being turned off."""
+        proc = self._proc
+        alive = proc is not None and proc.poll() is None
+        if not alive:
+            if proc is not None:
+                # Dead process object left behind: drop it and forget its compile history.
+                self._proc = None
+            self._worker_used_compile = False
+            self._worker_compile_enabled = False
+            return
+        if cmd not in ("txt2img", "hires_fix"):
+            return
+        want = bool(payload.get("torch_compile", False))
+        if self._worker_used_compile and not want:
+            self._recycle_worker_after_compile_locked("torch_compile turned off")
+
     def _send_command(
         self,
         cmd: str,
@@ -256,6 +297,10 @@ class NativeEngineManager:
         with self._io_lock:
             if cmd in ("txt2img", "hires_fix", "upscale"):
                 self._clear_cancel_flag()
+            self._prepare_worker_for_command_locked(cmd, payload or {})
+            if cmd in ("txt2img", "hires_fix") and bool((payload or {}).get("torch_compile", False)):
+                # Mark before sending: compile may happen even if the generation later fails.
+                self._worker_used_compile = True
             with self._lock:
                 proc = self._ensure_worker_started_locked()
             assert proc.stdin is not None and proc.stdout is not None
@@ -271,6 +316,9 @@ class NativeEngineManager:
                         self._state = "stopped"
                         self._loaded_checkpoint = None
                         self._progress["active"] = False
+                        self._worker_used_compile = False
+                        self._worker_compile_enabled = False
+                        self._worker_compile_requested_pending = False
                     raise RuntimeError(f"Native worker exited unexpectedly. {stderr_tail}".strip())
 
                 try:
@@ -301,10 +349,21 @@ class NativeEngineManager:
                     continue
 
                 if mtype == "response" and msg.get("id") == req_id:
+                    if cmd in ("txt2img", "hires_fix"):
+                        want_compile = bool((payload or {}).get("torch_compile", False))
+                        if want_compile or msg.get("compile_used_ever"):
+                            self._worker_used_compile = True
+                        self._worker_compile_enabled = want_compile
+                        self._worker_compile_requested_pending = False
+                    elif msg.get("compile_used_ever"):
+                        self._worker_used_compile = True
                     if msg.get("vram"):
                         with self._lock:
                             self._vram = msg["vram"]
                     if not msg.get("ok"):
+                        if self._worker_compile_requested_pending:
+                            self._worker_used_compile = True
+                            self._worker_compile_requested_pending = False
                         err_text = str(msg.get("error") or "Native worker error")
                         if msg.get("cancelled"):
                             raise InterruptedError(err_text)
@@ -566,10 +625,64 @@ class NativeEngineManager:
         except Exception:
             return None
 
-    def unload_and_stop(self) -> dict[str, Any]:
-        """Hard-terminate the native_worker subprocess (and any orphans) so Linux/CUDA frees 100% of VRAM."""
+    def _terminate_worker_locked_refs(self, proc: subprocess.Popen[str]) -> list[int]:
+        """Hard-kill one worker process group and close its pipes. Caller detached it from self._proc."""
         import signal as _sig
 
+        killed: list[int] = []
+        if proc.poll() is None:
+            # Terminate process group first (1.5s grace), then hard SIGKILL so stuck CUDA ops release VRAM immediately
+            try:
+                pgid = os.getpgid(proc.pid)
+            except OSError:
+                pgid = None
+            try:
+                if pgid is not None:
+                    os.killpg(pgid, _sig.SIGTERM)
+                else:
+                    proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    if pgid is not None:
+                        os.killpg(pgid, _sig.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                # Last resort: make sure a worker that ignored the grace period is gone before we continue.
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    pass
+        killed.append(proc.pid)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if stream:
+                    stream.close()
+            except Exception:
+                pass
+        with self._lock:
+            if self._proc is proc:
+                self._proc = None
+            self._worker_used_compile = False
+            self._worker_compile_enabled = False
+            self._worker_compile_requested_pending = False
+        return killed
+
+    def unload_and_stop(self) -> dict[str, Any]:
+        """Hard-terminate the native_worker subprocess (and any orphans) so Linux/CUDA frees 100% of VRAM.
+
+        Always kills the process (never an in-process unload), so a worker that used torch.compile
+        can never leave compiled CUDA/Inductor memory behind after Clear VRAM.
+        """
+        # Never take _io_lock here: a hung generation holds it while blocked on the worker, and
+        # Clear VRAM must still be able to kill that worker.
         self.interrupt()
         proc: Optional[subprocess.Popen[str]] = None
         with self._lock:
@@ -580,36 +693,7 @@ class NativeEngineManager:
         handled_pids: set[int] = set()
         if proc is not None:
             handled_pids.add(proc.pid)
-            if proc.poll() is None:
-                # Terminate process group first (1.5s grace), then hard SIGKILL so stuck CUDA ops release VRAM immediately
-                try:
-                    pgid = os.getpgid(proc.pid)
-                except OSError:
-                    pgid = None
-                try:
-                    if pgid is not None:
-                        os.killpg(pgid, _sig.SIGTERM)
-                    else:
-                        proc.terminate()
-                    proc.wait(timeout=1.5)
-                except Exception:
-                    try:
-                        if pgid is not None:
-                            os.killpg(pgid, _sig.SIGKILL)
-                    except OSError:
-                        pass
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=3.0)
-                    except Exception:
-                        pass
-                killed_pids.append(proc.pid)
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                try:
-                    if stream:
-                        stream.close()
-                except Exception:
-                    pass
+            killed_pids.extend(self._terminate_worker_locked_refs(proc))
 
         # Sweep any orphaned native_worker.py processes that might still pin VRAM
         killed_pids.extend(self._sweep_orphan_native_workers(handled_pids))
@@ -626,6 +710,9 @@ class NativeEngineManager:
             self._loaded_checkpoint = None
             self._loaded_vae = None
             self._loaded_modules = []
+            self._worker_used_compile = False
+            self._worker_compile_enabled = False
+            self._worker_compile_requested_pending = False
             self._vram = {
                 "cuda": self._vram.get("cuda", False),
                 "allocated_mb": 0,
