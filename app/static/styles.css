@@ -3570,3 +3570,129 @@ a.btn:focus-visible {
   .nav-mode-btn { padding-left: 12px; padding-right: 12px; }
   .brand-sub { display: none; }
 }
+
+/* Generate → Single: lock workspace to viewport; only left controls scroll */
+@media (min-width: 1081px) {
+  html:has(#view-generate.active > #genSubView-single:not(.hidden)),
+  body:has(#view-generate.active > #genSubView-single:not(.hidden)) {
+    height: 100%;
+    overflow: hidden;
+  }
+  body:has(#view-generate.active > #genSubView-single:not(.hidden)) {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+  }
+  body:has(#view-generate.active > #genSubView-single:not(.hidden)) > .topbar {
+    flex: 0 0 auto;
+  }
+  body:has(#view-generate.active > #genSubView-single:not(.hidden)) > main.container {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 12px;
+    overflow: hidden;
+  }
+  #view-generate.active:has(> #genSubView-single:not(.hidden)) {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  #view-generate > #genTopActionBar,
+  #view-generate > #genSubViewTabs {
+    flex: 0 0 auto;
+  }
+
+  #view-generate > #genSubView-single:not(.hidden) {
+    flex: 1 1 0;
+    min-height: 0;
+    align-items: stretch;
+    grid-template-rows: minmax(0, 1fr);
+    overflow: hidden;
+  }
+  #genSubView-single > .gen-controls-col {
+    height: 100%;
+    max-height: 100%;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  #genSubView-single > .gen-controls-col > * {
+    flex-shrink: 0;
+  }
+
+  #genSubView-single > .gen-output-col {
+    position: static;
+    align-self: stretch;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+  }
+  #genSubView-single .gen-output-card {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  #genSubView-single .gen-output-card > .card-head-row {
+    flex: 0 0 auto;
+  }
+
+  #genSubView-single #genGallery {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow: hidden;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    align-content: stretch;
+  }
+  /* Future-proof multi-image grids if batches are rendered in Latest Output */
+  #genSubView-single #genGallery:has(> .gen-card:nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #genSubView-single #genGallery:has(> .gen-card:nth-child(3)) { grid-template-rows: repeat(2, minmax(0, 1fr)); }
+  #genSubView-single #genGallery:has(> .gen-card:nth-child(5)) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #genSubView-single #genGallery:has(> .gen-card:nth-child(7)) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+
+  #genSubView-single #genGallery > .gen-card {
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    overflow: hidden;
+  }
+  #genSubView-single #genGallery .gen-card-img-wrap {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+  #genSubView-single #genGallery .gen-card-img-wrap img,
+  #genSubView-single .gen-gallery-single .gen-card-img-wrap img,
+  #genSubView-single .gen-live-output-card img {
+    width: auto;
+    height: auto;
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+  }
+  #genSubView-single #genGallery > .gen-card > .gen-card-body {
+    flex: 0 0 auto;
+  }
+  #genSubView-single #genGallery > .empty-state {
+    align-self: center;
+    justify-self: stretch;
+  }
+}
+
+/* Keep the sticky Generate action bar in normal flow while Single is locked to the viewport:
+   main.container becomes a scroll container (overflow: hidden), so sticky top: 64px pushed the
+   bar down over the sub-view tabs. The page cannot scroll here, so static is visually identical. */
+@media (min-width: 1081px) {
+  body:has(#view-generate.active > #genSubView-single:not(.hidden)) #view-generate > #genTopActionBar {
+    position: static;
+  }
+}
