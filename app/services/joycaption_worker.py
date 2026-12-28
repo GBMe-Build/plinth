@@ -40,6 +40,28 @@ TAGS_PROMPT = (
     "Output only the comma-separated tags."
 )
 
+SDXL_TAGS_PROMPT = (
+    "Write a comma-separated list of concise, natural descriptive tags for this image, including "
+    "pose, camera angle, framing, expression, clothing, lighting, and background. "
+    "Do NOT include score_* or rating_* tags. Output only the comma-separated tags."
+)
+
+ILLUSTRIOUS_TAGS_PROMPT = (
+    "Write a comma-separated list of clean Danbooru tags describing this image objectively, including "
+    "subject count, pose, camera angle, framing, expression, clothing, lighting, and background. "
+    "Do NOT include score_* or rating_* tags. Output only the comma-separated Danbooru tags."
+)
+
+
+def tags_prompt_for_family(model_family: str) -> str:
+    """Return the family-appropriate tag prompt (rating_* only for Pony)."""
+    fam = (model_family or "sdxl").strip().lower()
+    if fam == "pony":
+        return TAGS_PROMPT
+    if fam == "illustrious":
+        return ILLUSTRIOUS_TAGS_PROMPT
+    return SDXL_TAGS_PROMPT
+
 
 def sentence_prompt_for_goal(training_goal: str) -> str:
     """Pick the JoyCaption description prompt for the project's Training Goal."""
@@ -50,24 +72,37 @@ def emit(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
 
-def parse_tags_and_rating(raw_text: str, default_rating: str = "rating_safe") -> tuple[list[str], str]:
+def parse_tags_and_rating(
+    raw_text: str,
+    default_rating: str = "rating_safe",
+    model_family: str = "sdxl",
+) -> tuple[list[str], str]:
+    fam = (model_family or "sdxl").strip().lower()
+    is_pony = fam == "pony"
     cleaned = raw_text.replace("\n", ",").strip()
     parts = [p.strip().lower() for p in cleaned.split(",") if p.strip()]
-    rating = default_rating
+    rating = default_rating if is_pony else ""
     tags: list[str] = []
     seen: set[str] = set()
     for part in parts:
         norm = re.sub(r"\s+", " ", part).strip(" .;")
         if not norm:
             continue
+        if norm.startswith("score_"):
+            continue
         if norm in ("rating_safe", "rating:safe", "safe", "general"):
-            rating = "rating_safe"
+            if is_pony:
+                rating = "rating_safe"
             continue
         if norm in ("rating_questionable", "rating:questionable", "questionable", "sensitive"):
-            rating = "rating_questionable"
+            if is_pony:
+                rating = "rating_questionable"
             continue
         if norm in ("rating_explicit", "rating:explicit", "explicit", "nsfw"):
-            rating = "rating_explicit"
+            if is_pony:
+                rating = "rating_explicit"
+            continue
+        if norm.startswith("rating_"):
             continue
         if norm not in seen:
             seen.add(norm)
@@ -80,6 +115,7 @@ def run_mock(
     default_rating: str,
     training_goal: str = "person",
     tags_only: bool = False,
+    model_family: str = "sdxl",
 ) -> None:
     total = len(items)
     for idx, item in enumerate(items, start=1):
@@ -110,7 +146,7 @@ def run_mock(
                 "image_id": item["id"],
                 "sentence": sentence,
                 "tags": tags,
-                "rating": default_rating,
+                "rating": default_rating if (model_family or "sdxl").strip().lower() == "pony" else "",
             }
         )
 
@@ -120,6 +156,7 @@ def run_joycaption(
     default_rating: str,
     training_goal: str = "person",
     tags_only: bool = False,
+    model_family: str = "sdxl",
 ) -> None:
     import torch
     from PIL import Image
@@ -178,8 +215,8 @@ def run_joycaption(
             else:
                 sentence = ask(rgb, sentence_prompt_for_goal(training_goal), max_new_tokens=110)
                 sentence = re.sub(r"\s+", " ", sentence).strip().rstrip(".")
-            raw_tags = ask(rgb, TAGS_PROMPT, max_new_tokens=120)
-            tags, rating = parse_tags_and_rating(raw_tags, default_rating=default_rating)
+            raw_tags = ask(rgb, tags_prompt_for_family(model_family), max_new_tokens=120)
+            tags, rating = parse_tags_and_rating(raw_tags, default_rating=default_rating, model_family=model_family)
 
         emit(
             {
@@ -205,6 +242,7 @@ def main() -> int:
     parser.add_argument("--default-rating", default="rating_safe")
     parser.add_argument("--mock", action="store_true", help="Run deterministic mock tagger (CPU/dev)")
     parser.add_argument("--training-goal", default="person", help="Training goal (person, detail, style, pose)")
+    parser.add_argument("--model-family", default="sdxl", help="Model family (sdxl, pony, illustrious)")
     parser.add_argument(
         "--tags-only",
         action="store_true",
@@ -217,9 +255,9 @@ def main() -> int:
 
     try:
         if args.mock:
-            run_mock(items, args.default_rating, args.training_goal, args.tags_only)
+            run_mock(items, args.default_rating, args.training_goal, args.tags_only, args.model_family)
         else:
-            run_joycaption(items, args.default_rating, args.training_goal, args.tags_only)
+            run_joycaption(items, args.default_rating, args.training_goal, args.tags_only, args.model_family)
         emit({"type": "done", "count": len(items)})
         return 0
     except Exception as exc:

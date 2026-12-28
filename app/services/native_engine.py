@@ -529,7 +529,23 @@ class NativeEngineManager:
                 if f.is_file() and f.suffix.lower() in (".safetensors", ".ckpt") and not f.name.startswith("."):
                     if ".kohya_cache" in f.parts:
                         continue
-                    out.append({"title": f.name, "model_name": f.stem, "filename": f.name, "path": str(f.resolve())})
+                    try:
+                        from app.services.safetensors_io import detect_model_family
+
+                        det = detect_model_family(path=f)
+                        fam = det.get("family", "sdxl")
+                        arch = det.get("architecture", "sdxl")
+                    except Exception:
+                        fam = "sdxl"
+                        arch = "sdxl"
+                    out.append({
+                        "title": f.name,
+                        "model_name": f.stem,
+                        "filename": f.name,
+                        "path": str(f.resolve()),
+                        "model_family": fam,
+                        "architecture": arch,
+                    })
         return out
 
     def list_local_upscalers(self) -> list[str]:
@@ -840,7 +856,7 @@ class NativeEngineManager:
                 "height": int(payload.get("height", 1152)),
                 "steps": int(payload.get("steps", 28)),
                 "cfg_scale": float(payload.get("cfg_scale", 6.5)),
-                "clip_skip": int(payload.get("clip_skip") or ov.get("CLIP_stop_at_last_layers") or 2),
+                "clip_skip": payload.get("clip_skip") if payload.get("clip_skip") not in (None, "") else (ov.get("CLIP_stop_at_last_layers") or "auto"),
                 "seed": int(payload["seed"]) if payload.get("seed") is not None else -1,
                 "n_iter": int(payload.get("n_iter", 1)),
                 "enable_hr": bool(payload.get("enable_hr", False)),
@@ -947,7 +963,7 @@ class NativeEngineManager:
                 "scheduler": payload.get("scheduler") or "Automatic",
                 "steps": int(payload.get("steps", 28)),
                 "cfg_scale": float(payload.get("cfg_scale", 6.5)),
-                "clip_skip": int(payload.get("clip_skip") or ov.get("CLIP_stop_at_last_layers") or 2),
+                "clip_skip": payload.get("clip_skip") if payload.get("clip_skip") not in (None, "") else (ov.get("CLIP_stop_at_last_layers") or "auto"),
                 "seed": int(payload["seed"]) if payload.get("seed") is not None else -1,
                 "hr_scale": float(payload.get("hr_scale", 1.5)),
                 "hr_upscaler": payload.get("hr_upscaler") or "Latent",

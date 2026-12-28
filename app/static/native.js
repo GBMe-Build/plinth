@@ -595,7 +595,7 @@
       scheduler: p.scheduler || "Automatic",
       steps: p.steps || 28,
       cfg_scale: p.cfg_scale || 6.5,
-      clip_skip: ($("genClipSkip") && $("genClipSkip").value !== "auto") ? (Number($("genClipSkip").value) || 2) : 2,
+      clip_skip: ($("genClipSkip") && $("genClipSkip").value !== "auto") ? (Number($("genClipSkip").value) || 1) : "auto",
       width: p.width || 832,
       height: p.height || 1152,
       seed: p.seed !== undefined ? Number(p.seed) : -1,

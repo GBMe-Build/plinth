@@ -642,8 +642,9 @@ def run_training(cfg: dict[str, Any]) -> int:
     output_dir = Path(cfg["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
     slug = str(cfg["slug"])
-    model_family = str(cfg.get("model_family", "pony")).lower()
-    clip_skip = 2 if model_family in ("pony", "illustrious") else 1
+    model_family = str(cfg.get("model_family") or "sdxl").lower()
+    # Kohya sd-scripts uses penultimate hidden_states[-2] uniformly across all SDXL-architecture families.
+    clip_skip = 2
 
     target_w = int(cfg.get("resolution_width", 832))
     target_h = int(cfg.get("resolution_height", 1152))
@@ -818,6 +819,16 @@ def run_training(cfg: dict[str, Any]) -> int:
     emit_event({"event": "cache", "phase": "loading_model", "done": 0, "total": 1, "cache_hit": False})
     log_line(f"Loading checkpoint: {Path(ckpt_path).name}")
 
+    from app.services.safetensors_io import detect_model_family
+
+    ckpt_det = detect_model_family(path=Path(ckpt_path))
+    if not ckpt_det.get("is_sdxl_compatible"):
+        arch = ckpt_det.get("architecture") or ckpt_det.get("family") or "unknown"
+        raise RuntimeError(
+            f"Unsupported training checkpoint architecture '{arch}' for '{Path(ckpt_path).name}'. "
+            "Plinth's native LoRA trainer requires an SDXL-architecture checkpoint (Standard SDXL, Pony, or Illustrious/NoobAI)."
+        )
+
     pipe = StableDiffusionXLPipeline.from_single_file(
         ckpt_path,
         torch_dtype=torch.bfloat16,
@@ -841,7 +852,7 @@ def run_training(cfg: dict[str, Any]) -> int:
     # Determine prediction type (epsilon vs v_prediction)
     pred_type = str(cfg.get("prediction_type") or noise_scheduler.config.prediction_type or "epsilon")
     noise_scheduler.config.prediction_type = pred_type
-    log_line(f"Prediction type: {pred_type} · CLIP skip: {clip_skip}")
+    log_line(f"Prediction type: {pred_type} · Family: {model_family} · CLIP hidden state: penultimate (-2)")
 
     # ------------------------------------------------------------------
     # 4. Dataset-Hash Disk + GPU-Resident Latent & TE Pre-Caching
@@ -1017,9 +1028,8 @@ def run_training(cfg: dict[str, Any]) -> int:
                         if c_idx == 0:
                             pooled_first = out[0]
                     else:
-                        # CLIP-L: penultimate (-2) for standard SDXL/Pony, honor deeper clip_skip > 2
-                        hs_idx = -max(2, clip_skip)
-                        hidden = out.hidden_states[hs_idx]
+                        # Uniform penultimate hidden state (-2) across all SDXL families (matches Kohya sd-scripts)
+                        hidden = out.hidden_states[-2]
                     chunk_embeds.append(hidden)
 
                 return strip_inner_chunk_bos_eos(chunk_embeds), pooled_first
@@ -1042,7 +1052,7 @@ def run_training(cfg: dict[str, Any]) -> int:
     if not train_te:
         n_variants = DEFAULT_CACHED_CAPTION_VARIANTS if (shuffle_tags or tag_dropout_rate > 0.0) else 1
         te_key = hashlib.sha256(
-            f"te_v3|{dataset_sha}|{_file_fingerprint(ckpt_path)}|cs={clip_skip}|kt={keep_tokens}|"
+            f"te_v4|{dataset_sha}|{_file_fingerprint(ckpt_path)}|hs=-2|kt={keep_tokens}|"
             f"sh={int(shuffle_tags)}|td={tag_dropout_rate}|nv={n_variants}".encode("utf-8")
         ).hexdigest()[:20]
         te_cache_path = cache_root / f"te_{te_key}.pt"

@@ -61,15 +61,26 @@ def compute_prompt_hash(prompt: str) -> str:
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
-def infer_model_family(checkpoint: str = "", prompt: str = "") -> str:
-    """Infer 'pony' vs 'sdxl' from checkpoint filename or prompt text."""
-    ck = str(checkpoint or "").lower()
-    pr = str(prompt or "").lower()
-    if any(tok in ck for tok in ("pony", "realtastic", "pdxl", "autismmix", "cyberrealistic_pony")):
-        return "pony"
-    if any(tok in pr for tok in ("score_9", "score_8_up", "score_7_up", "source_pony")):
-        return "pony"
-    return "sdxl"
+def infer_model_family(
+    checkpoint: str = "",
+    prompt: str = "",
+    *,
+    path: Optional[Any] = None,
+    manual_override: Optional[str] = None,
+) -> str:
+    """Infer checkpoint model family ('sdxl', 'pony', 'illustrious', ...) via unified detector.
+
+    Prompt text is intentionally ignored so prompt keywords can never override checkpoint family.
+    """
+    _ = prompt
+    from app.services.safetensors_io import detect_model_family
+
+    det = detect_model_family(
+        path=path,
+        filename=str(checkpoint or ""),
+        manual_override=manual_override,
+    )
+    return str(det.get("family") or "sdxl")
 
 
 def _normalize_ckpt_name(name: str) -> str:
@@ -129,7 +140,11 @@ def filter_and_weight_ratings(
       - other checkpoints in same model_family: 0.35, dropping to 0.0 once active checkpoint
         itself has >= 5 up AND >= 5 down.
     """
-    target_family = (model_family or "sdxl").strip().lower()
+    raw_fam = (model_family or "").strip().lower()
+    if raw_fam in ("", "auto", "automatic"):
+        target_family = infer_model_family(active_checkpoint) if active_checkpoint else "sdxl"
+    else:
+        target_family = raw_fam
     active_ckpt_norm = _normalize_ckpt_name(active_checkpoint)
     active_lora_set = _lora_name_set(active_loras)
 
@@ -218,10 +233,16 @@ def evaluate_steering_readiness(
     active_loras: Optional[Sequence[Any]] = None,
 ) -> dict[str, Any]:
     """Evaluate whether live steering has enough ratings to activate."""
-    if model_family:
+    raw_fam = (model_family or "").strip().lower()
+    resolved_fam = (
+        (infer_model_family(active_checkpoint) if active_checkpoint else "")
+        if raw_fam in ("", "auto", "automatic")
+        else raw_fam
+    )
+    if resolved_fam:
         weighted, scope_meta = filter_and_weight_ratings(
             ratings,
-            model_family=model_family,
+            model_family=resolved_fam,
             active_checkpoint=active_checkpoint,
             active_loras=active_loras,
         )

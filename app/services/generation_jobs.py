@@ -20,6 +20,7 @@ from app.services.gallery_store import gallery_store
 from app.services.gpu_coordinator import GpuBusyError
 from app.services.native_engine import native_engine
 from app.services.native_prompt import extract_loras_and_clean_prompt
+from app.services.safetensors_io import resolve_clip_skip
 
 
 def build_txt2img_response(
@@ -60,7 +61,7 @@ def build_txt2img_response(
             "scheduler": payload.get("scheduler") or "Automatic",
             "steps": int(payload.get("steps", 28)),
             "cfg_scale": float(payload.get("cfg_scale", 6.5)),
-            "clip_skip": int(payload.get("clip_skip") or ov.get("CLIP_stop_at_last_layers") or 2),
+            "clip_skip": resolve_clip_skip(payload.get("clip_skip") or ov.get("CLIP_stop_at_last_layers"), model_family=payload.get("model_family"), checkpoint_path=res.get("checkpoint_path"), filename=ckpt_name),
             "width": int(payload.get("width", 832)),
             "height": int(payload.get("height", 1152)),
             "seed": used_seed,
@@ -137,7 +138,7 @@ def build_hires_fix_response(body: dict[str, Any], res: dict[str, Any]) -> dict[
             "scheduler": body.get("scheduler") or "Automatic",
             "steps": int(body.get("steps", 28)),
             "cfg_scale": float(body.get("cfg_scale", 6.5)),
-            "clip_skip": int(body.get("clip_skip", 2)),
+            "clip_skip": resolve_clip_skip(body.get("clip_skip"), model_family=body.get("model_family"), checkpoint_path=res.get("checkpoint_path"), filename=ckpt_name),
             "width": int(res.get("target_width") or body.get("width", 832)),
             "height": int(res.get("target_height") or body.get("height", 1152)),
             "seed": used_seed,

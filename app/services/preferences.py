@@ -234,8 +234,8 @@ class PreferenceStore:
         paired_count = self._count_pairs(records)
 
         fam = str(model_family or "").strip().lower()
-        if not fam and checkpoint:
-            fam = infer_model_family(checkpoint, "")
+        if fam in ("", "auto", "automatic"):
+            fam = infer_model_family(checkpoint) if checkpoint else ""
 
         readiness = evaluate_steering_readiness(
             records,
@@ -327,8 +327,8 @@ class PreferenceStore:
                 source = "generate"
 
             model_family = str(payload.get("model_family") or "").strip().lower()
-            if model_family not in ("pony", "sdxl"):
-                model_family = infer_model_family(checkpoint, prompt)
+            if model_family not in ("pony", "sdxl", "illustrious"):
+                model_family = infer_model_family(checkpoint)
 
             prompt_hash = compute_prompt_hash(prompt)
             timestamp = str(payload.get("timestamp") or _utc_now_iso())
@@ -592,7 +592,7 @@ class PreferenceStore:
                             "project_slug": slug,
                             "cropped_dir": cropped_dir,
                             "base_model_path": str(proj.get("base_model_path") or ""),
-                            "model_family": str(proj.get("model_family") or "pony"),
+                            "model_family": str(proj.get("model_family") or "sdxl"),
                         }
                     )
 
@@ -636,6 +636,8 @@ class PreferenceStore:
         replay_cropped_dir = ""
         base_checkpoint = str(payload.get("base_checkpoint") or "").strip()
         model_family = str(payload.get("model_family") or "").strip().lower()
+        if model_family in ("auto", "automatic"):
+            model_family = ""
 
         existing_names: set[str] = {p.get("slug", "") for p in project_store.list_projects()}
         if paths["loras"].is_dir():
@@ -912,7 +914,7 @@ class PreferenceStore:
             "name": raw_name,
             "trigger_word": slug,
             "training_goal": "person",
-            "model_family": model_family or "pony",
+            "model_family": model_family or "sdxl",
             "base_model_path": base_model_path or str(paths["checkpoints"] / DEFAULT_CHECKPOINT["filename"]),
             "vae_mode": "baked",
             "vae_path": "",

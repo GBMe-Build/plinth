@@ -478,6 +478,8 @@ class CaptionJobManager:
             rating_default,
         ]
         cmd.extend(["--training-goal", training_goal or "person"])
+        _proj = project_store.load_project(slug) or {}
+        cmd.extend(["--model-family", str(_proj.get("model_family") or "sdxl")])
         if mock_mode:
             cmd.append("--mock")
         if tags_only:
@@ -586,7 +588,7 @@ class CaptionJobManager:
 
         goal = project.get("training_goal", "person")
         focus_note = project.get("focus_note", "")
-        model_family = project.get("model_family", "pony")
+        model_family = project.get("model_family", "sdxl")
         trigger = project.get("trigger_word", "ohwx")
 
         if strip_goal_tags:

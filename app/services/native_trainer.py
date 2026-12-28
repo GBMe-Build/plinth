@@ -81,7 +81,7 @@ class NativeTrainingRunner:
         samples = list_sample_images(dirs["output"])
 
         trigger = (project or {}).get("trigger_word", "ohwx")
-        family = (project or {}).get("model_family", "pony")
+        family = (project or {}).get("model_family", "sdxl")
 
         # Load persisted per-epoch face similarity scores + recommended best epoch (if present)
         persisted_scores: dict[int, float] = {}
@@ -271,7 +271,7 @@ class NativeTrainingRunner:
             "stop_flag_path": str(stop_flag),
             "base_model_path": str(project.get("base_model_path") or ""),
             "vae_path": str(project.get("vae_path") or "") if project.get("vae_mode") != "baked" else "",
-            "model_family": str(project.get("model_family") or "pony"),
+            "model_family": str(project.get("model_family") or "sdxl"),
             "training_goal": str(project.get("training_goal") or "person"),
             "training_routine": resolve_training_routine(ov.get("training_routine"), project.get("training_goal")),
             "dataset_sha256": str(project.get("dataset_sha256") or ""),

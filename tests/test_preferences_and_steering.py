@@ -63,7 +63,8 @@ def test_prompt_hash_strips_loras_and_pony_boilerplate():
     assert strip_lora_tags("portrait, <lora:abc:0.7>, studio lighting") == "portrait, studio lighting"
     assert infer_model_family("RealTastic_Pro_V2.safetensors", "portrait") == "pony"
     assert infer_model_family("juggernautXL_v9.safetensors", "portrait") == "sdxl"
-    assert infer_model_family("custom.safetensors", "score_9, score_8_up, portrait") == "pony"
+    # Prompt text must never override checkpoint family
+    assert infer_model_family("custom.safetensors", "score_9, score_8_up, portrait") == "sdxl"
 
 
 def test_rating_crud_toggle_and_persistence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

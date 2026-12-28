@@ -161,7 +161,7 @@ class ProjectStore:
             "slug": slug,
             "name": payload["name"].strip(),
             "trigger_word": payload.get("trigger_word", "ohwx woman").strip(),
-            "model_family": payload.get("model_family", "pony"),
+            "model_family": payload.get("model_family", "sdxl"),
             "training_goal": payload.get("training_goal", "person"),
             "focus_note": payload.get("focus_note", "").strip(),
             "base_model_path": payload.get("base_model_path") or existing.get("base_model_path") or default_ckpt,

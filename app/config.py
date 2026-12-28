@@ -13,7 +13,7 @@ DEFAULT_CHECKPOINT = {
     "version_id": "3522815",
     "file_id": "3441677",
     "filename": "RealTastic_Pro_V2.safetensors",
-    "model_family": "pony",
+    "model_family": "sdxl",
     "baked_vae": True,
     "default_width": 832,
     "default_height": 1152,
@@ -31,9 +31,9 @@ SDXL_FP16_FIX_VAE = {
 JOYCAPTION_MODEL_ID = "fancyfeast/llama-joycaption-beta-one-hf-llava"
 
 RESOLUTION_PRESETS = [
-    {"label": "Portrait (RealTastic Pro)", "width": 832, "height": 1152},
+    {"label": "Portrait (SDXL)", "width": 832, "height": 1152},
     {"label": "Square (SDXL)", "width": 1024, "height": 1024},
-    {"label": "Landscape (RealTastic Pro)", "width": 1152, "height": 832},
+    {"label": "Landscape (SDXL)", "width": 1152, "height": 832},
     {"label": "Portrait (3:4)", "width": 896, "height": 1152},
     {"label": "Landscape (4:3)", "width": 1152, "height": 896},
 ]

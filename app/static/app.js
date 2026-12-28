@@ -9,7 +9,7 @@ const state = {
   readiness: null,
   selectedImageId: null,
   selectedCaptionId: null,
-  modelFamily: "pony",
+  modelFamily: "sdxl",
   trainingGoal: "person",
   vaeMode: "baked",
   // Interactive cropper canvas state
@@ -376,7 +376,7 @@ async function loadProject(slug) {
   $("baseModelPath").value = state.project.base_model_path || "";
   $("targetWidth").value = state.project.target_width || 832;
   $("targetHeight").value = state.project.target_height || 1152;
-  setModelFamily(state.project.model_family || "pony");
+  setModelFamily(state.project.model_family || "sdxl");
   setTrainingGoal(state.project.training_goal || "person");
   setVaeMode(state.project.vae_mode || "baked");
   if (state.project.vae_path) $("customVaePath").value = state.project.vae_path;
@@ -526,18 +526,108 @@ async function restoreUiAfterReload() {
    STEP 1: SETUP & MODEL DOWNLOADS
    ======================================================================== */
 
+const FAMILY_LABELS = {
+  sdxl: "Standard SDXL",
+  pony: "Pony",
+  illustrious: "Illustrious",
+  sd15: "SD 1.5",
+  flux_dit: "Flux (Unsupported)",
+  sd3: "SD 3 (Unsupported)",
+  unknown: "Unknown",
+};
+
+const FAMILY_PROMPT_PLACEHOLDERS = {
+  sdxl: {
+    pos: "Natural-language prompt (e.g. a candid portrait in soft natural window light)… Ctrl/Cmd+Enter to generate.",
+    neg: "blurry, low quality, deformed, bad anatomy, artifacts, watermark…",
+  },
+  pony: {
+    pos: "score_9, score_8_up, score_7_up, photo, realistic, … Ctrl/Cmd+Enter to generate.",
+    neg: "cartoon, anime, 3d render, plastic skin, blurry, deformed, bad anatomy, watermark…",
+  },
+  illustrious: {
+    pos: "masterpiece, best quality, newest, 1girl, … Ctrl/Cmd+Enter to generate.",
+    neg: "lowres, bad anatomy, bad hands, worst quality, low quality, blurry, watermark, signature…",
+  },
+};
+
+function detectClientModelFamily(ckptNameOrObj) {
+  if (ckptNameOrObj && typeof ckptNameOrObj === "object" && ckptNameOrObj.model_family) {
+    return String(ckptNameOrObj.model_family).toLowerCase();
+  }
+  const low = String(ckptNameOrObj || "").toLowerCase();
+  if (!low) return "sdxl";
+  if (/(?:^|[^a-z0-9])flux(?:[^a-z0-9]|$)/.test(low)) return "flux_dit";
+  if (/(?:^|[^a-z0-9])sd3(?:.5)?(?:[^a-z0-9]|$)/.test(low)) return "sd3";
+  if (/(pony|pdxl|realtastic|autismmix|cyberrealistic_pony)/.test(low)) return "pony";
+  if (/(illustrious|noobai|noob[-_]ai|ilxl|[-_]il[-_])/.test(low)) return "illustrious";
+  if (/(sd15|sd[-_ ]?1.5|v1[-_]5)/.test(low)) return "sd15";
+  return "sdxl";
+}
+
+function getSelectedGenFamily() {
+  const modelSel = $("genModelSelect");
+  const val = modelSel ? modelSel.value : "";
+  const map = state.genCheckpointFamilies || {};
+  if (val && map[val]) return map[val];
+  return detectClientModelFamily(val);
+}
+
+function updateGenFamilyBadge() {
+  const fam = getSelectedGenFamily();
+  const badge = $("genFamilyBadge");
+  if (badge) {
+    const label = FAMILY_LABELS[fam] || "SDXL";
+    badge.textContent = label;
+    badge.classList.remove("slate", "cobalt", "emerald", "amber");
+    badge.classList.add(fam === "pony" ? "cobalt" : fam === "illustrious" ? "emerald" : "slate");
+    badge.title = "Detected family: " + label + " (Auto CLIP skip: " + ((fam === "pony" || fam === "illustrious") ? "2" : "1") + ")";
+  }
+  const ph = FAMILY_PROMPT_PLACEHOLDERS[fam] || FAMILY_PROMPT_PLACEHOLDERS.sdxl;
+  const posEl = $("genPrompt");
+  const negEl = $("genNegPrompt");
+  if (posEl) posEl.placeholder = ph.pos;
+  if (negEl) negEl.placeholder = ph.neg;
+}
+
+function updateStep1FamilyDetected(ckptPathOrName) {
+  const fam = detectClientModelFamily(ckptPathOrName);
+  const el = $("modelFamilyDetected");
+  if (el) {
+    if (ckptPathOrName) {
+      el.textContent = "Detected: " + (FAMILY_LABELS[fam] || "Standard SDXL");
+      el.classList.remove("hidden");
+    } else {
+      el.classList.add("hidden");
+    }
+  }
+  if (state.modelFamily === "auto" && $("ponyScoreToggleWrap")) {
+    $("ponyScoreToggleWrap").classList.toggle("hidden", fam !== "pony");
+  }
+}
+
+function resolvedStep1ModelFamily() {
+  if (state.modelFamily && state.modelFamily !== "auto") return state.modelFamily;
+  const ckpt = ($("baseModelPath") && $("baseModelPath").value) || ($("localCheckpointSelect") && $("localCheckpointSelect").value) || "";
+  const det = detectClientModelFamily(ckpt);
+  return (det === "pony" || det === "illustrious" || det === "sdxl") ? det : "sdxl";
+}
+
 function setModelFamily(val) {
-  state.modelFamily = val;
+  const normalized = (val === "auto" || val === "pony" || val === "illustrious" || val === "sdxl") ? val : "sdxl";
+  state.modelFamily = normalized;
   document.querySelectorAll("#modelFamilyGroup .seg-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.value === val);
+    b.classList.toggle("active", b.dataset.value === normalized);
   });
   const hints = {
+    auto: "Auto detects the family from your selected checkpoint (defaults to Standard SDXL).",
     pony: "Pony uses rating tags & photo/realistic prefix (score tags off by default).",
-    sdxl: "Standard SDXL uses clean natural language + booru tags without Pony rating/score tags.",
-    illustrious: "Illustrious uses clean trigger + sentence + booru tags without Pony score tags.",
+    sdxl: "Standard SDXL uses clean natural language + descriptive tags without Pony rating/score tags.",
+    illustrious: "Illustrious uses clean Danbooru tags without Pony score/rating tags.",
   };
-  $("modelFamilyHint").textContent = hints[val] || "";
-  $("ponyScoreToggleWrap").classList.toggle("hidden", val !== "pony");
+  if ($("modelFamilyHint")) $("modelFamilyHint").textContent = hints[normalized] || "";
+  const effFam = resolvedStep1ModelFamily();
+  if ($("ponyScoreToggleWrap")) $("ponyScoreToggleWrap").classList.toggle("hidden", effFam !== "pony");
 }
 
 const GOAL_HINTS = {
@@ -576,7 +666,7 @@ async function saveSetup(advance = true) {
   const payload = {
     name,
     trigger_word: trigger,
-    model_family: state.modelFamily,
+    model_family: resolvedStep1ModelFamily(),
     training_goal: state.trainingGoal,
     focus_note: $("focusNote").value.trim(),
     base_model_path: $("baseModelPath").value.trim(),
@@ -2121,6 +2211,7 @@ function wireEvents() {
   $("refreshModelsBtn").onclick = refreshLocalModels;
   $("localCheckpointSelect").onchange = (e) => {
     if (e.target.value) $("baseModelPath").value = e.target.value;
+    updateStep1FamilyDetected(e.target.value);
   };
   $("localVaeSelect").onchange = (e) => {
     if (e.target.value) $("customVaePath").value = e.target.value;
@@ -2709,22 +2800,26 @@ async function refreshForgeState() {
       const prev = modelSel.value;
       const ckpts = Array.isArray(data.checkpoints) ? data.checkpoints : [];
       modelSel.innerHTML = "";
+      state.genCheckpointFamilies = {};
       if (!ckpts.length) {
         const opt = document.createElement("option");
         opt.value = "";
-        opt.textContent = "No checkpoints found in /workspace/models/checkpoints";
+        opt.textContent = "No local checkpoints found";
         modelSel.appendChild(opt);
       } else {
         ckpts.forEach((m) => {
+          const key = m.filename || m.title;
+          state.genCheckpointFamilies[key] = m.model_family || detectClientModelFamily(key);
           const opt = document.createElement("option");
-          opt.value = m.filename || m.title;
-          opt.textContent = m.filename || m.title;
+          opt.value = key;
+          opt.textContent = key;
           modelSel.appendChild(opt);
         });
         if (prev && Array.from(modelSel.options).some((o) => o.value === prev)) {
           modelSel.value = prev;
         }
       }
+      updateGenFamilyBadge();
     }
 
     // LoRAs (with saved trigger words & recommended weights)
@@ -3272,8 +3367,8 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
       ? state.genExtraModules.map((m) => m.filename || m.name).filter(Boolean)
       : [];
     payload.loras = Array.isArray(state.genLoras) ? state.genLoras.map(loraPayloadEntry) : [];
-    const csRaw = $("genClipSkip") ? $("genClipSkip").value : "2";
-    payload.clip_skip = (csRaw && csRaw !== "auto") ? (Number(csRaw) || 2) : 2;
+    const csRaw = $("genClipSkip") ? $("genClipSkip").value : "auto";
+    payload.clip_skip = (csRaw && csRaw !== "auto") ? (Number(csRaw) || 1) : "auto";
     payload.enable_face_detailer = Boolean($("genEnableFaceDetailer") && $("genEnableFaceDetailer").checked);
     payload.face_denoise = $("genFaceDenoise") ? Number($("genFaceDenoise").value || 0.4) : 0.4;
     payload.face_steps = $("genFaceSteps") ? Number($("genFaceSteps").value || 16) : 16;
@@ -3626,7 +3721,7 @@ async function applyHiresFixToGalleryItem(item) {
   }
   try {
     const imageData = await imageSrcToDataUrl(sourceUrl);
-    const hrClipRaw = $("genClipSkip") ? $("genClipSkip").value : "2";
+    const hrClipRaw = $("genClipSkip") ? $("genClipSkip").value : "auto";
     const hrBody = isNativeHr
       ? {
           image_b64: imageData,
@@ -3640,7 +3735,7 @@ async function applyHiresFixToGalleryItem(item) {
           scheduler: (item.params && item.params.scheduler) || ($("genSchedulerSelect") ? $("genSchedulerSelect").value : "Automatic"),
           steps: (item.params && item.params.steps) || Number($("genSteps") ? $("genSteps").value : 28),
           cfg_scale: (item.params && item.params.cfg_scale) || Number($("genCfg") ? $("genCfg").value : 6.5),
-          clip_skip: (hrClipRaw && hrClipRaw !== "auto") ? (Number(hrClipRaw) || 2) : 2,
+          clip_skip: (hrClipRaw && hrClipRaw !== "auto") ? (Number(hrClipRaw) || 1) : "auto",
           width: srcW,
           height: srcH,
           target_width: targetW,
@@ -4187,6 +4282,7 @@ function wirePlinthEvents() {
     $("genModelSelect").onchange = (e) => {
       const model = e.target.value;
       if (!model) return;
+      updateGenFamilyBadge();
       syncActiveModelState();
       showToast("Selected checkpoint: " + model);
     };
@@ -4417,7 +4513,7 @@ document.addEventListener("DOMContentLoaded", initLightboxAndPresets);
    ======================================================================== */
 
 const MODEL_PRESETS = {
-  sdxl: { label: "SDXL / Pony", width: 832, height: 1152, cfg: 6.5, steps: 28, clipSkip: "2", sampler: "Euler a", scheduler: "Automatic" },
+  sdxl: { label: "SDXL", width: 832, height: 1152, cfg: 6.5, steps: 28, clipSkip: "auto", sampler: "Euler a", scheduler: "Automatic" },
   sd15: { label: "SD 1.5", width: 512, height: 768, cfg: 7.0, steps: 25, clipSkip: "2", sampler: "Euler a", scheduler: "Automatic" },
   flux: { label: "Flux", width: 896, height: 1152, cfg: 1.0, distilledCfg: 3.5, steps: 20, clipSkip: "auto", sampler: "Euler", scheduler: "Simple" },
 };
@@ -5085,7 +5181,7 @@ function syncProjectFieldsToUi(proj) {
   $("baseModelPath").value = proj.base_model_path || "";
   $("targetWidth").value = proj.target_width || 832;
   $("targetHeight").value = proj.target_height || 1152;
-  setModelFamily(proj.model_family || "pony");
+  setModelFamily(proj.model_family || "sdxl");
   setTrainingGoal(proj.training_goal || "person");
   setVaeMode(proj.vae_mode || "baked");
   if (proj.vae_path) $("customVaePath").value = proj.vae_path;
@@ -5115,7 +5211,7 @@ async function saveCurrentDatasetToPod() {
   const hasCropped = (state.project.images || []).some((im) => im.cropped);
   if (!hasCropped) return showToast("Apply crops first before saving this dataset to the pod.");
   const defaultName = state.project.name || state.project.slug;
-  const chosen = window.prompt("Snapshot name to save on pod (/workspace/plinth/datasets/):", defaultName);
+  const chosen = window.prompt("Snapshot name to save locally:", defaultName);
   if (chosen === null) return;
   try {
     const res = await api("/api/projects/" + encodeURIComponent(state.project.slug) + "/save-to-pod", {
@@ -5226,14 +5322,14 @@ async function refreshPodDatasetsList() {
           renderCaptionGallery();
           renderCaptionInspector();
           if (state.step === 4) refreshTrainingView();
-          showToast("Imported " + out.imported_count + " photos from pod snapshot '" + s.name + "'!", 4500);
+          showToast("Imported " + out.imported_count + " photos from snapshot '" + s.name + "'!", 4500);
         } catch (err) {
-          showToast("Import from pod failed: " + err.message, 5000);
+          showToast("Snapshot import failed: " + err.message, 5000);
         }
       };
 
       row.querySelector(".delete-snap-btn").onclick = async () => {
-        if (!window.confirm("Delete pod snapshot '" + s.name + "' from /workspace/plinth/datasets/?")) return;
+        if (!window.confirm("Delete saved snapshot '" + s.name + "'?")) return;
         try {
           await api("/api/pod-datasets/" + encodeURIComponent(s.slug), { method: "DELETE" });
           showToast("Deleted pod snapshot '" + s.name + "'.");

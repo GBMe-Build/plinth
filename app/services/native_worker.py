@@ -316,22 +316,33 @@ def _vram_stats_mb() -> dict[str, Any]:
 
 
 def _detect_checkpoint_arch(path: str) -> str:
-    """Return 'sdxl' or 'sd15' for a checkpoint path."""
-    try:
-        from app.services.safetensors_io import inspect_safetensors
+    """Return 'sdxl' or 'sd15' for a supported checkpoint, or raise a clear error for unsupported architectures."""
+    from app.services.safetensors_io import detect_model_family
 
-        info = inspect_safetensors(Path(path))
-        arch = str(info.get("architecture") or "").lower()
-        if arch == "sd15":
-            return "sd15"
-        if arch in ("sdxl", "pony", "illustrious"):
-            return "sdxl"
-    except Exception:
-        pass
-    low = Path(path).name.lower()
-    if "sd15" in low or "1.5" in low or "v1-5" in low:
+    det = detect_model_family(path=Path(path))
+    arch = str(det.get("architecture") or "unknown").lower()
+    fam = str(det.get("family") or "unknown").lower()
+    if arch == "sd15" or fam == "sd15":
         return "sd15"
-    return "sdxl"
+    if det.get("is_sdxl_compatible") or arch == "sdxl":
+        return "sdxl"
+    raise RuntimeError(
+        f"Unsupported checkpoint architecture '{arch}' for '{Path(path).name}'. "
+        "Plinth Native supports SDXL-family checkpoints (Standard SDXL, Pony, Illustrious/NoobAI) and SD 1.5; "
+        "Flux, SD3, and unknown checkpoint architectures cannot be loaded."
+    )
+
+
+def _resolve_generation_clip_skip(req: dict[str, Any], ckpt_path: str) -> int:
+    """Resolve generation clip_skip ('auto' -> 1 on Standard SDXL, 2 on Pony/Illustrious)."""
+    from app.services.safetensors_io import resolve_clip_skip
+
+    raw_cs = req.get("clip_skip", "auto")
+    return resolve_clip_skip(
+        raw_cs,
+        model_family=req.get("model_family"),
+        checkpoint_path=ckpt_path,
+    )
 
 
 def _latent_to_preview_b64(latents: Any, arch: str = "sdxl") -> Optional[str]:
@@ -3057,7 +3068,7 @@ class NativeWorker:
         height = round_to_8(req.get("height", 1152))
         steps = max(1, int(req.get("steps", 28)))
         cfg_scale = float(req.get("cfg_scale", 6.5))
-        clip_skip = int(req.get("clip_skip", 2))
+        clip_skip = _resolve_generation_clip_skip(req, ckpt_path)
         n_iter = max(1, min(8, int(req.get("n_iter", 1))))
         base_seed = resolve_seed(req.get("seed", -1))
 
@@ -3118,7 +3129,7 @@ class NativeWorker:
                 and cond_kwargs.get("pooled_prompt_embeds") is not None
             ):
                 pref_ratings = self._load_preference_ratings(str(req.get("preferences_dir") or ""))
-                fam = infer_model_family(Path(ckpt_path).name, clean_prompt)
+                fam = infer_model_family(Path(ckpt_path).name, path=ckpt_path)
                 st_res = compute_steering_direction(
                     pref_ratings,
                     self._encode_pooled_only,
@@ -3483,7 +3494,7 @@ class NativeWorker:
         cfg_scale = float(req.get("cfg_scale", 6.5))
         hr_cfg_raw = float(req.get("hr_cfg", 0) or 0)
         hr_cfg = hr_cfg_raw if hr_cfg_raw > 0 else cfg_scale
-        clip_skip = int(req.get("clip_skip", 2))
+        clip_skip = _resolve_generation_clip_skip(req, ckpt_path)
         used_seed = resolve_seed(req.get("seed", -1))
 
         up_img: Any = None

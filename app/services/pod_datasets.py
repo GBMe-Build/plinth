@@ -102,7 +102,7 @@ def list_pod_snapshots() -> list[dict[str, Any]]:
                 ),
                 "trigger_word": proj.get("trigger_word") or manifest.get("trigger_word") or "",
                 "training_goal": proj.get("training_goal") or manifest.get("training_goal") or "person",
-                "model_family": proj.get("model_family") or manifest.get("model_family") or "pony",
+                "model_family": proj.get("model_family") or manifest.get("model_family") or "sdxl",
                 "target_width": int(proj.get("target_width") or manifest.get("target_width") or 832),
                 "target_height": int(proj.get("target_height") or manifest.get("target_height") or 1152),
                 "total_size_mb": round(total_bytes / (1024 * 1024), 2),
@@ -323,7 +323,7 @@ def clone_pod_snapshot_to_project(
     payload: dict[str, Any] = {
         "name": candidate_name,
         "trigger_word": settings.get("trigger_word") or "ohwx woman",
-        "model_family": settings.get("model_family") or "pony",
+        "model_family": settings.get("model_family") or "sdxl",
         "training_goal": settings.get("training_goal") or "person",
         "focus_note": settings.get("focus_note") or "",
         "base_model_path": settings.get("base_model_path") or "",

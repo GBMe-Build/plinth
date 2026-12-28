@@ -1963,14 +1963,21 @@ class ModelManager:
                 if cached is not None:
                     return cached
             info = inspect_safetensors(model_path)
+            raw_triggers = info.get("trigger_words") or []
+            embedded_triggers: list[str] = []
+            for t in raw_triggers:
+                if isinstance(t, dict):
+                    word = str(t.get("tag") or t.get("word") or "").strip()
+                    if word:
+                        embedded_triggers.append(word)
+                elif isinstance(t, str) and t.strip():
+                    embedded_triggers.append(t.strip())
             result = {
                 "architecture": info.get("architecture") or "",
+                "sub_architecture": info.get("sub_architecture") or "",
+                "model_family": info.get("model_family") or "",
                 "kind": info.get("kind") or "",
-                "embedded_triggers": [
-                    t["word"]
-                    for t in (info.get("trigger_words") or [])
-                    if isinstance(t, dict) and t.get("word")
-                ][:12],
+                "embedded_triggers": embedded_triggers[:12],
             }
             with self._lock:
                 if len(self._inspect_cache) > 512:
@@ -2016,7 +2023,7 @@ class ModelManager:
                     continue
 
                 sidecar = read_sidecar(p)
-                inspected = self._inspect_lightweight(p) if not sidecar.get("base_model") else {}
+                inspected = self._inspect_lightweight(p)
                 st = p.stat()
                 preview_path = _find_preview_for(p)
                 trigger_words = sidecar.get("trigger_words")
@@ -2036,6 +2043,8 @@ class ModelManager:
                     "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
                     "base_model": sidecar.get("base_model") or inspected.get("architecture") or "",
                     "architecture": inspected.get("architecture") or sidecar.get("base_model") or "",
+                    "sub_architecture": inspected.get("sub_architecture") or "",
+                    "model_family": inspected.get("model_family") or "",
                     "trigger_words": [str(w).strip() for w in trigger_words if str(w).strip()],
                     "recommended_weight": sidecar.get("recommended_weight"),
                     "notes": sidecar.get("notes") or "",

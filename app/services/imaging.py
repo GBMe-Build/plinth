@@ -387,7 +387,7 @@ def build_dataset_manifest_v2(
     proj_meta = {
         "name": project.get("name", ""),
         "trigger_word": project.get("trigger_word", ""),
-        "model_family": project.get("model_family", "pony"),
+        "model_family": project.get("model_family", "sdxl"),
         "training_goal": project.get("training_goal", "person"),
         "focus_note": project.get("focus_note", ""),
         "target_width": int(project.get("target_width", 832)),

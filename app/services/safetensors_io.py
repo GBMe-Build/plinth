@@ -152,6 +152,319 @@ def detect_module_role(path: Path) -> dict[str, Any]:
     return info
 
 
+
+SUPPORTED_SDXL_FAMILIES = ("sdxl", "pony", "illustrious")
+
+_FAMILY_ALIASES: dict[str, str] = {
+    "sdxl": "sdxl",
+    "standard": "sdxl",
+    "standard_sdxl": "sdxl",
+    "standard sdxl": "sdxl",
+    "sdxl_base": "sdxl",
+    "pony": "pony",
+    "pdxl": "pony",
+    "illustrious": "illustrious",
+    "noobai": "illustrious",
+    "noob-ai": "illustrious",
+    "noob_ai": "illustrious",
+    "il": "illustrious",
+    "sd15": "sd15",
+    "sd1.5": "sd15",
+    "sd 1.5": "sd15",
+    "sd-1.5": "sd15",
+    "flux": "flux_dit",
+    "flux_dit": "flux_dit",
+    "flux.1": "flux_dit",
+    "sd3": "sd3",
+    "sd3.5": "sd3",
+    "unknown": "unknown",
+}
+
+_PONY_TOKENS = (
+    "pony",
+    "pdxl",
+    "realtastic",
+    "autismmix",
+    "cyberrealistic_pony",
+    "cyberrealisticpony",
+    "pony_diffusion",
+    "ponydiffusion",
+)
+
+_ILLUSTRIOUS_TOKENS = (
+    "illustrious",
+    "noobai",
+    "noob-ai",
+    "noob_ai",
+    "ilxl",
+    "-il-",
+    "_il_",
+)
+
+_SD3_TOKENS = (
+    "sd3.5",
+    "sd3_",
+    "sd3-",
+    "stable-diffusion-3",
+    "stable_diffusion_3",
+)
+
+_FLUX_TOKENS = (
+    "flux.1",
+    "flux1",
+    "flux_",
+    "flux-",
+    "flux/",
+)
+
+_SD15_TOKENS = (
+    "sd15",
+    "sd1.5",
+    "sd-1.5",
+    "sd_1.5",
+    "sd 1.5",
+    "v1-5",
+    "v1_5",
+    "stable-diffusion-v1",
+)
+
+_METADATA_FAMILY_KEYS = (
+    "modelspec.architecture",
+    "modelspec.title",
+    "modelspec.description",
+    "ss_base_model_version",
+    "ss_sd_model_name",
+    "ss_output_name",
+    "sd_model_family",
+    "base_model",
+)
+
+
+def normalize_model_family(value: Optional[str]) -> str:
+    """Normalize a family label to a canonical key, or '' for empty/'auto'."""
+    raw = str(value or "").strip().lower()
+    if raw in ("", "auto", "automatic"):
+        return ""
+    if raw in _FAMILY_ALIASES:
+        return _FAMILY_ALIASES[raw]
+    return ""
+
+
+def _detect_sdxl_subfamily_from_metadata(metadata: Optional[dict[str, Any]]) -> str:
+    """Return 'pony' or 'illustrious' if safetensors metadata identifies an SDXL subfamily, else ''."""
+    if not metadata or not isinstance(metadata, dict):
+        return ""
+    # Prioritize canonical metadata keys first, then fall back to full metadata blob
+    prioritized: list[str] = []
+    for k in _METADATA_FAMILY_KEYS:
+        val = metadata.get(k)
+        if val:
+            prioritized.append(str(val).lower())
+    hay = " ".join(prioritized)
+    if not hay:
+        try:
+            hay = json.dumps(metadata).lower()
+        except Exception:
+            hay = ""
+    if any(tok in hay for tok in _PONY_TOKENS):
+        return "pony"
+    if any(tok in hay for tok in _ILLUSTRIOUS_TOKENS):
+        return "illustrious"
+    # Check full metadata blob if prioritized keys didn't have a subfamily marker
+    if prioritized:
+        try:
+            full_blob = json.dumps(metadata).lower()
+        except Exception:
+            full_blob = ""
+        if any(tok in full_blob for tok in _PONY_TOKENS):
+            return "pony"
+        if any(tok in full_blob for tok in _ILLUSTRIOUS_TOKENS):
+            return "illustrious"
+    return ""
+
+
+def _detect_family_from_text(text: str) -> str:
+    """Heuristic family detection from filename or metadata text (never prompt text)."""
+    low = str(text or "").strip().lower()
+    if not low:
+        return ""
+    # Check explicit non-SDXL markers first
+    if re.search(r"(?:^|[^a-z0-9])flux(?:[^a-z0-9]|$)", low) or any(tok in low for tok in _FLUX_TOKENS):
+        return "flux_dit"
+    if re.search(r"(?:^|[^a-z0-9])sd3(?:.5)?(?:[^a-z0-9]|$)", low) or any(tok in low for tok in _SD3_TOKENS):
+        return "sd3"
+    if any(tok in low for tok in _PONY_TOKENS):
+        return "pony"
+    if any(tok in low for tok in _ILLUSTRIOUS_TOKENS):
+        return "illustrious"
+    if any(tok in low for tok in _SD15_TOKENS):
+        return "sd15"
+    if "sdxl" in low or "stable-diffusion-xl" in low or "stable_diffusion_xl" in low:
+        return "sdxl"
+    return ""
+
+
+def detect_model_family(
+    path: Optional[Path | str] = None,
+    *,
+    filename: str = "",
+    metadata: Optional[dict[str, Any]] = None,
+    header: Optional[dict[str, Any]] = None,
+    manual_override: Optional[str] = None,
+) -> dict[str, Any]:
+    """Unified checkpoint/model family detector.
+
+    Priority order:
+      1. Explicit manual override (when provided and not 'auto'/'')
+      2. Safetensors tensor-key architecture (sdxl, sd15, flux_dit, sd3, unknown)
+      3. Safetensors metadata (modelspec.*, ss_base_model_version, etc.)
+      4. Filename heuristics (pony, illustrious/noobai, sdxl, sd15, flux_dit, sd3)
+      5. Default unknown SDXL checkpoints to 'sdxl' (never 'pony').
+
+    Never inspects prompt text.
+    """
+    # 1. Explicit manual override
+    override_norm = normalize_model_family(manual_override)
+    if override_norm:
+        arch = "sdxl" if override_norm in SUPPORTED_SDXL_FAMILIES else override_norm
+        return {
+            "family": override_norm,
+            "architecture": arch,
+            "source": "override",
+            "is_sdxl_compatible": override_norm in SUPPORTED_SDXL_FAMILIES,
+        }
+
+    resolved_path: Optional[Path] = None
+    if path is not None and str(path).strip():
+        resolved_path = Path(path)
+    effective_name = str(filename or (resolved_path.name if resolved_path else "")).strip()
+
+    # 2. Safetensors tensor-key architecture
+    loaded_header = header
+    if loaded_header is None and resolved_path is not None and resolved_path.is_file():
+        if resolved_path.suffix.lower() == ".safetensors":
+            try:
+                _, loaded_header = read_safetensors_header(resolved_path)
+            except Exception:
+                loaded_header = None
+
+    effective_meta: dict[str, Any] = {}
+    if isinstance(loaded_header, dict) and isinstance(loaded_header.get("__metadata__"), dict):
+        effective_meta.update(loaded_header["__metadata__"])
+    if isinstance(metadata, dict):
+        effective_meta.update(metadata)
+
+    if isinstance(loaded_header, dict):
+        arch_info = detect_architecture_from_header(loaded_header)
+        arch = str(arch_info.get("architecture") or "unknown").lower()
+
+        if arch in ("flux_dit", "sd3", "sd15", "unknown"):
+            return {
+                "family": arch,
+                "architecture": arch,
+                "source": "header",
+                "is_sdxl_compatible": False,
+            }
+
+        if arch == "sdxl" or (arch == "lora" and arch_info.get("target_architecture") == "sdxl"):
+            # 3. Safetensors metadata subfamily check
+            meta_sub = _detect_sdxl_subfamily_from_metadata(effective_meta)
+            if meta_sub:
+                return {
+                    "family": meta_sub,
+                    "architecture": arch,
+                    "source": "metadata",
+                    "is_sdxl_compatible": True,
+                }
+            # 4. Filename heuristics for SDXL subfamily
+            fname_fam = _detect_family_from_text(effective_name)
+            if fname_fam in SUPPORTED_SDXL_FAMILIES:
+                return {
+                    "family": fname_fam,
+                    "architecture": arch,
+                    "source": "filename",
+                    "is_sdxl_compatible": True,
+                }
+            # 5. Default SDXL checkpoint -> 'sdxl' (never 'pony')
+            return {
+                "family": "sdxl",
+                "architecture": arch,
+                "source": "header",
+                "is_sdxl_compatible": True,
+            }
+
+        # Standalone vae / te1 / te2 / non-sdxl lora
+        target = str(arch_info.get("target_architecture") or arch)
+        return {
+            "family": target if target in ("sdxl", "sd15", "flux_dit", "sd3") else "unknown",
+            "architecture": arch,
+            "source": "header",
+            "is_sdxl_compatible": target == "sdxl",
+        }
+
+    # No safetensors header available: check metadata -> filename -> default 'sdxl'
+    if effective_meta:
+        meta_sub = _detect_sdxl_subfamily_from_metadata(effective_meta)
+        if meta_sub:
+            return {
+                "family": meta_sub,
+                "architecture": "sdxl",
+                "source": "metadata",
+                "is_sdxl_compatible": True,
+            }
+        try:
+            meta_text = " ".join(str(effective_meta.get(k) or "") for k in _METADATA_FAMILY_KEYS)
+        except Exception:
+            meta_text = ""
+        meta_fam = _detect_family_from_text(meta_text)
+        if meta_fam:
+            return {
+                "family": meta_fam,
+                "architecture": "sdxl" if meta_fam in SUPPORTED_SDXL_FAMILIES else meta_fam,
+                "source": "metadata",
+                "is_sdxl_compatible": meta_fam in SUPPORTED_SDXL_FAMILIES,
+            }
+
+    fname_fam = _detect_family_from_text(effective_name)
+    if fname_fam:
+        return {
+            "family": fname_fam,
+            "architecture": "sdxl" if fname_fam in SUPPORTED_SDXL_FAMILIES else fname_fam,
+            "source": "filename",
+            "is_sdxl_compatible": fname_fam in SUPPORTED_SDXL_FAMILIES,
+        }
+
+    return {
+        "family": "sdxl",
+        "architecture": "sdxl",
+        "source": "default",
+        "is_sdxl_compatible": True,
+    }
+
+
+def resolve_clip_skip(
+    clip_skip: Any,
+    model_family: Optional[str] = None,
+    *,
+    checkpoint_path: Optional[Path | str] = None,
+    filename: str = "",
+) -> int:
+    """Resolve generation clip_skip ('auto'/None -> 1 for Standard SDXL, 2 for Pony/Illustrious)."""
+    raw = "" if clip_skip is None else str(clip_skip).strip().lower()
+    if raw in ("", "auto", "automatic", "0"):
+        det = detect_model_family(
+            path=checkpoint_path,
+            filename=filename,
+            manual_override=model_family,
+        )
+        fam = det.get("family", "sdxl")
+        return 2 if fam in ("pony", "illustrious") else 1
+    try:
+        return max(1, int(float(raw)))
+    except (TypeError, ValueError):
+        return 1
+
+
 def detect_architecture_from_header(header: dict[str, Any]) -> dict[str, Any]:
     """Detect architecture (sdxl, sd15, lora, vae, te1, te2, dit_unsupported, unknown)."""
     items = _tensor_items(header)
@@ -205,7 +518,19 @@ def detect_architecture_from_header(header: dict[str, Any]) -> dict[str, Any]:
     if any(k.startswith(("double_blocks.", "single_blocks.", "model.diffusion_model.double_blocks.")) for k in keys):
         return {
             "architecture": "flux_dit",
+            "sub_architecture": "flux_dit",
             "target_architecture": "flux_dit",
+            "is_lora": False,
+            "lora_format": None,
+            "supports_block_sliders": False,
+        }
+
+    # Check unsupported SD3 / MMDiT architectures
+    if any(k.startswith(("joint_blocks.", "model.diffusion_model.joint_blocks.")) for k in keys):
+        return {
+            "architecture": "sd3",
+            "sub_architecture": "sd3",
+            "target_architecture": "sd3",
             "is_lora": False,
             "lora_format": None,
             "supports_block_sliders": False,
@@ -227,8 +552,7 @@ def detect_architecture_from_header(header: dict[str, Any]) -> dict[str, Any]:
                     break
 
     if has_sdxl_markers:
-        meta_blob = json.dumps(metadata).lower() if metadata else ""
-        sub_arch = "pony" if "pony" in meta_blob else "sdxl"
+        sub_arch = _detect_sdxl_subfamily_from_metadata(metadata) or "sdxl"
         return {
             "architecture": "sdxl",
             "sub_architecture": sub_arch,
@@ -369,6 +693,7 @@ def inspect_safetensors(path: Path) -> dict[str, Any]:
         if k in metadata:
             training_info[k] = metadata[k]
 
+    fam_info = detect_model_family(path=path, header=header)
     return {
         "path": str(path),
         "filename": path.name,
@@ -382,6 +707,9 @@ def inspect_safetensors(path: Path) -> dict[str, Any]:
             for dt in sorted(dtype_counts.keys())
         ],
         **arch_info,
+        "model_family": fam_info["family"],
+        "family_source": fam_info["source"],
+        "is_sdxl_compatible": fam_info["is_sdxl_compatible"],
         "fp8_scale_keys": fp8_scale_keys,
         "quantized_keys": quantized_keys,
         "wrapped_keys_count": len(wrapped_keys),

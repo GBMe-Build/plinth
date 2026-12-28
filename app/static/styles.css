@@ -4055,3 +4055,24 @@ a.btn:focus-visible {
 .civitai-legal-notice-actions {
   margin-top: 10px;
 }
+
+
+/* Model-family badges (zero added vertical height in Generate Checkpoint header) */
+.gen-ckpt-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.gen-family-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.family-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}

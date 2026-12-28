@@ -35,7 +35,7 @@ class HfTokenRequest(BaseModel):
 
 
 class DownloadCheckpointRequest(BaseModel):
-    version_id: str = Field(default="3522815")
+    version_id: str = Field(default="")
     file_id: Optional[str] = Field(default=None)
     filename: Optional[str] = Field(default=None)
 
@@ -43,7 +43,7 @@ class DownloadCheckpointRequest(BaseModel):
 class ProjectSetupRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     trigger_word: str = Field(default="ohwx woman", min_length=1, max_length=120)
-    model_family: ModelFamily = Field(default=ModelFamily.PONY)
+    model_family: ModelFamily = Field(default=ModelFamily.SDXL)
     training_goal: TrainingGoal = Field(default=TrainingGoal.PERSON)
     focus_note: str = Field(default="", max_length=300)
     base_model_path: str = Field(default="")

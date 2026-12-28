@@ -127,7 +127,7 @@ def list_sample_images(output_dir: Path) -> list[dict[str, Any]]:
     return images
 
 
-def build_forge_prompt(filename: str, trigger_word: str, model_family: str = "pony", weight: float = 0.8) -> str:
+def build_forge_prompt(filename: str, trigger_word: str, model_family: str = "sdxl", weight: float = 0.8) -> str:
     """Build a ready-to-paste Forge Neo test prompt with <lora:...> tag."""
     stem = Path(filename).stem
     if model_family == "pony":
@@ -151,7 +151,7 @@ class TrainingRunner:
         samples = list_sample_images(dirs["output"])
 
         trigger = (project or {}).get("trigger_word", "ohwx")
-        family = (project or {}).get("model_family", "pony")
+        family = (project or {}).get("model_family", "sdxl")
         for ep in epochs:
             ep["forge_prompt"] = build_forge_prompt(ep["filename"], trigger, family)
 

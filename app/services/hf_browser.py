@@ -270,16 +270,25 @@ def infer_base_badge(
             return "Upscaler · ESRGAN"
         return "Upscaler"
 
-    if "pony" in hay:
-        return "Pony"
-    if "illustrious" in hay or "noobai" in hay or "-il-" in hay:
-        return "Illustrious"
-    if "flux" in hay:
-        return "Flux.1 D"
-    if "sdxl" in hay or "xl" in repo_id.lower() or "stable-diffusion-xl" in hay:
+    from app.services.safetensors_io import detect_model_family
+
+    det = detect_model_family(
+        filename=hay,
+        metadata={"base_model": base_raw} if base_raw else None,
+    )
+    fam = det.get("family", "")
+    badge_map = {
+        "pony": "Pony",
+        "illustrious": "Illustrious",
+        "flux_dit": "Flux.1 D",
+        "sd3": "SD 3",
+        "sd15": "SD 1.5",
+        "sdxl": "SDXL",
+    }
+    if det.get("source") != "default" and fam in badge_map:
+        return badge_map[fam]
+    if "xl" in repo_id.lower():
         return "SDXL"
-    if "sd15" in hay or "sd-1.5" in hay or "sd 1.5" in hay or "v1-5" in hay or "stable-diffusion-v1" in hay:
-        return "SD 1.5"
     return "SDXL" if category in ("checkpoints", "loras", "vae") else ""
 
 

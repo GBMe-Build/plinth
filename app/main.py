@@ -1001,7 +1001,7 @@ def rebuild_captions_for_mode(project: dict[str, Any], tags_only: bool) -> int:
             continue
         img["caption_raw"] = assemble_caption(
             trigger_word=trigger,
-            model_family=project.get("model_family", "pony"),
+            model_family=project.get("model_family", "sdxl"),
             sentence=sentence,
             tags=tags,
             rating=img.get("caption_rating", "rating_safe"),
@@ -1046,7 +1046,7 @@ def api_update_caption(slug: str, image_id: str, body: CaptionUpdateRequest) -> 
                     img["caption_tags"] = [t.strip() for t in body.tags if t.strip()]
                 img["caption_raw"] = assemble_caption(
                     trigger_word=project.get("trigger_word", "ohwx"),
-                    model_family=project.get("model_family", "pony"),
+                    model_family=project.get("model_family", "sdxl"),
                     sentence=img.get("caption_sentence", ""),
                     tags=img.get("caption_tags", []),
                     rating=img.get("caption_rating", "rating_safe"),
@@ -1134,7 +1134,7 @@ def api_suggested_sample_prompts(slug: str) -> dict[str, Any]:
     project = _require_project(slug)
     prompts = build_default_sample_prompts(
         trigger_word=project.get("trigger_word", "ohwx"),
-        model_family=project.get("model_family", "pony"),
+        model_family=project.get("model_family", "sdxl"),
         training_goal=project.get("training_goal", "person"),
         focus_note=project.get("focus_note", ""),
         width=project.get("target_width", 832),
@@ -1166,7 +1166,7 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
     elif not project.get("sample_prompts"):
         project["sample_prompts"] = build_default_sample_prompts(
             trigger_word=project.get("trigger_word", "ohwx"),
-            model_family=project.get("model_family", "pony"),
+            model_family=project.get("model_family", "sdxl"),
             training_goal=project.get("training_goal", "person"),
             focus_note=project.get("focus_note", ""),
             width=project.get("target_width", 832),
@@ -1188,7 +1188,7 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
     # Older projects saved preview prompts without Pony score tags; add them for Pony checkpoints.
     project["sample_prompts"] = upgrade_legacy_sample_prompts(
         project["sample_prompts"],
-        model_family=project.get("model_family", "pony"),
+        model_family=project.get("model_family", "sdxl"),
         checkpoint_name=Path(project.get("base_model_path") or "").name,
     )
     project_store.save_project(slug, project)

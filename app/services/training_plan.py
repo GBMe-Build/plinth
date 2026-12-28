@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -167,11 +168,14 @@ def trigger_keep_tokens(trigger_word: str) -> int:
 
 
 def is_pony_checkpoint(model_family: str = "", checkpoint_name: str = "") -> bool:
-    """Detect Pony-based checkpoints (Pony needs score_9/score_8_up/score_7_up quality tags)."""
-    if (model_family or "").lower() == "pony":
-        return True
-    low = (checkpoint_name or "").lower()
-    return any(k in low for k in ("pony", "realtastic"))
+    """Detect Pony-based checkpoints via unified detect_model_family()."""
+    from app.services.safetensors_io import detect_model_family
+
+    det = detect_model_family(
+        filename=checkpoint_name or "",
+        manual_override=model_family or None,
+    )
+    return det.get("family") == "pony"
 
 
 def calculate_training_plan(
@@ -183,7 +187,7 @@ def calculate_training_plan(
 ) -> dict[str, Any]:
     """Auto-scale SDXL LoRA hyperparameters from goal, image count, and unified GPU VRAM tier."""
     goal = project.get("training_goal", "person")
-    model_family = project.get("model_family", "pony")
+    model_family = str(project.get("model_family") or "sdxl").strip().lower()
     guide = get_dataset_guide(goal)
     mem = gpu_info.get("memory_profile") or get_memory_profile(float(gpu_info.get("vram_gb", 0.0) or 0.0))
 
@@ -226,8 +230,11 @@ def calculate_training_plan(
             "min_snr_gamma": 5.0,
             "lr_scheduler": "cosine",
             "loss_type": "huber",
+            "huber_schedule": "snr",
+            "huber_c": 0.1,
+            "ip_noise_gamma": 0.05,
             "noise_offset": 0.0,
-            "shuffle_tags": False,
+            "shuffle_tags": True,
             "caption_tag_dropout_rate": 0.0,
             "target_steps": 2600,
             "use_locon": True,
@@ -238,13 +245,16 @@ def calculate_training_plan(
             "network_dim": 32,
             "network_alpha": 16,
             "unet_lr": 8e-5,
-            "text_encoder_lr": 1e-5,
-            "te_freeze_ratio": 0.5,
+            "text_encoder_lr": 5e-6 if model_family == "sdxl" else 1e-5,
+            "te_freeze_ratio": 0.4 if model_family == "sdxl" else 0.5,
             "min_snr_gamma": 5.0,
             "lr_scheduler": "cosine",
-            "loss_type": "mse",
-            "noise_offset": 0.03,
-            "shuffle_tags": False,
+            "loss_type": "huber",
+            "huber_schedule": "snr",
+            "huber_c": 0.1,
+            "ip_noise_gamma": 0.05,
+            "noise_offset": 0.0,
+            "shuffle_tags": True,
             "caption_tag_dropout_rate": 0.0,
             "target_steps": 2800,
             "use_locon": False,
@@ -449,58 +459,119 @@ def calculate_training_plan(
 
 def build_default_sample_prompts(
     trigger_word: str,
-    model_family: str = "pony",
+    model_family: str = "sdxl",
     training_goal: str = "person",
     focus_note: str = "",
     width: int = 832,
     height: int = 1152,
     checkpoint_name: str = "",
 ) -> list[str]:
-    """Generate default RealTastic Pro v2.0 / SDXL per-epoch preview prompts.
+    """Generate family-adaptive SDXL / Pony / Illustrious per-epoch preview prompts.
 
     Uses diverse poses, angles, and framing so epoch previews reveal whether the LoRA kept
     pose freedom (pose lock shows up as every preview snapping to a dataset pose).
     """
+    from app.services.safetensors_io import detect_model_family
+
     w = snap_to_64(width)
     h = snap_to_64(height)
     steps = DEFAULT_CHECKPOINT["default_steps"]
-    cfg = DEFAULT_CHECKPOINT["default_cfg"]
-    neg = "cartoon, anime, 3d render, plastic skin, blurry, deformed, bad anatomy, watermark"
-
-    pony = is_pony_checkpoint(model_family, checkpoint_name)
-    score = "score_9, score_8_up, score_7_up, " if pony else ""
+    fam = detect_model_family(filename=checkpoint_name or "", manual_override=model_family or None)["family"]
     trigger = (trigger_word or "").strip()
     lead = f"{trigger}, " if trigger else ""
-    prefix = f"{lead}{score}photo, realistic" if pony else f"{lead}photorealistic photograph"
     note_part = f", {focus_note.strip()}" if focus_note.strip() else ""
-    tail = f" --n {neg} --w {w} --h {h} --s {steps} --l {cfg}"
     lw, lh = (max(w, h), min(w, h))
-    land_tail = f" --n {neg} --w {lw} --h {lh} --s {steps} --l {cfg}"
 
-    if training_goal == "detail":
-        bodies = [
-            (f"{prefix}{note_part}, close-up portrait, natural window light, sharp focus, 85mm lens", tail, 1001),
-            (f"{prefix}{note_part}, three-quarter view, head tilted slightly, outdoor overcast light, candid expression, fine texture", tail, 1002),
-            (f"{prefix}{note_part}, profile view from the side, soft studio lighting, fine texture", tail, 1003),
-        ]
-    elif training_goal == "style":
-        bodies = [
-            (f"{prefix}{note_part}, portrait of a woman in a cozy cafe, natural candid moment", tail, 1001),
-            (f"{prefix}{note_part}, city street at golden hour, cinematic depth of field", land_tail, 1002),
-            (f"{prefix}{note_part}, full body shot of a man walking down a rainy street at night", tail, 1003),
-        ]
-    elif training_goal == "pose":
-        bodies = [
-            (f"{prefix}{note_part}, full body shot, studio neutral background, soft directional light", tail, 1001),
-            (f"{prefix}{note_part}, medium wide shot, natural daylight outdoors, candid photo", land_tail, 1002),
-            (f"{prefix}{note_part}, three-quarter view, looking over shoulder, indoor ambient light", tail, 1003),
-        ]
+    if fam == "pony":
+        cfg = 4.5
+        neg = "cartoon, anime, 3d render, plastic skin, blurry, deformed, bad anatomy, watermark"
+        prefix = f"{lead}score_9, score_8_up, score_7_up, photo, realistic"
+        tail = f" --n {neg} --w {w} --h {h} --s {steps} --l {cfg}"
+        land_tail = f" --n {neg} --w {lw} --h {lh} --s {steps} --l {cfg}"
+        if training_goal == "detail":
+            bodies = [
+                (f"{prefix}{note_part}, close-up portrait, natural window light, sharp focus, 85mm lens", tail, 1001),
+                (f"{prefix}{note_part}, three-quarter view, head tilted slightly, outdoor overcast light, candid expression, fine texture", tail, 1002),
+                (f"{prefix}{note_part}, profile view from the side, soft studio lighting, fine texture", tail, 1003),
+            ]
+        elif training_goal == "style":
+            bodies = [
+                (f"{prefix}{note_part}, portrait of a woman in a cozy cafe, natural candid moment", tail, 1001),
+                (f"{prefix}{note_part}, city street at golden hour, cinematic depth of field", land_tail, 1002),
+                (f"{prefix}{note_part}, full body shot of a man walking down a rainy street at night", tail, 1003),
+            ]
+        elif training_goal == "pose":
+            bodies = [
+                (f"{prefix}{note_part}, full body shot, studio neutral background, soft directional light", tail, 1001),
+                (f"{prefix}{note_part}, medium wide shot, natural daylight outdoors, candid photo", land_tail, 1002),
+                (f"{prefix}{note_part}, three-quarter view, looking over shoulder, indoor ambient light", tail, 1003),
+            ]
+        else:
+            bodies = [
+                (f"{prefix}{note_part}, close-up portrait, soft natural window light, looking at camera, 85mm lens", tail, 1001),
+                (f"{prefix}{note_part}, three-quarter view, wearing a casual denim jacket, outdoor park in daylight, candid smile, shallow depth of field", tail, 1002),
+                (f"{prefix}{note_part}, side-lit portrait, dramatic studio rim lighting, dark neutral background, head turned slightly, 85mm lens", tail, 1003),
+            ]
+    elif fam == "illustrious":
+        cfg = 5.5
+        neg = "lowres, bad anatomy, bad hands, worst quality, low quality, blurry, watermark, signature"
+        prefix = f"{lead}masterpiece, best quality, newest"
+        tail = f" --n {neg} --w {w} --h {h} --s {steps} --l {cfg}"
+        land_tail = f" --n {neg} --w {lw} --h {lh} --s {steps} --l {cfg}"
+        if training_goal == "detail":
+            bodies = [
+                (f"{prefix}{note_part}, close-up, portrait, soft window light, detailed texture, sharp focus", tail, 1001),
+                (f"{prefix}{note_part}, three-quarter view, head tilt, outdoors, overcast light, candid expression", tail, 1002),
+                (f"{prefix}{note_part}, profile, from side, studio lighting, fine detail", tail, 1003),
+            ]
+        elif training_goal == "style":
+            bodies = [
+                (f"{prefix}{note_part}, 1girl, cafe, sitting, warm lighting, depth of field", tail, 1001),
+                (f"{prefix}{note_part}, scenery, city street, sunset, golden hour, cinematic lighting", land_tail, 1002),
+                (f"{prefix}{note_part}, 1boy, full body, rainy street, night, reflections", tail, 1003),
+            ]
+        elif training_goal == "pose":
+            bodies = [
+                (f"{prefix}{note_part}, full body, simple background, soft lighting, standing", tail, 1001),
+                (f"{prefix}{note_part}, wide shot, outdoors, daylight, dynamic pose", land_tail, 1002),
+                (f"{prefix}{note_part}, three-quarter view, looking back, indoors, ambient light", tail, 1003),
+            ]
+        else:
+            bodies = [
+                (f"{prefix}{note_part}, upper body, portrait, looking at viewer, soft natural window light", tail, 1001),
+                (f"{prefix}{note_part}, three-quarter view, denim jacket, park, daylight, smile, shallow depth of field", tail, 1002),
+                (f"{prefix}{note_part}, side lighting, rim light, dark background, head turned, portrait", tail, 1003),
+            ]
     else:
-        bodies = [
-            (f"{prefix}{note_part}, close-up portrait, soft natural window light, looking at camera, 85mm lens", tail, 1001),
-            (f"{prefix}{note_part}, three-quarter view, wearing a casual denim jacket, outdoor park in daylight, candid smile, shallow depth of field", tail, 1002),
-            (f"{prefix}{note_part}, side-lit portrait, dramatic studio rim lighting, dark neutral background, head turned slightly, 85mm lens", tail, 1003),
-        ]
+        # Standard SDXL: CFG 6.0 + natural-language prompts + general negative
+        cfg = 6.0
+        neg = "blurry, low quality, deformed, bad anatomy, artifacts, watermark"
+        tail = f" --n {neg} --w {w} --h {h} --s {steps} --l {cfg}"
+        land_tail = f" --n {neg} --w {lw} --h {lh} --s {steps} --l {cfg}"
+        if training_goal == "detail":
+            bodies = [
+                (f"{lead}a sharp close-up portrait in natural window light, shot on an 85mm lens with fine natural texture{note_part}", tail, 1001),
+                (f"{lead}a candid three-quarter view outdoors under soft overcast light, head tilted slightly with crisp detail{note_part}", tail, 1002),
+                (f"{lead}a clean side profile in soft studio lighting showing fine texture and depth{note_part}", tail, 1003),
+            ]
+        elif training_goal == "style":
+            bodies = [
+                (f"{lead}a candid portrait of a woman in a cozy cafe with warm natural lighting{note_part}", tail, 1001),
+                (f"{lead}a bustling city street at golden hour with cinematic depth of field{note_part}", land_tail, 1002),
+                (f"{lead}a full-body shot of a person walking down a rain-slicked city street at night{note_part}", tail, 1003),
+            ]
+        elif training_goal == "pose":
+            bodies = [
+                (f"{lead}a full-body shot against a clean neutral studio background with soft directional light{note_part}", tail, 1001),
+                (f"{lead}a medium wide candid shot outdoors in natural daylight{note_part}", land_tail, 1002),
+                (f"{lead}a three-quarter view looking over the shoulder in warm indoor ambient light{note_part}", tail, 1003),
+            ]
+        else:
+            bodies = [
+                (f"{lead}a close-up portrait looking at the camera in soft natural window light, 85mm lens{note_part}", tail, 1001),
+                (f"{lead}a candid three-quarter portrait wearing a casual denim jacket in an outdoor park in daylight, shallow depth of field{note_part}", tail, 1002),
+                (f"{lead}a side-lit portrait with dramatic studio rim lighting against a dark neutral background, head turned slightly, 85mm lens{note_part}", tail, 1003),
+            ]
 
     if training_goal == "person":
         return [f"{body}{t} --d {seed}" for body, t, seed in bodies[:3]]
@@ -509,17 +580,29 @@ def build_default_sample_prompts(
     return [f"{body}{t} --d {seed}" for body, t, seed in bodies[:1]]
 
 
-def upgrade_legacy_sample_prompts(prompts: list[str], model_family: str = "pony", checkpoint_name: str = "") -> list[str]:
-    """Add Pony score tags to preview prompts saved by older Plinth versions that lack them."""
+_LEGACY_PONY_DEFAULT_RE = re.compile(
+    r"^[^,]+,\s*(?:photo,\s*realistic|photorealistic photograph)\b.*--d\s+\d+\s*$",
+    re.IGNORECASE,
+)
+
+
+def upgrade_legacy_sample_prompts(
+    prompts: list[str],
+    model_family: str = "sdxl",
+    checkpoint_name: str = "",
+) -> list[str]:
+    """Add Pony score tags only to untouched legacy Plinth auto-generated prompts.
+
+    Never overwrites user-edited prompts.
+    """
     if not is_pony_checkpoint(model_family, checkpoint_name):
         return list(prompts)
     upgraded: list[str] = []
     for p in prompts:
-        if "score_9" in p.lower():
+        if "score_9" in p.lower() or not _LEGACY_PONY_DEFAULT_RE.match(p.strip()):
             upgraded.append(p)
             continue
         parts = [seg.strip() for seg in p.split(",")]
-        # Insert score tags right after the trigger (first segment) so the trigger stays first.
         if len(parts) > 1:
             parts = [parts[0], "score_9", "score_8_up", "score_7_up"] + parts[1:]
             upgraded.append(", ".join(parts))

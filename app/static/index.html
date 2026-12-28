@@ -88,7 +88,7 @@
         <div class="gen-preset-group" id="genPresetGroup" role="group" aria-label="Model Type preset">
           <span class="gen-top-label">Model Type</span>
           <div class="preset-chips" id="genModelPresetPills">
-            <button type="button" class="chip active" data-preset="sdxl" aria-pressed="true">SDXL / Pony</button>
+            <button type="button" class="chip active" data-preset="sdxl" aria-pressed="true">SDXL</button>
             <button type="button" class="chip" data-preset="sd15" aria-pressed="false">SD 1.5</button>
             <button type="button" class="chip" data-preset="flux" aria-pressed="false">Flux</button>
           </div>
@@ -135,7 +135,10 @@
           <div class="card">
             <div class="card-head-row">
               <h2 class="card-title">Checkpoint, LoRAs &amp; VAE</h2>
-              <span id="genModelLoadingBadge" class="badge cobalt hidden">Loading checkpoint…</span>
+              <div class="gen-ckpt-badges">
+                <span id="genFamilyBadge" class="badge slate gen-family-badge" title="Detected checkpoint model family (Auto CLIP skip: 1 on Standard SDXL, 2 on Pony/Illustrious)">SDXL</span>
+                <span id="genModelLoadingBadge" class="badge cobalt hidden">Loading checkpoint…</span>
+              </div>
             </div>
 
             <label class="field" style="margin-top: 8px;">
@@ -271,12 +274,12 @@
                   <span>Images</span>
                   <input type="number" id="genBatchCount" value="1" min="1" max="8" />
                 </label>
-                <label class="field compact" title="2 = standard SDXL / Pony penultimate layer; Auto matches 2 on SDXL">
+                <label class="field compact" title="Auto = 1 on Standard SDXL, 2 on Pony / Illustrious">
                   <span>CLIP Skip</span>
                   <select id="genClipSkip">
-                    <option value="auto">Auto</option>
+                    <option value="auto" selected>Auto</option>
                     <option value="1">1</option>
-                    <option value="2" selected>2</option>
+                    <option value="2">2</option>
                     <option value="3">3</option>
                     <option value="4">4</option>
                   </select>
@@ -778,13 +781,17 @@
             </div>
 
             <div class="field" style="margin-top: 14px;">
-              <span>Model Family</span>
+              <div class="family-label-row">
+                <span>Model Family</span>
+                <span id="modelFamilyDetected" class="badge slate hidden" title="Detected from selected checkpoint">Detected: Standard SDXL</span>
+              </div>
               <div class="segmented" id="modelFamilyGroup">
-                <button type="button" class="seg-btn active" data-value="pony">Pony (Default)</button>
-                <button type="button" class="seg-btn" data-value="sdxl">Standard SDXL</button>
+                <button type="button" class="seg-btn" data-value="auto">Auto</button>
+                <button type="button" class="seg-btn active" data-value="sdxl">Standard SDXL</button>
+                <button type="button" class="seg-btn" data-value="pony">Pony</button>
                 <button type="button" class="seg-btn" data-value="illustrious">Illustrious</button>
               </div>
-              <small class="hint" id="modelFamilyHint">Pony uses rating tags &amp; photo/realistic prefix (score tags off by default).</small>
+              <small class="hint" id="modelFamilyHint">Standard SDXL uses clean natural language + descriptive tags without Pony rating/score tags.</small>
             </div>
           </div>
 
@@ -848,17 +855,17 @@
             <details class="collapsible-overrides" id="step1CivitaiDownloadDetails" style="margin-top: 10px;">
               <summary>
                 <span>Download Base Model from CivitAI</span>
-                <span class="badge cobalt">RealTastic Pro v2.0</span>
+                <span class="muted small">By Version ID</span>
               </summary>
               <div class="collapsible-overrides-body">
                 <div class="form-row-2">
                   <label class="field compact">
                     <span>CivitAI Version ID</span>
-                    <input type="text" id="civitaiVersionId" value="3522815" />
+                    <input type="text" id="civitaiVersionId" value="" placeholder="e.g. 128078" />
                   </label>
                   <label class="field compact">
                     <span>Filename</span>
-                    <input type="text" id="civitaiFilename" value="RealTastic_Pro_V2.safetensors" />
+                    <input type="text" id="civitaiFilename" value="" placeholder="e.g. my_sdxl_checkpoint.safetensors" />
                   </label>
                 </div>
                 <div class="row-actions" style="margin-top: 8px;">
@@ -922,8 +929,8 @@
           <h1 title="Crop photos to exact SDXL dimensions before JoyCaption runs, so captions only describe what's inside the frame.">Upload &amp; Crop Dataset</h1>
         </div>
         <div class="row-actions">
-          <button type="button" class="btn secondary" id="openPodDatasetsBtn" title="Clone or import a dataset snapshot saved on this pod">Load from Pod</button>
-          <button type="button" class="btn secondary" id="saveToPodStep2Btn" title="Save this cropped dataset &amp; captions directly to /workspace/plinth/datasets/ for instant A/B runs">Save to Pod</button>
+          <button type="button" class="btn secondary" id="openPodDatasetsBtn" title="Clone or import a locally saved dataset snapshot">Load Snapshot</button>
+          <button type="button" class="btn secondary" id="saveToPodStep2Btn" title="Save this cropped dataset &amp; captions locally for instant A/B runs">Save Snapshot</button>
           <label class="btn secondary file-btn">
             Import Dataset ZIP
             <input type="file" id="zipImportInput" accept=".zip" hidden />
@@ -1202,8 +1209,8 @@
           <button type="button" class="btn secondary sm hidden" id="trainFromRatingsStep4Btn">Train from Ratings…</button>
           <button type="button" class="btn primary" id="startTrainingBtn">Start Training</button>
           <button type="button" class="btn danger hidden" id="stopTrainingBtn">Stop Training (Keep Epochs)</button>
-          <button type="button" class="btn secondary sm" id="openPodDatasetsStep4Btn" title="Load or clone a saved dataset snapshot from this pod">Load from Pod</button>
-          <button type="button" class="btn secondary sm" id="saveToPodStep4Btn" title="Save this dataset snapshot directly on the pod for instant A/B runs">Save to Pod</button>
+          <button type="button" class="btn secondary sm" id="openPodDatasetsStep4Btn" title="Load or clone a locally saved dataset snapshot">Load Snapshot</button>
+          <button type="button" class="btn secondary sm" id="saveToPodStep4Btn" title="Save this dataset snapshot locally for instant A/B runs">Save Snapshot</button>
           <a id="downloadDatasetZipBtn" href="#" download class="btn secondary sm">Download ZIP</a>
         </div>
       </div>
@@ -1641,7 +1648,7 @@
                 </label>
               </div>
               <label class="field" style="margin-top:10px;">
-                <span>Output Filename <span class="muted">(saved to /workspace/models/checkpoints)</span></span>
+                <span>Output Filename <span class="muted">(saved to local checkpoints folder)</span></span>
                 <input type="text" id="mergeOutputName" placeholder="Leave blank to auto-name…" />
               </label>
               <div class="row-actions" style="margin-top:10px; gap:16px; flex-wrap:wrap;">
@@ -1780,7 +1787,7 @@
               </select>
             </label>
             <label class="field compact">
-              <span>Output Filename <span class="muted">(saved to /workspace/models/loras)</span></span>
+              <span>Output Filename <span class="muted">(saved to local LoRAs folder)</span></span>
               <input type="text" id="loraMergeOutputName" placeholder="Leave blank to auto-name…" />
             </label>
           </div>
@@ -2020,8 +2027,8 @@
 
         <div id="civitaiStatusBanner" class="models-status-banner hidden"></div>
         <div id="civitaiLegalNotice" class="civitai-legal-notice hidden" role="status" aria-live="polite">
-          <div class="civitai-legal-notice-title">CivitAI is unavailable from this pod/region</div>
-          <p>CivitAI is currently unavailable for legal or regional reasons (HTTP 451) from this pod/region. This restriction comes from CivitAI itself, so Plinth cannot load CivitAI results right now.</p>
+          <div class="civitai-legal-notice-title">CivitAI is unavailable from this server/region</div>
+          <p>CivitAI is currently unavailable for legal or regional reasons (HTTP 451) from this server/region. This restriction comes from CivitAI itself, so Plinth cannot load CivitAI results right now.</p>
           <p class="civitai-legal-notice-note">Local upload and Installed Models still work normally.</p>
           <div class="civitai-legal-notice-actions">
             <button type="button" id="civitaiLegalSwitchHfBtn" class="btn primary sm">Browse Hugging Face</button>
@@ -2515,17 +2522,17 @@
   <script src="/static/upscale.js"></script>
 
   <!-- Pod Dataset Snapshots Modal -->
-  <div id="podDatasetsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Pod Dataset Snapshots">
+  <div id="podDatasetsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Saved Dataset Snapshots">
     <div class="modal-card" style="max-width: 720px; width: 92vw;">
       <div class="card-head-row" style="margin-bottom: 12px;">
         <div>
-          <h2 class="card-title">Saved Pod Dataset Snapshots</h2>
-          <p class="muted small">Stored locally in <code>/workspace/plinth/datasets/</code> — clone bit-for-bit identical copies in &lt;1 second for A/B runs.</p>
+          <h2 class="card-title">Saved Dataset Snapshots</h2>
+          <p class="muted small">Stored locally in your Plinth datasets folder — clone bit-for-bit identical copies in &lt;1 second for A/B runs.</p>
         </div>
         <button type="button" class="btn ghost sm" id="closePodDatasetsModalBtn">✕ Close</button>
       </div>
       <div id="podDatasetsList" class="pod-datasets-list">
-        <div class="empty-state">Loading pod snapshots…</div>
+        <div class="empty-state">Loading saved snapshots…</div>
       </div>
     </div>
   </div>
