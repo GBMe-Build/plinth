@@ -3684,6 +3684,9 @@ a.btn:focus-visible {
   #genSubView-single #genGallery > .gen-card > .gen-card-body {
     flex: 0 0 auto;
   }
+  #genSubView-single #genGallery > .gen-card > .gen-card-rate-row {
+    flex: 0 0 auto;
+  }
   #genSubView-single #genGallery > .empty-state {
     align-self: center;
     justify-self: stretch;
@@ -3893,6 +3896,17 @@ a.btn:focus-visible {
 
 .gen-card-actions .rate-pair {
   margin-left: auto;
+}
+
+.gen-card-rate-row {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 8px 10px 4px;
+  flex: 0 0 auto;
+}
+.gen-card-rate-row > .rate-pair {
+  margin-left: 0;
 }
 
 .gen-live-output-card .rate-pair {

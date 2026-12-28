@@ -3508,9 +3508,12 @@ function renderGenGallery() {
     actions.appendChild(upBtn);
     actions.appendChild(seedBtn);
     actions.appendChild(dlLink);
+    let rateRow = null;
     if (window.PlinthPrefs && typeof window.PlinthPrefs.createRatePair === "function") {
       const ref = (item.dataUrl && !item.dataUrl.startsWith("data:")) ? item.dataUrl : (item.filename || item.id);
-      actions.appendChild(window.PlinthPrefs.createRatePair({
+      rateRow = document.createElement("div");
+      rateRow.className = "gen-card-rate-row";
+      rateRow.appendChild(window.PlinthPrefs.createRatePair({
         imageRef: ref,
         source: "generate",
         params: {
@@ -3525,6 +3528,7 @@ function renderGenGallery() {
     body.appendChild(meta);
     body.appendChild(actions);
     card.appendChild(imgWrap);
+    if (rateRow) card.appendChild(rateRow);
     card.appendChild(body);
     wrap.appendChild(card);
   });
