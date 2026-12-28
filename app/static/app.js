@@ -110,7 +110,12 @@ async function api(path, options = {}) {
     } else if (detail && typeof detail === "object") {
       detail = JSON.stringify(detail);
     }
-    throw new Error(formatHttpErrorMessage(res.status, detail, "Request failed (HTTP " + res.status + ")"));
+    const httpErr = new Error(formatHttpErrorMessage(res.status, detail, "Request failed (HTTP " + res.status + ")"));
+    httpErr.status = res.status;
+    if (data && typeof data === "object" && typeof data.error_code === "string") {
+      httpErr.errorCode = data.error_code;
+    }
+    throw httpErr;
   }
   return data;
 }

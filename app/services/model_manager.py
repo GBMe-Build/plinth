@@ -34,6 +34,7 @@ from app.config import get_paths
 from app.services.civitai_browser import (
     CIVITAI_ALLOWED_AUTH_HOSTS,
     CIVITAI_API_HOSTS,
+    CIVITAI_LEGAL_BLOCK_MESSAGE,
     USER_AGENT,
     civitai_browser,
     fetch_and_cache_thumbnail,
@@ -1173,6 +1174,10 @@ class ModelManager:
                         existing_bytes = 0
                         continue
 
+                    if resp.status_code == 451:
+                        # CivitAI legal/regional restriction: stop (no alternate-host retry), plain message.
+                        raise _FatalDownloadError(CIVITAI_LEGAL_BLOCK_MESSAGE)
+
                     if resp.status_code not in (200, 206):
                         raise RuntimeError(f"HTTP {resp.status_code} while downloading model.")
 
@@ -1323,6 +1328,8 @@ class ModelManager:
                         f"Download host denied access (HTTP {resp.status_code}).",
                         needs_api_key=not api_key,
                     )
+                if resp.status_code == 451:
+                    raise _FatalDownloadError(CIVITAI_LEGAL_BLOCK_MESSAGE)
                 if resp.status_code not in (200, 206):
                     return
                 ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
@@ -1452,6 +1459,10 @@ class ModelManager:
                             "or confirm you have access to this gated/early-access model.",
                             needs_api_key=False,
                         )
+                    if resp.status_code == 451:
+                        # CivitAI legal/regional restriction: stop (no alternate-host retry), plain message.
+                        raise _FatalDownloadError(CIVITAI_LEGAL_BLOCK_MESSAGE)
+
                     if resp.status_code not in (200, 206):
                         raise RuntimeError(f"HTTP {resp.status_code} while downloading model.")
 
@@ -1641,6 +1652,8 @@ class ModelManager:
                                     f"Download host denied access (HTTP {resp.status_code}) during ranged download.",
                                     needs_api_key=not api_key,
                                 )
+                            if resp.status_code == 451:
+                                raise _FatalDownloadError(CIVITAI_LEGAL_BLOCK_MESSAGE)
                             if resp.status_code != 206:
                                 raise _ParallelUnsupported(
                                     f"Server did not honor Range requests (HTTP {resp.status_code})."
@@ -1669,7 +1682,7 @@ class ModelManager:
                 if seg["start"] + seg["done"] - 1 >= seg["end"]:
                     return
                 raise RuntimeError("Range segment ended early.")
-            except (_ParallelUnsupported, _AuthRequiredError):
+            except (_ParallelUnsupported, _AuthRequiredError, _FatalDownloadError):
                 stop_ev.set()
                 raise
             except Exception:
@@ -1760,7 +1773,7 @@ class ModelManager:
             raise InterruptedError("Cancelled")
         if errors:
             for e in errors:
-                if isinstance(e, (_ParallelUnsupported, _AuthRequiredError)):
+                if isinstance(e, (_ParallelUnsupported, _AuthRequiredError, _FatalDownloadError)):
                     raise e
             raise errors[0]
         size = part_path.stat().st_size if part_path.exists() else 0
@@ -1921,7 +1934,7 @@ class ModelManager:
                 resume_state=resume_state,
             )
             return True
-        except (InterruptedError, _AuthRequiredError):
+        except (InterruptedError, _AuthRequiredError, _FatalDownloadError):
             raise
         except _ParallelUnsupported as exc:
             reason = f"parallel ranges unsupported ({str(exc)[:120]}); using single stream"

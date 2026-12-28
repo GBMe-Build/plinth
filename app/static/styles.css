@@ -4013,3 +4013,31 @@ a.btn:focus-visible {
   gap: 8px;
   margin-top: 8px;
 }
+
+/* CivitAI HTTP 451 (legal/regional restriction) calm notice */
+.civitai-legal-notice {
+  padding: 16px 18px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  margin-bottom: 16px;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.civitai-legal-notice.hidden {
+  display: none;
+}
+.civitai-legal-notice-title {
+  font-weight: 600;
+  font-size: 14.5px;
+  margin-bottom: 6px;
+}
+.civitai-legal-notice p {
+  margin: 0 0 6px;
+}
+.civitai-legal-notice-note {
+  opacity: 0.8;
+}
+.civitai-legal-notice-actions {
+  margin-top: 10px;
+}

@@ -53,7 +53,14 @@
     }
     const res = await fetch(url, opts);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "Request failed (" + res.status + ")");
+    if (!res.ok) {
+      const fallbackErr = new Error(
+        (data && typeof data.detail === "string" && data.detail) || "Request failed (" + res.status + ")"
+      );
+      fallbackErr.status = res.status;
+      if (data && typeof data.error_code === "string") fallbackErr.errorCode = data.error_code;
+      throw fallbackErr;
+    }
     return data;
   }
 
@@ -732,9 +739,22 @@
   /* ----------------------------------------------------------------------
      CIVITAI BROWSE & SEARCH
      ---------------------------------------------------------------------- */
+  function isCivitaiLegalBlockError(err) {
+    if (!err) return false;
+    if (Number(err.status) === 451) return true;
+    if (err.errorCode === "civitai_unavailable_legal") return true;
+    return /HTTP 451|unavailable for legal/i.test(String(err.message || ""));
+  }
+
+  function showCivitaiLegalNotice(show) {
+    const notice = $("civitaiLegalNotice");
+    if (notice) notice.classList.toggle("hidden", !show);
+  }
+
   function showBrowseStatus(msg, isError) {
     const banner = $("civitaiStatusBanner");
     if (!banner) return;
+    if (msg) showCivitaiLegalNotice(false);
     if (!msg) {
       banner.classList.add("hidden");
       banner.textContent = "";
@@ -773,11 +793,13 @@
     const searchBtn = $("civitaiSearchBtn");
     if (searchBtn) searchBtn.disabled = true;
     if (!append) {
+      showCivitaiLegalNotice(false);
       showBrowseStatus("Searching CivitAI…", false);
     }
 
     try {
       const data = await mApi("/api/civitai/search?" + params.toString());
+      showCivitaiLegalNotice(false);
       const items = Array.isArray(data.items) ? data.items : [];
       if (append) {
         modelsState.civitaiItems = modelsState.civitaiItems.concat(items);
@@ -802,10 +824,20 @@
         openCivitaiDetailModal(items[0]);
       }
     } catch (err) {
-      showBrowseStatus(err.message || "Could not load CivitAI models.", true);
-      if (!append) {
+      if (isCivitaiLegalBlockError(err)) {
+        showBrowseStatus("", false);
+        showCivitaiLegalNotice(true);
         modelsState.civitaiItems = [];
+        modelsState.nextCursor = null;
+        modelsState.nextPage = null;
         renderCivitaiGrid();
+      } else {
+        showCivitaiLegalNotice(false);
+        showBrowseStatus(err.message || "Could not load CivitAI models.", true);
+        if (!append) {
+          modelsState.civitaiItems = [];
+          renderCivitaiGrid();
+        }
       }
     } finally {
       modelsState.searching = false;
@@ -2373,6 +2405,9 @@
 
     if ($("civitaiLoadMoreBtn")) {
       $("civitaiLoadMoreBtn").onclick = () => runCivitaiSearch(true);
+    }
+    if ($("civitaiLegalSwitchHfBtn")) {
+      $("civitaiLegalSwitchHfBtn").onclick = () => setModelsSubTab("huggingface");
     }
 
     if ($("civitaiDetailCloseBtn")) $("civitaiDetailCloseBtn").onclick = closeCivitaiDetailModal;

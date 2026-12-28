@@ -7,10 +7,12 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from app.services.civitai_browser import (
+    CIVITAI_LEGAL_BLOCK_CODE,
+    CIVITAI_LEGAL_BLOCK_MESSAGE,
     CivitaiApiError,
     civitai_browser,
     fetch_and_cache_thumbnail,
@@ -30,6 +32,25 @@ from app.services.model_manager import (
 )
 
 router = APIRouter(tags=["models"])
+
+
+def _civitai_error_response(exc: CivitaiApiError) -> Any:
+    """Map a CivitAI client error to an HTTP error.
+
+    HTTP 451 returns a structured JSON body (plain-English message + stable error code)
+    so the UI can render its calm "unavailable for legal/regional reasons" notice.
+    """
+    if exc.status_code == 451:
+        return JSONResponse(
+            status_code=451,
+            content={
+                "detail": CIVITAI_LEGAL_BLOCK_MESSAGE,
+                "error_code": CIVITAI_LEGAL_BLOCK_CODE,
+                "status_code": 451,
+                "source": "civitai",
+            },
+        )
+    return HTTPException(status_code=exc.status_code, detail=str(exc))
 
 
 class StartModelDownloadRequest(BaseModel):
@@ -100,7 +121,10 @@ def api_civitai_search(
                 "has_civitai_key": bool(civitai_browser._build_headers().get("Authorization")),
             }
         except CivitaiApiError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            mapped = _civitai_error_response(exc)
+            if isinstance(mapped, JSONResponse):
+                return mapped
+            raise mapped from exc
 
     type_list = [t.strip() for t in types.split(",") if t.strip()] if types else None
     base_list = [b.strip() for b in base_models.split(",") if b.strip()] if base_models else None
@@ -117,7 +141,10 @@ def api_civitai_search(
             cursor=cursor,
         )
     except CivitaiApiError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        mapped = _civitai_error_response(exc)
+        if isinstance(mapped, JSONResponse):
+            return mapped
+        raise mapped from exc
 
 
 @router.get("/api/civitai/lookup")
@@ -125,7 +152,10 @@ def api_civitai_lookup(q: str = Query(..., min_length=1)) -> dict[str, Any]:
     try:
         return civitai_browser.lookup(q)
     except CivitaiApiError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        mapped = _civitai_error_response(exc)
+        if isinstance(mapped, JSONResponse):
+            return mapped
+        raise mapped from exc
 
 
 @router.get("/api/civitai/models/{model_id}")
@@ -133,7 +163,10 @@ def api_civitai_model_detail(model_id: str) -> dict[str, Any]:
     try:
         return civitai_browser.get_model(model_id)
     except CivitaiApiError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        mapped = _civitai_error_response(exc)
+        if isinstance(mapped, JSONResponse):
+            return mapped
+        raise mapped from exc
 
 
 @router.get("/api/civitai/versions/{version_id}")
@@ -141,7 +174,10 @@ def api_civitai_version_detail(version_id: str) -> dict[str, Any]:
     try:
         return civitai_browser.get_version(version_id)
     except CivitaiApiError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        mapped = _civitai_error_response(exc)
+        if isinstance(mapped, JSONResponse):
+            return mapped
+        raise mapped from exc
 
 
 @router.get("/api/civitai/thumb")
@@ -368,7 +404,10 @@ def api_identify_local_model(category: str, filename: str) -> dict[str, Any]:
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except CivitaiApiError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        mapped = _civitai_error_response(exc)
+        if isinstance(mapped, JSONResponse):
+            return mapped
+        raise mapped from exc
 
 
 # ----------------------------------------------------------------------

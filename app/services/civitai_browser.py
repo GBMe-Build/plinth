@@ -38,13 +38,38 @@ _HTML_BR_RE = re.compile(r"<(?:/p|br\s*/?|/div|/li)>", re.IGNORECASE)
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 
 
+CIVITAI_LEGAL_BLOCK_CODE = "civitai_unavailable_legal"
+CIVITAI_LEGAL_BLOCK_MESSAGE = (
+    "CivitAI is currently unavailable for legal or regional reasons (HTTP 451) from this pod/region. "
+    "This restriction comes from CivitAI itself. You can use Browse Hugging Face, local upload, "
+    "or Installed Models instead."
+)
+
+
 class CivitaiApiError(RuntimeError):
     """Raised when a CivitAI API request fails."""
 
-    def __init__(self, message: str, status_code: int = 502, needs_api_key: bool = False) -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 502,
+        needs_api_key: bool = False,
+        error_code: str = "",
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.needs_api_key = needs_api_key
+        self.error_code = error_code
+
+
+def civitai_legal_block_error() -> CivitaiApiError:
+    """HTTP 451 from CivitAI: an external legal/regional restriction (never bypassed)."""
+    return CivitaiApiError(
+        CIVITAI_LEGAL_BLOCK_MESSAGE,
+        status_code=451,
+        needs_api_key=False,
+        error_code=CIVITAI_LEGAL_BLOCK_CODE,
+    )
 
 
 def strip_html_to_text(raw_html: Optional[str], max_len: int = 2400) -> str:
@@ -311,6 +336,11 @@ class CivitaiBrowserClient:
                             status_code=resp.status_code,
                             needs_api_key=False,
                         )
+
+                    if resp.status_code == 451:
+                        # Legal/regional restriction from CivitAI. Do not retry, do not fail over
+                        # to the alternate host, and never echo the response body (may be HTML).
+                        raise civitai_legal_block_error()
 
                     if resp.status_code == 404:
                         raise CivitaiApiError("Model or version not found on CivitAI.", status_code=404)

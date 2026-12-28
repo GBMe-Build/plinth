@@ -2019,6 +2019,14 @@
         </div>
 
         <div id="civitaiStatusBanner" class="models-status-banner hidden"></div>
+        <div id="civitaiLegalNotice" class="civitai-legal-notice hidden" role="status" aria-live="polite">
+          <div class="civitai-legal-notice-title">CivitAI is unavailable from this pod/region</div>
+          <p>CivitAI is currently unavailable for legal or regional reasons (HTTP 451) from this pod/region. This restriction comes from CivitAI itself, so Plinth cannot load CivitAI results right now.</p>
+          <p class="civitai-legal-notice-note">Local upload and Installed Models still work normally.</p>
+          <div class="civitai-legal-notice-actions">
+            <button type="button" id="civitaiLegalSwitchHfBtn" class="btn primary sm">Browse Hugging Face</button>
+          </div>
+        </div>
         <div id="civitaiCardGrid" class="models-card-grid"></div>
 
         <div id="civitaiPaginationRow" class="models-pagination hidden">

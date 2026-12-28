@@ -8,6 +8,7 @@ Authorization: Bearer header, and never logged or written to disk.
 from __future__ import annotations
 
 import re
+from urllib.parse import urljoin, urlparse
 import threading
 import uuid
 from pathlib import Path
@@ -16,7 +17,14 @@ from typing import Any, Optional
 import httpx
 
 from app.config import DEFAULT_CHECKPOINT, SDXL_FP16_FIX_VAE, get_paths
+from app.services.civitai_browser import CIVITAI_ALLOWED_AUTH_HOSTS, CIVITAI_LEGAL_BLOCK_MESSAGE
 from app.state import session_secrets
+
+_MAX_REDIRECTS = 10
+
+
+class _LegalBlockError(RuntimeError):
+    """CivitAI answered HTTP 451 (legal/regional restriction). Do not retry elsewhere."""
 
 
 class DownloadManager:
@@ -120,6 +128,9 @@ class DownloadManager:
                     default_filename=default_filename,
                 )
                 return
+            except _LegalBlockError as exc:
+                last_error = str(exc)
+                break
             except Exception as exc:
                 # Never include headers or API key in error strings
                 last_error = f"{host}: {type(exc).__name__}: {str(exc)[:200]}"
@@ -190,62 +201,90 @@ class DownloadManager:
         default_filename: str,
     ) -> None:
         dest_dir.mkdir(parents=True, exist_ok=True)
-        with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, read=120.0)) as client:
-            with client.stream("GET", url, headers=headers) as resp:
-                if resp.status_code in (401, 403):
-                    raise RuntimeError(
-                        f"HTTP {resp.status_code}: CivitAI rejected this download (gated or requires login). "
-                        "Add your CivitAI API key in Models → Browse CivitAI, then retry."
+        # Follow redirects manually so the CivitAI Authorization header is only ever sent
+        # to official CivitAI hosts and is stripped on cross-host CDN redirects.
+        with httpx.Client(follow_redirects=False, timeout=httpx.Timeout(30.0, read=120.0)) as client:
+            current_url = url
+            base_headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+            auth_value = next((v for k, v in headers.items() if k.lower() == "authorization"), "")
+            for _hop in range(_MAX_REDIRECTS + 1):
+                hop_headers = dict(base_headers)
+                if auth_value and (urlparse(current_url).hostname or "").lower() in CIVITAI_ALLOWED_AUTH_HOSTS:
+                    hop_headers["Authorization"] = auth_value
+                with client.stream("GET", current_url, headers=hop_headers) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        location = resp.headers.get("location")
+                        if not location:
+                            raise RuntimeError("Redirect response missing Location header.")
+                        current_url = urljoin(current_url, location)
+                        continue
+                    self._consume_download_response(resp, job_id, dest_dir, default_filename)
+                    return
+            raise RuntimeError("Too many redirects while downloading.")
+
+    def _consume_download_response(
+        self,
+        resp: httpx.Response,
+        job_id: str,
+        dest_dir: Path,
+        default_filename: str,
+    ) -> None:
+        if resp.status_code == 451:
+            raise _LegalBlockError(CIVITAI_LEGAL_BLOCK_MESSAGE)
+        if resp.status_code in (401, 403):
+            raise RuntimeError(
+                f"HTTP {resp.status_code}: CivitAI rejected this download (gated or requires login). "
+                "Add your CivitAI API key in Models → Browse CivitAI, then retry."
+            )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+
+        resolved_name = default_filename
+        cd = resp.headers.get("content-disposition", "")
+        match = re.search(r'filename="?([^";]+)"?', cd)
+        if match and default_filename.startswith("civitai_model_"):
+            candidate = Path(match.group(1)).name
+            if candidate.endswith(".safetensors"):
+                resolved_name = candidate
+
+        final_path = dest_dir / resolved_name
+        part_path = dest_dir / f".{resolved_name}.{job_id}.part"
+        total = int(resp.headers.get("content-length") or 0)
+        downloaded = 0
+
+        self._update(
+            job_id,
+            filename=resolved_name,
+            path=str(final_path),
+            total_bytes=total,
+        )
+
+        try:
+            with part_path.open("wb") as fh:
+                for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                    if not chunk:
+                        continue
+                    fh.write(chunk)
+                    downloaded += len(chunk)
+                    pct = round((downloaded / total) * 100.0, 1) if total > 0 else 0.0
+                    self._update(
+                        job_id,
+                        downloaded_bytes=downloaded,
+                        percent=pct,
                     )
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"HTTP {resp.status_code}")
+            part_path.replace(final_path)
+        except Exception:
+            if part_path.exists():
+                part_path.unlink(missing_ok=True)
+            raise
 
-                resolved_name = default_filename
-                cd = resp.headers.get("content-disposition", "")
-                match = re.search(r'filename="?([^";]+)"?', cd)
-                if match and default_filename.startswith("civitai_model_"):
-                    candidate = Path(match.group(1)).name
-                    if candidate.endswith(".safetensors"):
-                        resolved_name = candidate
-
-                final_path = dest_dir / resolved_name
-                part_path = dest_dir / f".{resolved_name}.{job_id}.part"
-                total = int(resp.headers.get("content-length") or 0)
-                downloaded = 0
-
-                self._update(
-                    job_id,
-                    filename=resolved_name,
-                    path=str(final_path),
-                    total_bytes=total,
-                )
-
-                try:
-                    with part_path.open("wb") as fh:
-                        for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
-                            if not chunk:
-                                continue
-                            fh.write(chunk)
-                            downloaded += len(chunk)
-                            pct = round((downloaded / total) * 100.0, 1) if total > 0 else 0.0
-                            self._update(
-                                job_id,
-                                downloaded_bytes=downloaded,
-                                percent=pct,
-                            )
-                    part_path.replace(final_path)
-                except Exception:
-                    if part_path.exists():
-                        part_path.unlink(missing_ok=True)
-                    raise
-
-                self._update(
-                    job_id,
-                    status="completed",
-                    downloaded_bytes=downloaded,
-                    total_bytes=total or downloaded,
-                    percent=100.0,
-                )
+        self._update(
+            job_id,
+            status="completed",
+            downloaded_bytes=downloaded,
+            total_bytes=total or downloaded,
+            percent=100.0,
+        )
 
 
 def list_local_models(kind: str) -> list[dict[str, Any]]:
