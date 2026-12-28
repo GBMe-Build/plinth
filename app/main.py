@@ -92,6 +92,7 @@ from app.services.pod_datasets import (
 from app.routes_merge import record_generate_active_state, router as merge_router
 from app.routes_models import router as models_router
 from app.routes_native import router as native_router
+from app.routes_preferences import router as preferences_router
 from app.routes_upscale import router as upscale_router
 from app.services.gallery_store import gallery_store
 from app.services.gpu_coordinator import gpu_coordinator
@@ -130,6 +131,7 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 app.include_router(merge_router)
 app.include_router(models_router)
 app.include_router(native_router)
+app.include_router(preferences_router)
 app.include_router(upscale_router)
 
 gpu_coordinator.register_live_checker("training", lambda: bool(native_trainer.list_active()))

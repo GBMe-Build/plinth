@@ -857,6 +857,9 @@ class NativeEngineManager:
                 "torch_compile": bool(payload.get("torch_compile", False)),
                 "upscaler_dirs": self._upscaler_dirs(),
                 "embeddings_dirs": self._embeddings_dirs(),
+                "improve_while_generating": bool(payload.get("improve_while_generating", False)),
+                "steering_strength": max(0.0, min(0.12, float(payload.get("steering_strength", 0.06)))),
+                "preferences_dir": str(get_paths()["preferences"]),
             }
             resp = self._send_command("txt2img", req)
             result = resp.get("result") or {}

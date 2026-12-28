@@ -320,6 +320,8 @@ class NativeTrainingRunner:
             "vae_encode_batch": int(plan.get("vae_encode_batch", 4)),
             "preview_vae_dtype": str(plan.get("preview_vae_dtype", "fp32")),
             "resume_from": str(ov.get("resume_from") or ""),
+            "preference_manifest_path": str(ov.get("preference_manifest_path") or project.get("preference_manifest_path") or ""),
+            "output_name": str(ov.get("output_name") or project.get("preference_output_name") or ""),
             "seed": int(ov.get("seed", 42)),
         }
 

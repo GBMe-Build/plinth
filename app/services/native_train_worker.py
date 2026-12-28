@@ -564,6 +564,42 @@ def run_training(cfg: dict[str, Any]) -> int:
     tier_profile = _resolve_vram_tier(vram_total_gb)
     raw_gc = cfg.get("gradient_checkpointing", "auto")
     gc_mode = str(raw_gc).strip().lower()
+    # Optional preference_manifest.json (Hybrid Diffusion-DPO + SFT Anchor training)
+    pref_manifest_path_str = str(cfg.get("preference_manifest_path") or "").strip()
+    pref_manifest: Optional[dict[str, Any]] = None
+    pref_manifest_hash = ""
+    pref_mode = ""
+    pref_starting_lora_path = ""
+    pref_starting_state: Optional[dict[str, Any]] = None
+    pref_dpo_pairs: list[dict[str, Any]] = []
+    pref_replay_dir = ""
+    pref_replay_ratio = 0.0
+    if pref_manifest_path_str and Path(pref_manifest_path_str).is_file():
+        pref_manifest = json.loads(Path(pref_manifest_path_str).read_text(encoding="utf-8"))
+        pref_manifest_hash = str(pref_manifest.get("manifest_hash") or "")
+        pref_mode = str(pref_manifest.get("mode") or "new").strip().lower()
+        pref_starting_lora_path = str(pref_manifest.get("starting_lora_path") or "").strip()
+        pref_dpo_pairs = list(pref_manifest.get("pairs") or [])
+        pref_replay_dir = str(pref_manifest.get("replay_cropped_dir") or "").strip()
+        pref_replay_ratio = float(pref_manifest.get("replay_ratio") or 0.0)
+        if pref_starting_lora_path and Path(pref_starting_lora_path).is_file():
+            pref_starting_state, _ = load_kohya_lora_safetensors(Path(pref_starting_lora_path))
+            inh_dim, inh_alpha = infer_lora_dim_alpha_from_state(pref_starting_state)
+            if inh_dim is not None:
+                cfg["network_dim"] = inh_dim
+            if inh_alpha is not None:
+                cfg["network_alpha"] = inh_alpha
+            # Always reset optimizer & scheduler when continuing from an exported .safetensors
+            cfg["resume_from"] = ""
+            log_line(
+                f"Preference Mode (b) Continue: loaded {Path(pref_starting_lora_path).name} "
+                f"(inherited dim={cfg.get('network_dim')}, alpha={cfg.get('network_alpha')}; fresh optimizer/scheduler)"
+            )
+        # Keep train_te = False whenever DPO is active or in Mode (b) Continue
+        if pref_dpo_pairs or pref_mode == "continue":
+            cfg["text_encoder_lr"] = 0.0
+
+    output_slug = str(cfg.get("output_name") or (pref_manifest.get("output_name") if pref_manifest else "") or cfg.get("slug") or "lora").strip()
     train_te = float(cfg.get("text_encoder_lr", 0.0)) > 0.0
     if isinstance(raw_gc, bool):
         use_grad_ckpt = raw_gc
@@ -703,6 +739,64 @@ def run_training(cfg: dict[str, Any]) -> int:
             }
         )
 
+    # Attach DPO loser items and Mode (b) replay items from preference_manifest when present
+    if pref_manifest is not None:
+        winner_to_loser: dict[str, dict[str, Any]] = {}
+        for pair in pref_dpo_pairs:
+            wp = str(pair.get("winner_path") or "")
+            if wp:
+                winner_to_loser[Path(wp).name] = pair
+                winner_to_loser[wp] = pair
+        for item in list(raw_items):
+            pair = winner_to_loser.get(item["path"]) or winner_to_loser.get(item["filename"])
+            if pair and pair.get("loser_path") and Path(pair["loser_path"]).is_file():
+                lp = Path(pair["loser_path"])
+                with Image.open(lp) as lim:
+                    lim = ImageOps.exif_transpose(lim)
+                    lw, lh = lim.size
+                lbw, lbh = compute_bucket_size(lw, lh, target_w, target_h, enable_bucket, max_bucket_area=max_bucket_area, bucket_no_upscale=bucket_no_upscale)
+                loser_idx = len(raw_items)
+                item["dpo_role"] = "winner"
+                item["dpo_loser_idx"] = loser_idx
+                raw_items.append(
+                    {
+                        "filename": lp.name,
+                        "path": str(lp),
+                        "orig_w": lw,
+                        "orig_h": lh,
+                        "bucket_w": lbw,
+                        "bucket_h": lbh,
+                        "caption": str(pair.get("caption") or item["caption"]),
+                        "dpo_role": "loser",
+                    }
+                )
+        if pref_mode == "continue" and pref_replay_dir and Path(pref_replay_dir).is_dir() and pref_replay_ratio > 0.0:
+            rep_added = 0
+            for rpath in sorted(Path(pref_replay_dir).iterdir()):
+                if not rpath.is_file() or rpath.suffix.lower() not in allowed_ext:
+                    continue
+                rtxt = rpath.with_suffix(".txt")
+                rcap = rtxt.read_text(encoding="utf-8", errors="replace").strip() if rtxt.is_file() else ""
+                with Image.open(rpath) as rim:
+                    rim = ImageOps.exif_transpose(rim)
+                    rw, rh = rim.size
+                rbw, rbh = compute_bucket_size(rw, rh, target_w, target_h, enable_bucket, max_bucket_area=max_bucket_area, bucket_no_upscale=bucket_no_upscale)
+                raw_items.append(
+                    {
+                        "filename": f"replay_{rpath.name}",
+                        "path": str(rpath),
+                        "orig_w": rw,
+                        "orig_h": rh,
+                        "bucket_w": rbw,
+                        "bucket_h": rbh,
+                        "caption": rcap,
+                        "dpo_role": "replay",
+                    }
+                )
+                rep_added += 1
+            if rep_added:
+                log_line(f"Preference Mode (b) replay: loaded {rep_added} original project images (target ratio={pref_replay_ratio:.0%})")
+
     if not raw_items:
         raise RuntimeError(f"No training images found in {subset_dir}")
 
@@ -749,9 +843,18 @@ def run_training(cfg: dict[str, Any]) -> int:
     cache_root.mkdir(parents=True, exist_ok=True)
 
     vae_fp = _file_fingerprint(vae_path) if vae_path else _file_fingerprint(ckpt_path)
-    latent_key = hashlib.sha256(
-        f"latents_v3|{dataset_sha}|{vae_fp}|{target_w}x{target_h}|b={int(enable_bucket)}|bnu={int(bucket_no_upscale)}|mba={max_bucket_area}|flm={int(enable_face_loss_mask)}|flw={face_loss_weight:.2f}".encode("utf-8")
-    ).hexdigest()[:20]
+    latent_key = compute_latent_cache_key(
+        dataset_sha=dataset_sha,
+        vae_fp=vae_fp,
+        target_w=target_w,
+        target_h=target_h,
+        enable_bucket=enable_bucket,
+        bucket_no_upscale=bucket_no_upscale,
+        max_bucket_area=max_bucket_area,
+        enable_face_loss_mask=enable_face_loss_mask,
+        face_loss_weight=face_loss_weight,
+        pref_manifest_hash=pref_manifest_hash,
+    )
     latent_cache_path = cache_root / f"latents_{latent_key}.pt"
 
     latents_data: list[dict[str, Any]] = []
@@ -1192,6 +1295,12 @@ def run_training(cfg: dict[str, Any]) -> int:
         n_te_lora += _inject_module(text_encoder, "lora_te1", te_lin_suffixes, allow_conv=False, param_bucket=te_params)
         n_te_lora += _inject_module(text_encoder_2, "lora_te2", te_lin_suffixes, allow_conv=False, param_bucket=te_params)
 
+    dpo_ref_snapshot: Optional[dict[str, tuple[Any, Any]]] = None
+    if pref_starting_state is not None:
+        loaded_n, dpo_ref_snapshot = load_starting_lora_into_modules(lora_modules, pref_starting_state)
+        log_line(f"Loaded starting LoRA weights into {loaded_n}/{len(lora_modules)} modules (frozen bf16 DPO reference snapshot ready)")
+        pref_starting_state = None
+
     total_trainable = sum(p.numel() for p in unet_params) + sum(p.numel() for p in te_params)
     log_line(
         f"Injected {n_unet_lora} UNet LoRA modules"
@@ -1277,6 +1386,41 @@ def run_training(cfg: dict[str, Any]) -> int:
     def build_epoch_batches(epoch_idx: int) -> list[list[int]]:
         ep_rng = random.Random(seed + epoch_idx * 10007)
         all_batches: list[list[int]] = []
+        if pref_manifest is not None:
+            pref_by_bucket: dict[tuple[int, int], list[int]] = defaultdict(list)
+            replay_by_bucket: dict[tuple[int, int], list[int]] = defaultdict(list)
+            for bkey, idxs in buckets.items():
+                for i in idxs:
+                    role = raw_items[i].get("dpo_role", "")
+                    if role == "loser":
+                        continue
+                    elif role == "replay":
+                        replay_by_bucket[bkey].append(i)
+                    else:
+                        pref_by_bucket[bkey].append(i)
+            pref_batches: list[list[int]] = []
+            for _bkey, idxs in pref_by_bucket.items():
+                expanded = idxs * repeats
+                ep_rng.shuffle(expanded)
+                eff_bs = 1 if (pref_dpo_pairs and vram_total_gb <= 18.0) else batch_size
+                for s in range(0, len(expanded), eff_bs):
+                    pref_batches.append(expanded[s : s + eff_bs])
+            replay_batches: list[list[int]] = []
+            for _bkey, idxs in replay_by_bucket.items():
+                ep_rng.shuffle(idxs)
+                for s in range(0, len(idxs), batch_size):
+                    replay_batches.append(idxs[s : s + batch_size])
+            if replay_batches and pref_replay_ratio > 0.0:
+                all_batches = mix_replay_schedule(
+                    pref_batches,
+                    replay_batches,
+                    replay_ratio=pref_replay_ratio,
+                    seed=seed + epoch_idx * 10007,
+                )
+            else:
+                all_batches = pref_batches
+                ep_rng.shuffle(all_batches)
+            return all_batches
         for _bkey, idxs in buckets.items():
             expanded = idxs * repeats
             ep_rng.shuffle(expanded)
@@ -1888,7 +2032,75 @@ def run_training(cfg: dict[str, Any]) -> int:
                     snr_weight = torch.minimum(snr, gamma_t) / (snr + 1.0)
                 else:
                     snr_weight = torch.minimum(snr, gamma_t) / snr.clamp(min=1e-8)
-                loss = (per_sample * snr_weight).mean()
+                per_sample = per_sample * snr_weight
+
+            # Diffusion-DPO + SFT Anchor for paired (winner, loser) preference items
+            if pref_dpo_pairs and any(raw_items[i].get("dpo_role") == "winner" for i in batch_idxs):
+                dpo_losses = []
+                for wi, w_idx in enumerate(batch_idxs):
+                    e_pol_w = per_sample[wi]
+                    l_idx = raw_items[w_idx].get("dpo_loser_idx")
+                    if raw_items[w_idx].get("dpo_role") != "winner" or l_idx is None:
+                        dpo_losses.append(e_pol_w)
+                        continue
+                    t_single = timesteps[wi : wi + 1]
+                    alpha_single = alpha_t[wi : wi + 1]
+                    sa_s = sqrt_alpha[wi : wi + 1]
+                    soma_s = sqrt_one_minus_alpha[wi : wi + 1]
+                    pe_s = prompt_embeds[wi : wi + 1].to(torch.bfloat16)
+                    po_s = pooled_embeds[wi : wi + 1].to(torch.bfloat16)
+                    snr_w_s = snr_weight[wi] if min_snr_gamma > 0.0 else torch.ones((), device=device, dtype=torch.float32)
+
+                    # Loser latent & time_ids (run sequentially to handle differing buckets and 12-16GB VRAM)
+                    l_lat = latents_data[l_idx]["latent"].unsqueeze(0)
+                    l_tid = latents_data[l_idx]["time_ids"].unsqueeze(0)
+                    l_fm = latents_data[l_idx].get("face_mask")
+                    if not gpu_resident_cache:
+                        l_lat = l_lat.to(device, non_blocking=True)
+                        l_tid = l_tid.to(device, non_blocking=True)
+                        if l_fm is not None:
+                            l_fm = l_fm.to(device, non_blocking=True)
+                    if l_fm is not None:
+                        l_fm = l_fm.unsqueeze(0)
+
+                    l_noise = torch.randn_like(l_lat)
+                    l_noisy = add_ip_noise_gamma(l_lat, l_noise, sa_s, soma_s, ip_noise_gamma=ip_noise_gamma)
+                    l_target = (sa_s * l_noise - soma_s * l_lat) if pred_type == "v_prediction" else l_noise
+                    l_cond = {"text_embeds": po_s, "time_ids": l_tid.to(torch.bfloat16)}
+
+                    def _scalar_err(pred_t: torch.Tensor, tgt_t: torch.Tensor, fm_t: Optional[torch.Tensor]) -> torch.Tensor:
+                        if loss_type == "huber":
+                            pe_e = compute_pseudo_huber_loss(
+                                pred_t, tgt_t, huber_c=huber_c, huber_schedule=huber_schedule,
+                                alphas_cumprod=alphas_cumprod, timesteps=t_single,
+                            )
+                        else:
+                            pe_e = F.mse_loss(pred_t.float(), tgt_t.float(), reduction="none")
+                        if fm_t is not None:
+                            pe_e = pe_e * fm_t.float()
+                        return pe_e.mean() * snr_w_s
+
+                    # Policy error on loser (with grad)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        pred_pol_l = unet(l_noisy, t_single, encoder_hidden_states=pe_s, added_cond_kwargs=l_cond).sample
+                    e_pol_l = _scalar_err(pred_pol_l, l_target, l_fm)
+
+                    # Zero-VRAM reference errors on winner & loser (no_grad)
+                    w_cond = {"text_embeds": po_s, "time_ids": time_ids[wi : wi + 1].to(torch.bfloat16)}
+                    w_fm_s = face_masks[wi : wi + 1] if face_masks is not None else None
+                    with torch.no_grad(), ZeroVramDpoReference(lora_modules, snapshot=dpo_ref_snapshot):
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                            pred_ref_w = unet(noisy_latents[wi : wi + 1], t_single, encoder_hidden_states=pe_s, added_cond_kwargs=w_cond).sample
+                            pred_ref_l = unet(l_noisy, t_single, encoder_hidden_states=pe_s, added_cond_kwargs=l_cond).sample
+                    e_ref_w = _scalar_err(pred_ref_w, target[wi : wi + 1], w_fm_s)
+                    e_ref_l = _scalar_err(pred_ref_l, l_target, l_fm)
+
+                    l_tot, _, _, _ = compute_diffusion_dpo_loss(
+                        e_pol_w, e_ref_w, e_pol_l, e_ref_l,
+                        beta=25.0, sft_anchor_weight=0.5, diff_clamp=2.0,
+                    )
+                    dpo_losses.append(l_tot)
+                loss = torch.stack(dpo_losses).mean()
             else:
                 loss = per_sample.mean()
 
@@ -1961,7 +2173,7 @@ def run_training(cfg: dict[str, Any]) -> int:
 
         # End of epoch: save Kohya-compatible LoRA (< 1s, LoRA tensors only!)
         if (epoch % save_every == 0) or (epoch == epochs):
-            fname = f"{slug}-{epoch:06d}.safetensors" if epoch < epochs else f"{slug}.safetensors"
+            fname = f"{output_slug}-{epoch:06d}.safetensors" if epoch < epochs else f"{output_slug}.safetensors"
             epoch_saved_filenames[epoch] = fname
             saved_path = export_kohya_lora(fname, epoch, global_step)
             size_mb = round(saved_path.stat().st_size / (1024 * 1024), 1)
@@ -1979,7 +2191,7 @@ def run_training(cfg: dict[str, Any]) -> int:
             render_epoch_samples(epoch)
 
     if stopped_early:
-        partial_name = f"{slug}-step{global_step:05d}.safetensors"
+        partial_name = f"{output_slug}-step{global_step:05d}.safetensors"
         saved_path = export_kohya_lora(partial_name, epoch, global_step)
         save_resume_state(epoch, global_step)
         size_mb = round(saved_path.stat().st_size / (1024 * 1024), 1)

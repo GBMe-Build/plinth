@@ -381,6 +381,28 @@
       badge.textContent = (item.engine === "native" ? "Native" : "Forge") + " · " + item.seed;
       imgWrap.appendChild(badge);
 
+      if (window.PlinthPrefs && typeof window.PlinthPrefs.createRatePair === "function") {
+        const ref = (item.url || "").split("?")[0] || item.filename || item.id;
+        imgWrap.appendChild(window.PlinthPrefs.createRatePair({
+          imageRef: ref,
+          source: "gallery",
+          overlay: true,
+          params: {
+            prompt: item.prompt || "",
+            negative_prompt: item.negative_prompt || "",
+            checkpoint: item.checkpoint || "",
+            loras: item.loras || [],
+            seed: item.seed,
+            sampler: item.sampler || "",
+            scheduler: item.scheduler || "",
+            steps: item.steps,
+            cfg_scale: item.cfg_scale,
+            width: item.width,
+            height: item.height,
+          },
+        }));
+      }
+
       const body = document.createElement("div");
       body.className = "gen-card-body";
 

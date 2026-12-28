@@ -238,6 +238,22 @@ def parse_a1111_parameters(raw_text: str) -> dict[str, Any]:
             if m:
                 result[out_key] = conv(m.group(1))
 
+    # Live preference steering (Plinth)
+    steering_raw = kv.get("Steering")
+    if steering_raw is not None and str(steering_raw).strip().lower() in ("on", "true", "1", "yes"):
+        st_strength = _parse_float(kv.get("Steering strength"))
+        result["improve_while_generating"] = True
+        if st_strength is not None:
+            result["steering_strength"] = max(0.0, min(0.12, st_strength))
+        result["steering_info"] = {
+            "active": True,
+            "version": kv.get("Steering version") or "v1",
+            "strength": result.get("steering_strength"),
+            "scope": kv.get("Steering scope") or "",
+            "counts": kv.get("Steering counts") or "",
+            "hash": kv.get("Steering hash") or "",
+        }
+
     known_keys = {
         "Steps",
         "Sampler",
@@ -261,6 +277,12 @@ def parse_a1111_parameters(raw_text: str) -> dict[str, Any]:
         "Hires CFG",
         "Face detailer",
         "Face Detailer",
+        "Steering",
+        "Steering version",
+        "Steering strength",
+        "Steering scope",
+        "Steering counts",
+        "Steering hash",
     }
     result["extra"] = {k: v for k, v in kv.items() if k not in known_keys}
 

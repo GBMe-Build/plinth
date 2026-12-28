@@ -36,6 +36,14 @@ sys.stdout = sys.stderr
 
 from PIL import Image, ImageFilter, ImageOps
 
+from app.services.preference_steering import (
+    DEFAULT_STEERING_STRENGTH,
+    STEERING_VERSION,
+    apply_pooled_steering_tensor,
+    compute_steering_cutoff_step,
+    compute_steering_direction,
+    infer_model_family,
+)
 from app.services.native_prompt import (
     blend_face_crop_feathered,
     build_a1111_parameters,
@@ -1881,6 +1889,7 @@ class NativeWorker:
         self.loaded_loras: dict[str, str] = {}  # adapter_name -> file path
         self.loaded_lora_stamps: dict[str, str] = {}  # adapter_name -> "mtime_ns:size" of the loaded file
         self.lora_warnings: list[str] = []  # LoRAs requested but not loaded (missing/unresolved path)
+        self._steering_pooled_cache: dict[str, list[float]] = {}
         self.active_lora_signature: str = ""
         self.loras_fused: bool = False
         self._uncompiled_unet: Any = None
@@ -2753,6 +2762,51 @@ class NativeWorker:
 
         return concat_hidden, pooled_out
 
+    def _encode_pooled_only(self, text: str) -> list[float]:
+        """Encode text through SDXL's CLIP-G (text_encoder_2) already in VRAM and return pooled vector."""
+        import torch
+
+        tok2 = getattr(self.pipe, "tokenizer_2", None)
+        te2 = getattr(self.pipe, "text_encoder_2", None)
+        if tok2 is None or te2 is None:
+            return []
+        device = next(te2.parameters()).device
+        encoded = tok2(
+            text or "",
+            padding="max_length",
+            max_length=getattr(tok2, "model_max_length", 77),
+            truncation=True,
+            return_tensors="pt",
+        )
+        input_ids = encoded.input_ids.to(device)
+        with torch.inference_mode():
+            out = te2(input_ids, output_hidden_states=False)
+            pooled = out[0] if isinstance(out, (tuple, list)) else getattr(out, "text_embeds", out[0])
+            return pooled[0].detach().float().cpu().flatten().tolist()
+
+    def _load_preference_ratings(self, preferences_dir: str) -> list[dict[str, Any]]:
+        if not preferences_dir:
+            return []
+        p = Path(preferences_dir) / "ratings.jsonl"
+        if not p.is_file():
+            return []
+        by_ref: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        try:
+            for raw_line in p.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if isinstance(rec, dict) and rec.get("image_ref"):
+                    ref = str(rec["image_ref"])
+                    if ref not in by_ref:
+                        order.append(ref)
+                    by_ref[ref] = rec
+        except Exception:
+            return []
+        return [by_ref[k] for k in order]
+
     def _encode_prompts(
         self,
         prompt: str,
@@ -3051,21 +3105,102 @@ class NativeWorker:
             infotexts: list[str] = []
             notes: list[str] = list(self.lora_warnings)
 
+            # Non-destructive pooled-only live preference steering (first ~65-70% of base steps only; OFF in HR & FD)
+            improve_while_generating = bool(req.get("improve_while_generating", False))
+            steering_strength = float(req.get("steering_strength", DEFAULT_STEERING_STRENGTH))
+            steering_info: Optional[dict[str, Any]] = None
+            steered_pooled_pos: Any = None
+            steered_pooled_neg: Any = None
+            steering_cutoff_step = compute_steering_cutoff_step(steps)
+            if (
+                improve_while_generating
+                and self.arch == "sdxl"
+                and cond_kwargs.get("pooled_prompt_embeds") is not None
+            ):
+                pref_ratings = self._load_preference_ratings(str(req.get("preferences_dir") or ""))
+                fam = infer_model_family(Path(ckpt_path).name, clean_prompt)
+                st_res = compute_steering_direction(
+                    pref_ratings,
+                    self._encode_pooled_only,
+                    model_family=fam,
+                    active_checkpoint=Path(ckpt_path).name,
+                    active_loras=resolved_loras,
+                    requested_strength=steering_strength,
+                    pooled_cache=self._steering_pooled_cache,
+                )
+                if st_res.get("active") and st_res.get("direction"):
+                    steered_pooled_pos, steered_pooled_neg = apply_pooled_steering_tensor(
+                        cond_kwargs["pooled_prompt_embeds"],
+                        cond_kwargs.get("negative_pooled_prompt_embeds"),
+                        st_res["direction"],
+                        float(st_res["alpha"]),
+                    )
+                    steering_info = {
+                        "active": True,
+                        "version": STEERING_VERSION,
+                        "alpha": float(st_res["alpha"]),
+                        "scope": str(st_res.get("scope") or ""),
+                        "up_count": int(st_res.get("up_count") or 0),
+                        "down_count": int(st_res.get("down_count") or 0),
+                        "steering_hash": str(st_res.get("steering_hash") or ""),
+                    }
+                    notes.append(str(st_res.get("status_text") or "Live steering active"))
+                else:
+                    if st_res.get("status_text"):
+                        notes.append(str(st_res["status_text"]))
+
             def _run_base_chunk(chunk_seeds: list[int], base_pct: float, base_span: float) -> Any:
-                cb = self._make_step_callback(steps, "base", base_pct, base_span)
+                base_cb = self._make_step_callback(steps, "base", base_pct, base_span)
                 if len(chunk_seeds) == 1:
                     gen: Any = torch.Generator(device=device).manual_seed(chunk_seeds[0])
                 else:
                     gen = [torch.Generator(device=device).manual_seed(s) for s in chunk_seeds]
+
+                base_cond = dict(cond_kwargs)
+                cb = base_cb
+                cb_inputs = ["latents"]
+                if steering_info and steered_pooled_pos is not None:
+                    base_cond["pooled_prompt_embeds"] = steered_pooled_pos
+                    if steered_pooled_neg is not None:
+                        base_cond["negative_pooled_prompt_embeds"] = steered_pooled_neg
+                    pipe_cb_inputs = set(getattr(self.pipe, "_callback_tensor_inputs", []) or [])
+                    if "add_text_embeds" in pipe_cb_inputs:
+                        cb_inputs = ["latents", "add_text_embeds"]
+                        orig_pos = cond_kwargs["pooled_prompt_embeds"]
+                        orig_neg = cond_kwargs.get("negative_pooled_prompt_embeds")
+                        do_cfg = cfg_scale > 1.0
+                        swapped = {"done": False}
+
+                        def _steering_cb(pipe_obj: Any, step_idx: int, timestep: Any, callback_kwargs: dict[str, Any]) -> dict[str, Any]:
+                            out_kw = base_cb(pipe_obj, step_idx, timestep, callback_kwargs)
+                            if not swapped["done"] and step_idx >= steering_cutoff_step:
+                                swapped["done"] = True
+                                cur_ate = out_kw.get("add_text_embeds")
+                                if cur_ate is not None:
+                                    b_sz = len(chunk_seeds)
+                                    pos_rep = orig_pos.repeat(b_sz, 1) if b_sz > 1 else orig_pos
+                                    if do_cfg and orig_neg is not None:
+                                        neg_rep = orig_neg.repeat(b_sz, 1) if b_sz > 1 else orig_neg
+                                        unsteered_ate = torch.cat([neg_rep, pos_rep], dim=0)
+                                    else:
+                                        unsteered_ate = pos_rep
+                                    if unsteered_ate.shape == cur_ate.shape:
+                                        out_kw["add_text_embeds"] = unsteered_ate.to(
+                                            device=cur_ate.device, dtype=cur_ate.dtype
+                                        )
+                            return out_kw
+
+                        cb = _steering_cb
+
                 pipe_kwargs: dict[str, Any] = {
-                    **cond_kwargs,
+                    **base_cond,
                     "width": width,
                     "height": height,
                     "num_inference_steps": steps,
                     "guidance_scale": cfg_scale,
                     "generator": gen,
                     "callback_on_step_end": cb,
-                    "callback_on_step_end_tensor_inputs": ["latents"],
+                    "callback_on_step_end_tensor_inputs": cb_inputs,
                 }
                 if len(chunk_seeds) > 1:
                     pipe_kwargs["num_images_per_prompt"] = len(chunk_seeds)
@@ -3265,6 +3400,7 @@ class NativeWorker:
                         face_max_faces=face_max_faces,
                         loras=resolved_loras,
                         engine="Plinth Native",
+                        steering_info=steering_info,
                     )
                     png_bytes = embed_png_parameters(img, params_text)
                     images_b64.append(base64.b64encode(png_bytes).decode("ascii"))
@@ -3282,6 +3418,7 @@ class NativeWorker:
                 "notes": notes,
                 "checkpoint": Path(ckpt_path).name,
                 "arch": self.arch,
+                "steering_info": steering_info,
             }
         except Exception:
             had_error = True

@@ -290,6 +290,7 @@ def build_a1111_parameters(
     model_hash: str = "",
     loras: Optional[list[dict[str, Any]]] = None,
     engine: str = "Plinth Native",
+    steering_info: Optional[dict[str, Any]] = None,
 ) -> str:
     """Build an A1111-compatible PNG Info parameters string that round-trips through parse_a1111_parameters()."""
     full_prompt = format_prompt_with_loras(prompt, loras or [])
@@ -325,6 +326,17 @@ def build_a1111_parameters(
         if face_max_faces is not None:
             fd_value += f"/max_faces={int(face_max_faces)}"
         kv_parts.append(f"Face detailer: {fd_value}")
+    if steering_info and steering_info.get("active"):
+        kv_parts.append("Steering: on")
+        kv_parts.append(f"Steering version: {steering_info.get('version') or 'v1'}")
+        kv_parts.append(f"Steering strength: {float(steering_info.get('alpha', 0.0)):.3f}")
+        if steering_info.get("scope"):
+            kv_parts.append(f"Steering scope: {steering_info['scope']}")
+        kv_parts.append(
+            f"Steering counts: {int(steering_info.get('up_count', 0))}up/{int(steering_info.get('down_count', 0))}down"
+        )
+        if steering_info.get("steering_hash"):
+            kv_parts.append(f"Steering hash: {steering_info['steering_hash']}")
     if engine:
         kv_parts.append(f"Engine: {engine}")
 

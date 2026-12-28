@@ -384,6 +384,29 @@
             </div>
           </details>
 
+          <!-- Taste & Ratings (Live Steering + Portable Preferences) -->
+          <details class="card gen-accordion" id="genTasteAccordion">
+            <summary class="gen-accordion-head">
+              <span class="checkbox-label gen-accordion-title-wrap">
+                <input type="checkbox" id="genImproveWhileGenerating" aria-label="Improve while generating" onclick="event.stopPropagation()" />
+                <span class="card-title" style="margin: 0;">Taste &amp; Ratings</span>
+              </span>
+              <span class="gen-accordion-summary" id="genTasteSummary">Off · 0 ratings yet</span>
+              <span class="gen-accordion-chevron" aria-hidden="true">▾</span>
+            </summary>
+            <div class="gen-accordion-body">
+              <p class="muted small" style="margin-top: 8px;">Rate images with 👍 / 👎 anywhere in Plinth. Turn the toggle on to gently steer new renders toward your taste without changing your sliders or base model.</p>
+              <p class="muted small" id="genTasteStatusNote" style="margin-top: 4px;">Needs 5 more 👍, 5 more 👎, 3 more distinct prompts to activate live steering</p>
+              <div class="row-actions" style="margin-top: 10px; flex-wrap: wrap; gap: 6px;">
+                <button type="button" class="btn primary sm" id="genTasteTrainBtn">Train from Ratings…</button>
+                <button type="button" class="btn secondary sm" id="genTasteExportBtn">Export .zip</button>
+                <button type="button" class="btn secondary sm" id="genTasteImportBtn">Import / Merge .zip</button>
+                <input type="file" id="genTasteImportInput" accept=".zip" class="hidden" />
+                <button type="button" class="btn ghost sm" id="genTasteClearBtn">Clear ratings</button>
+              </div>
+            </div>
+          </details>
+
         </div>
 
         <!-- Right Column: Latest Single Output (pinned/sticky on desktop) -->
@@ -1176,6 +1199,7 @@
           <h1 title="Every saved epoch drops straight into Plinth Native's LoRA library—compare epochs in Generate and stop early once it's nailed.">Train, Evaluate &amp; Download</h1>
         </div>
         <div class="row-actions">
+          <button type="button" class="btn secondary sm hidden" id="trainFromRatingsStep4Btn">Train from Ratings…</button>
           <button type="button" class="btn primary" id="startTrainingBtn">Start Training</button>
           <button type="button" class="btn danger hidden" id="stopTrainingBtn">Stop Training (Keep Epochs)</button>
           <button type="button" class="btn secondary sm" id="openPodDatasetsStep4Btn" title="Load or clone a saved dataset snapshot from this pod">Load from Pod</button>
@@ -2413,6 +2437,10 @@
         <span id="lightboxZoomPct" class="muted small" style="min-width:44px;text-align:center;">Fit</span>
       </div>
       <div class="lightbox-actions">
+        <div class="rate-pair rate-dark hidden" id="lightboxRatePair" role="group" aria-label="Rate image">
+          <button type="button" class="rate-btn rate-up" id="lightboxRateUpBtn" title="Like (👍)" aria-label="Like image" aria-pressed="false">👍</button>
+          <button type="button" class="rate-btn rate-down" id="lightboxRateDownBtn" title="Dislike (👎)" aria-label="Dislike image" aria-pressed="false">👎</button>
+        </div>
         <a id="lightboxDownloadBtn" class="btn ghost sm" href="#" download>Download</a>
         <button type="button" class="btn primary sm" id="lightboxHiresBtn">Apply Hires Fix</button>
         <button type="button" class="btn secondary sm" id="lightboxPngInfoBtn">Send to PNG Info</button>
@@ -2425,6 +2453,57 @@
   <script src="/static/merge.js"></script>
   <script src="/static/models.js"></script>
   <script src="/static/native.js"></script>
+  <script src="/static/preferences.js"></script>
+
+  <!-- Train from Ratings Modal -->
+  <div id="trainFromRatingsModal" class="models-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="trainFromRatingsModalTitle">
+    <div class="models-modal-sheet models-modal-sm">
+      <div class="models-modal-head">
+        <h3 id="trainFromRatingsModalTitle">Train LoRA from Ratings</h3>
+        <button type="button" class="models-modal-close" id="trainFromRatingsCloseBtn" aria-label="Close">×</button>
+      </div>
+      <div class="models-modal-body">
+        <p class="muted small" id="trainFromRatingsCounts" style="margin: 0 0 8px 0;">Loading your ratings…</p>
+        <div id="trainFromRatingsNotes" class="pref-modal-notes hidden"></div>
+        <div class="pref-mode-grid" role="radiogroup" aria-label="Training mode">
+          <label class="pref-mode-card is-selected" id="prefModeNewCard">
+            <div class="pref-mode-head">
+              <input type="radio" name="prefTrainMode" id="prefModeNewRadio" value="new" checked />
+              <strong>Create a new LoRA</strong>
+            </div>
+            <p class="muted small">Train a fresh taste/style LoRA from your liked &amp; paired images.</p>
+            <div class="pref-mode-fields" id="prefModeNewFields">
+              <label class="field compact">
+                <span>LoRA Name</span>
+                <input type="text" id="prefNewLoraName" value="my_taste_lora" placeholder="my_taste_lora" />
+              </label>
+              <label class="field compact">
+                <span>Base Checkpoint</span>
+                <select id="prefNewBaseCheckpoint"></select>
+              </label>
+            </div>
+          </label>
+          <label class="pref-mode-card" id="prefModeContinueCard">
+            <div class="pref-mode-head">
+              <input type="radio" name="prefTrainMode" id="prefModeContinueRadio" value="continue" />
+              <strong>Continue an existing LoRA</strong>
+            </div>
+            <p class="muted small">Refine a saved LoRA into a new versioned file (<code>_pref_v1</code>) without overwriting the original.</p>
+            <div class="pref-mode-fields hidden" id="prefModeContinueFields">
+              <label class="field compact">
+                <span>Existing LoRA</span>
+                <select id="prefContinueLoraSelect"></select>
+              </label>
+            </div>
+          </label>
+        </div>
+      </div>
+      <div class="models-modal-foot">
+        <button type="button" class="btn ghost sm" id="trainFromRatingsCancelBtn">Cancel</button>
+        <button type="button" class="btn primary sm" id="trainFromRatingsOpenBtn">Open in Trainer</button>
+      </div>
+    </div>
+  </div>
   <script src="/static/upscale.js"></script>
 
   <!-- Pod Dataset Snapshots Modal -->

@@ -2025,7 +2025,7 @@ async function pollTrainingStatus(keepPolling = true) {
       }
     }
 
-    renderSampleGalleryIncremental(state.project.slug, st.samples || []);
+    renderSampleGalleryIncremental(state.project.slug, st.samples || [], st.recommended_best_epoch);
     updateTrainingLogOutput(st.logs && st.logs.length ? st.logs.join("\n") : "No training output yet.");
 
     if (keepPolling && running) {
@@ -2451,7 +2451,7 @@ function wireEvents() {
    INCREMENTAL SAMPLES (NO FLASH) & SMART TRAINING LOG DRAWER
    ======================================================================== */
 
-function renderSampleGalleryIncremental(slug, samples) {
+function renderSampleGalleryIncremental(slug, samples, recommendedBestEpoch) {
   const samplesEl = $("samplesGrid");
   if (!samplesEl) return;
 
@@ -2510,6 +2510,28 @@ function renderSampleGalleryIncremental(slug, samples) {
     label.textContent = s.filename;
 
     card.appendChild(img);
+    const epMatch = String(s.filename || "").match(/(?:^|[_-])e(\d+)(?:[_.-]|$)/i) || String(s.filename || "").match(/epoch[_-]?(\d+)/i);
+    const epNum = epMatch ? Number(epMatch[1]) : null;
+    if (recommendedBestEpoch != null && epNum !== null && Number(recommendedBestEpoch) === epNum) {
+      const bestPill = document.createElement("span");
+      bestPill.className = "sample-best-badge";
+      bestPill.textContent = "★ Best match";
+      card.appendChild(bestPill);
+    }
+    if (window.PlinthPrefs && typeof window.PlinthPrefs.createRatePair === "function") {
+      const sampleRef = "/api/projects/" + encodeURIComponent(slug) + "/samples/" + encodeURIComponent(s.filename);
+      card.appendChild(window.PlinthPrefs.createRatePair({
+        imageRef: sampleRef,
+        source: "train_preview",
+        overlay: true,
+        preventDefault: true,
+        params: {
+          prompt: (state.project && Array.isArray(state.project.sample_prompts) && state.project.sample_prompts[0]) || "",
+          checkpoint: (state.project && state.project.base_model_path) || "",
+          epoch: epNum,
+        },
+      }));
+    }
     card.appendChild(label);
     samplesEl.appendChild(card);
   });
@@ -3252,6 +3274,7 @@ async function runForgeGenerate(customPayload = null, labelPrefix = "") {
     payload.face_steps = $("genFaceSteps") ? Number($("genFaceSteps").value || 16) : 16;
     payload.face_padding = $("genFacePadding") ? Number($("genFacePadding").value || 48) : 48;
     payload.face_max_faces = $("genFaceMaxFaces") ? Number($("genFaceMaxFaces").value || 3) : 3;
+    payload.improve_while_generating = Boolean($("genImproveWhileGenerating") && $("genImproveWhileGenerating").checked);
   }
   const previewWrapInit = $("genLivePreviewWrap");
   if (previewWrapInit) previewWrapInit.classList.add("hidden");
@@ -3480,6 +3503,19 @@ function renderGenGallery() {
     actions.appendChild(upBtn);
     actions.appendChild(seedBtn);
     actions.appendChild(dlLink);
+    if (window.PlinthPrefs && typeof window.PlinthPrefs.createRatePair === "function") {
+      const ref = (item.dataUrl && !item.dataUrl.startsWith("data:")) ? item.dataUrl : (item.filename || item.id);
+      actions.appendChild(window.PlinthPrefs.createRatePair({
+        imageRef: ref,
+        source: "generate",
+        params: {
+          ...(item.params || {}),
+          seed: item.seed,
+          checkpoint: (item.params && item.params.checkpoint) || ($("genModelSelect") ? $("genModelSelect").value : ""),
+        },
+        imageB64: (item.dataUrl && item.dataUrl.startsWith("data:")) ? item.dataUrl : undefined,
+      }));
+    }
 
     body.appendChild(meta);
     body.appendChild(actions);
@@ -4045,6 +4081,14 @@ async function sendPngInfoToGenerate() {
       applied.push("Face Detailer");
     }
     if (typeof window.updateGenerateAccordionSummaries === "function") window.updateGenerateAccordionSummaries();
+  }
+
+  // Live Preference Steering — restore toggle if recorded in PNG metadata
+  const tasteCheck = $("genImproveWhileGenerating");
+  if (tasteCheck && p.improve_while_generating !== undefined) {
+    tasteCheck.checked = Boolean(p.improve_while_generating);
+    tasteCheck.dispatchEvent(new Event("change"));
+    if (tasteCheck.checked) applied.push("Live Steering");
   }
 
   setWorkspaceMode("generate");
@@ -4698,6 +4742,22 @@ function renderLightbox() {
   const hasRealParams = Boolean(item.params && Object.keys(item.params).length);
   $("lightboxHiresBtn").classList.toggle("hidden", !hasRealParams);
   if ($("lightboxPngInfoBtn")) $("lightboxPngInfoBtn").classList.toggle("hidden", item.source === "training");
+  if (window.PlinthPrefs && typeof window.PlinthPrefs.updateLightboxRatePair === "function") {
+    const src = item.source || (item.galleryItem ? "generate" : "gallery");
+    const ref = (item.dataUrl && !item.dataUrl.startsWith("data:"))
+      ? item.dataUrl.split("?")[0]
+      : (item.filename || (item.galleryItem && item.galleryItem.id) || "");
+    window.PlinthPrefs.updateLightboxRatePair(
+      (src === "png_info" || src === "compare" || !ref)
+        ? null
+        : {
+            imageRef: ref,
+            source: src === "training" ? "train_preview" : src,
+            params: { ...(item.params || {}), seed: item.seed },
+            imageB64: (item.dataUrl && item.dataUrl.startsWith("data:")) ? item.dataUrl : undefined,
+          }
+    );
+  }
 }
 
 async function sendLightboxToPngInfo() {

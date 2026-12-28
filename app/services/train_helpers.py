@@ -730,3 +730,320 @@ def build_lora_safetensors_metadata(
         "plinth_face_loss_weight": str(float(face_loss_weight)),
     }
     return {str(k): str(v) for k, v in raw_meta.items()}
+
+
+# ---------------------------------------------------------------------------
+# Hybrid Preference Training (Diffusion-DPO + SFT Anchor, Zero-VRAM Ref,
+# Pure-Python Kohya .safetensors Loader, Manifest-Keyed Latent Cache, Replay)
+# ---------------------------------------------------------------------------
+
+def compute_latent_cache_key(
+    *,
+    dataset_sha: str,
+    vae_fp: str,
+    target_w: int,
+    target_h: int,
+    enable_bucket: bool,
+    bucket_no_upscale: bool,
+    max_bucket_area: int,
+    enable_face_loss_mask: bool,
+    face_loss_weight: float,
+    pref_manifest_hash: str = "",
+) -> str:
+    """Compute the latents_v3 cache key, including preference manifest hash when present."""
+    import hashlib
+
+    raw = (
+        f"latents_v3|{dataset_sha}|{vae_fp}|{target_w}x{target_h}"
+        f"|b={int(enable_bucket)}|bnu={int(bucket_no_upscale)}|mba={max_bucket_area}"
+        f"|flm={int(enable_face_loss_mask)}|flw={face_loss_weight:.2f}"
+    )
+    if pref_manifest_hash:
+        raw += f"|pm={pref_manifest_hash}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def compute_diffusion_dpo_loss(
+    e_policy_w: Any,
+    e_ref_w: Any,
+    e_policy_l: Any,
+    e_ref_l: Any,
+    *,
+    beta: float = 25.0,
+    sft_anchor_weight: float = 0.5,
+    diff_clamp: float = 2.0,
+) -> tuple[Any, Any, Any, Any]:
+    """Compute Diffusion-DPO + SFT Anchor loss.
+
+    delta_w = E_policy(x_w) - E_ref(x_w)
+    delta_l = E_policy(x_l) - E_ref(x_l)
+    diff = clamp(delta_w - delta_l, -diff_clamp, diff_clamp)
+    L_dpo = -F.logsigmoid(-beta * diff)
+    L_total = L_dpo + sft_anchor_weight * E_policy(x_w)
+    """
+    import torch
+    import torch.nn.functional as F
+
+    delta_w = e_policy_w.float() - e_ref_w.float().detach()
+    delta_l = e_policy_l.float() - e_ref_l.float().detach()
+    diff = torch.clamp(delta_w - delta_l, -float(diff_clamp), float(diff_clamp))
+    l_dpo = -F.logsigmoid(-float(beta) * diff)
+    l_total = l_dpo + float(sft_anchor_weight) * e_policy_w.float()
+    return l_total, l_dpo, delta_w, delta_l
+
+
+class ZeroVramDpoReference:
+    """Context manager for zero-VRAM Diffusion-DPO reference forward passes.
+
+    - Mode (a) New LoRA (snapshot=None): sets scale=0.0 on all lora_modules, then restores.
+    - Mode (b) Continue LoRA (snapshot={kohya_name: (down_bf16, up_bf16)}): temporarily swaps
+      lora_down/lora_up weights to the frozen starting snapshot, then restores live weights.
+    """
+
+    def __init__(
+        self,
+        lora_modules: Sequence[Any],
+        snapshot: Optional[dict[str, tuple[Any, Any]]] = None,
+    ) -> None:
+        self.lora_modules = list(lora_modules)
+        self.snapshot = snapshot
+        self._saved_scales: list[float] = []
+        self._saved_weights: list[tuple[Any, Any, Any]] = []
+
+    def __enter__(self) -> "ZeroVramDpoReference":
+        import torch
+
+        if self.snapshot is None:
+            self._saved_scales = [float(m.scale) for m in self.lora_modules]
+            for m in self.lora_modules:
+                m.scale = 0.0
+        else:
+            self._saved_weights = []
+            with torch.no_grad():
+                for m in self.lora_modules:
+                    kname = getattr(m, "kohya_name", "")
+                    if kname in self.snapshot:
+                        snap_down, snap_up = self.snapshot[kname]
+                        orig_down = m.lora_down.weight.data.clone()
+                        orig_up = m.lora_up.weight.data.clone()
+                        self._saved_weights.append((m, orig_down, orig_up))
+                        m.lora_down.weight.data.copy_(
+                            snap_down.to(device=m.lora_down.weight.device, dtype=m.lora_down.weight.dtype)
+                        )
+                        m.lora_up.weight.data.copy_(
+                            snap_up.to(device=m.lora_up.weight.device, dtype=m.lora_up.weight.dtype)
+                        )
+                    else:
+                        self._saved_weights.append((m, None, float(m.scale)))
+                        m.scale = 0.0
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        import torch
+
+        if self.snapshot is None:
+            for m, sc in zip(self.lora_modules, self._saved_scales):
+                m.scale = sc
+        else:
+            with torch.no_grad():
+                for m, orig_down, orig_up in self._saved_weights:
+                    if orig_down is None:
+                        m.scale = float(orig_up)
+                    else:
+                        m.lora_down.weight.data.copy_(orig_down)
+                        m.lora_up.weight.data.copy_(orig_up)
+        self._saved_scales = []
+        self._saved_weights = []
+
+
+def load_kohya_lora_safetensors(path: Path) -> tuple[dict[str, Any], dict[str, str]]:
+    """Load tensors and metadata from a .safetensors file with zero hard dependency on safetensors pkg."""
+    import struct
+    import torch
+
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"LoRA safetensors not found: {p}")
+
+    dtype_map = {
+        "F32": torch.float32,
+        "F16": torch.float16,
+        "BF16": torch.bfloat16,
+        "F64": torch.float64,
+        "I64": torch.int64,
+        "I32": torch.int32,
+        "I16": torch.int16,
+        "I8": torch.int8,
+        "U8": torch.uint8,
+        "BOOL": torch.bool,
+    }
+
+    with p.open("rb") as f:
+        hdr_len_bytes = f.read(8)
+        if len(hdr_len_bytes) < 8:
+            raise ValueError(f"Invalid safetensors file (too short): {p}")
+        hdr_len = struct.unpack("<Q", hdr_len_bytes)[0]
+        header = json.loads(f.read(hdr_len).decode("utf-8"))
+        data_offset = 8 + hdr_len
+        metadata = dict(header.get("__metadata__") or {})
+        tensors: dict[str, Any] = {}
+        for k, meta in header.items():
+            if k == "__metadata__" or not isinstance(meta, dict):
+                continue
+            dt = dtype_map.get(str(meta.get("dtype", "")))
+            if dt is None:
+                continue
+            start, end = meta["data_offsets"]
+            shape = tuple(int(d) for d in meta["shape"])
+            f.seek(data_offset + int(start))
+            buf = bytearray(f.read(int(end) - int(start)))
+            if len(buf) == 0:
+                t = torch.empty(shape, dtype=dt)
+            else:
+                t = torch.frombuffer(buf, dtype=dt).clone().reshape(shape)
+            tensors[k] = t
+    return tensors, metadata
+
+
+def save_kohya_lora_safetensors(
+    path: Path,
+    tensors: dict[str, Any],
+    metadata: Optional[dict[str, str]] = None,
+) -> None:
+    """Save tensors + metadata to .safetensors atomically (works with or without safetensors pkg)."""
+    import struct
+    import uuid
+    import torch
+
+    rev_dtype = {
+        torch.float32: "F32",
+        torch.float16: "F16",
+        torch.bfloat16: "BF16",
+        torch.float64: "F64",
+        torch.int64: "I64",
+        torch.int32: "I32",
+        torch.int16: "I16",
+        torch.int8: "I8",
+        torch.uint8: "U8",
+        torch.bool: "BOOL",
+    }
+
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    header: dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+
+    chunks: list[bytes] = []
+    offset = 0
+    for k in sorted(tensors.keys()):
+        t = tensors[k].detach().cpu().contiguous()
+        dt_str = rev_dtype.get(t.dtype)
+        if dt_str is None:
+            t = t.to(torch.float32).contiguous()
+            dt_str = "F32"
+        # raw bytes via uint8 view
+        raw = bytes(t.reshape(-1).view(torch.uint8).tolist()) if t.numel() > 0 else b""
+        nbytes = len(raw)
+        header[k] = {
+            "dtype": dt_str,
+            "shape": list(t.shape),
+            "data_offsets": [offset, offset + nbytes],
+        }
+        chunks.append(raw)
+        offset += nbytes
+
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    tmp = p.with_suffix(f".safetensors.tmp.{uuid.uuid4().hex[:8]}")
+    with tmp.open("wb") as f:
+        f.write(struct.pack("<Q", len(hdr_bytes)))
+        f.write(hdr_bytes)
+        for ch in chunks:
+            f.write(ch)
+    os.replace(tmp, p)
+
+
+def infer_lora_dim_alpha_from_state(state: dict[str, Any]) -> tuple[Optional[int], Optional[int]]:
+    """Infer (network_dim, network_alpha) from a Kohya LoRA state dict."""
+    dim: Optional[int] = None
+    alpha: Optional[int] = None
+    for k, t in state.items():
+        if k.endswith(".lora_down.weight") and hasattr(t, "shape") and len(t.shape) >= 2:
+            dim = int(t.shape[0])
+            alpha_key = k[: -len(".lora_down.weight")] + ".alpha"
+            if alpha_key in state:
+                try:
+                    alpha = int(round(float(state[alpha_key].item())))
+                except Exception:
+                    pass
+            break
+    if dim is not None and alpha is None:
+        alpha = dim
+    return dim, alpha
+
+
+def load_starting_lora_into_modules(
+    lora_modules: Sequence[Any],
+    state: dict[str, Any],
+) -> tuple[int, dict[str, tuple[Any, Any]]]:
+    """Load Kohya-key LoRA weights into lora_modules (fp32) and return a frozen bf16 DPO ref snapshot."""
+    import torch
+
+    loaded = 0
+    snapshot: dict[str, tuple[Any, Any]] = {}
+    with torch.no_grad():
+        for m in lora_modules:
+            kname = getattr(m, "kohya_name", "")
+            ekey = getattr(m, "export_key", "") or kname
+            matched_prefix = ""
+            for cand in (ekey, kname):
+                if cand and f"{cand}.lora_down.weight" in state and f"{cand}.lora_up.weight" in state:
+                    matched_prefix = cand
+                    break
+            if not matched_prefix:
+                continue
+            dk = f"{matched_prefix}.lora_down.weight"
+            uk = f"{matched_prefix}.lora_up.weight"
+            ak = f"{matched_prefix}.alpha"
+            dw = state[dk]
+            uw = state[uk]
+            if tuple(dw.shape) != tuple(m.lora_down.weight.shape) or tuple(uw.shape) != tuple(m.lora_up.weight.shape):
+                continue
+            m.lora_down.weight.data.copy_(dw.to(device=m.lora_down.weight.device, dtype=torch.float32))
+            m.lora_up.weight.data.copy_(uw.to(device=m.lora_up.weight.device, dtype=torch.float32))
+            if ak in state:
+                try:
+                    a_val = float(state[ak].item())
+                    m.alpha = a_val
+                    m.scale = a_val / float(m.rank)
+                except Exception:
+                    pass
+            snapshot[kname] = (
+                m.lora_down.weight.data.detach().to(dtype=torch.bfloat16).clone(),
+                m.lora_up.weight.data.detach().to(dtype=torch.bfloat16).clone(),
+            )
+            loaded += 1
+    return loaded, snapshot
+
+
+def mix_replay_schedule(
+    pref_items: Sequence[Any],
+    replay_items: Sequence[Any],
+    *,
+    replay_ratio: float = 0.35,
+    seed: int = 42,
+) -> list[Any]:
+    """Mix ~replay_ratio fraction of original-project replay items into a preference epoch schedule."""
+    import random
+
+    pref = list(pref_items)
+    rep = list(replay_items)
+    r = max(0.0, min(0.8, float(replay_ratio)))
+    if not pref or not rep or r <= 0.0:
+        return pref
+    n_replay = max(1, int(round(len(pref) * r / max(1e-6, 1.0 - r))))
+    rng = random.Random(int(seed))
+    chosen_replay = [rep[rng.randrange(len(rep))] for _ in range(n_replay)]
+    combined = pref + chosen_replay
+    rng.shuffle(combined)
+    return combined
