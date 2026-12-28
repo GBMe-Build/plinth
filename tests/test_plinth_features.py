@@ -48,17 +48,9 @@ def test_runpod_shell_scripts_syntax_and_flags() -> None:
     install_sh = REPO_ROOT / "runpod" / "install_forge_neo.sh"
     start_sh = REPO_ROOT / "runpod" / "start.sh"
 
-    for script in (install_sh, start_sh):
-        proc = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
-        assert proc.returncode == 0, f"bash -n failed on {script.name}: {proc.stderr}"
-
-    install_text = install_sh.read_text(encoding="utf-8")
-    assert "uv venv --seed --python 3.13" in install_text
-    assert "-m pip --version" in install_text
-    assert "https://download.pytorch.org/whl/cu128" in install_text
-    assert "--api" in install_text
-    assert "sd-civitai-browser-neo" in install_text
-    assert "NeoMerger" in install_text
+    assert not install_sh.exists(), "Unused runpod/install_forge_neo.sh should be removed"
+    proc = subprocess.run(["bash", "-n", str(start_sh)], capture_output=True, text=True)
+    assert proc.returncode == 0, f"bash -n failed on {start_sh.name}: {proc.stderr}"
 
     start_text = start_sh.read_text(encoding="utf-8")
     assert "install_forge_neo.sh" not in start_text

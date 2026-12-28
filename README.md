@@ -1,39 +1,96 @@
 # Plinth
 
-A modern, gallery-first **Generate · LoRA Trainer · Merge · Models · PNG Info** studio built for RunPod GPU pods — powered **100% natively by Plinth Native** (no Forge Neo required) alongside an end-to-end **SDXL & Pony LoRA dataset builder and Kohya_ss trainer**.
+**Plinth** is an all-in-one native **SDXL studio** for image generation, LoRA training, strict-fidelity upscaling, model management, and checkpoint/LoRA merging — built on PyTorch, Diffusers, and FastAPI with a zero-build web UI.
 
-## Features
-
-- **Unified Top-Bar Workspace (`Generate` | `LoRA Trainer` | `Merge` | `Models` | `PNG Info`):** Switch cleanly between native image generation, LoRA dataset/training workflows, checkpoint/LoRA merging, CivitAI/local model management, and PNG metadata inspection — all on a single port (`8080`).
-- **Plinth Native Generation Engine:** Runs in Kohya's Python subprocess with isolated `compel` & `spandrel` extras (`/workspace/plinth/native_extras`), supporting SDXL / Pony / SD 1.5 single-file checkpoints, external **VAE** & **CLIP-L / CLIP-G** overrides, prompt weighting (`Ctrl/Cmd+↑/↓`), CLIP Skip, instant LoRA hot-swapping, live denoising previews, instant mid-step **Stop**, native 2-pass **Hires Fix** + on-demand **Apply Hires Fix**, and built-in **Face Detailer**.
-- **LoRA Evaluation Lab & Persistent Searchable Gallery:** Run **Epoch × Weight** matrices and **Prompt Stress-Tests** with zero checkpoint reloads, and browse all past generations on disk in **Gallery History** with paginated lazy loading and one-click **Reuse Settings**.
-- **Native Merge & Models Tabs:** Merge checkpoints, bake VAEs/Text Encoders or LoRAs, **Save Current Active Model**, browse/download from CivitAI with multi-connection `aria2c` / 8-thread downloads, and manage local models with saved trigger words & recommended weights.
-- **PNG Info Inspector:** Drop any A1111/Plinth PNG to parse prompts, LoRAs, sampler, scheduler, resolution, steps, CFG, seed, and Hires Fix settings locally via Pillow, with one-click **Send to Generate**.
-- **Interactive Cropper & Local JoyCaption Beta One:** Auto-Match Orientations (`1152×832` / `832×1152`), Keep Full Resolution mode, 4-bit local JoyCaption Beta One with automatic GPU handoff (unloading Plinth Native to 0 MB VRAM before JoyCaption or Kohya training starts), and live Kohya training progress.
+Plinth supports **Standard SDXL**, **Pony**, and **Illustrious / NoobAI** checkpoints with automatic model-family detection, family-adaptive defaults, and automatic GPU VRAM adaptation.
 
 ---
 
-## RunPod Template Setup (Fresh 100 GB Pod, No Network Volume)
+## Key Features
 
-Create a new RunPod Pod Template with these exact settings:
+### 1. Generate Studio (Plinth Native)
+- **Single-file SDXL generation** (Standard SDXL, Pony, Illustrious/NoobAI, plus SD 1.5 compatibility) with automatic model-family detection and `CLIP Skip: Auto` (`1` on Standard SDXL, `2` on Pony/Illustrious).
+- **Hires Fix** with configurable scale, steps, denoising strength, CFG, and upscaler (`None`, Latent, Lanczos, or installed ESRGAN/DAT2/RealPLKSR/HAT upscalers).
+- **Face Detailer** (YOLOv8 face detection + per-face crop inpainting pass) for crisp portraits at any distance.
+- **LoRA & Module Overrides** — stack local LoRAs and freshly trained project epochs with trigger-word chips, plus external VAE / CLIP-L / CLIP-G overrides.
+- **Live Preference Steering (Taste & Ratings)** — thumbs-up / thumbs-down ratings across Generate, Gallery, Lightbox, and Epoch Previews feed non-destructive pooled-embedding steering on the base pass, with portable `.zip` Export / Import-Merge.
+- **Epoch × Weight Grid**, **Prompt Stress-Test**, **PNG Info** recipe extraction, and a searchable **Persistent Gallery**.
 
-| Field | Value |
-| --- | --- |
-| **Container Image** | `ghcr.io/ashleykleynhans/kohya:cu128-py311-28.1.0` |
-| **Container Disk** | `50 GB` (or `100 GB` if not using a pod volume) |
-| **Volume Disk** | `100 GB` mounted at `/workspace` |
-| **Expose HTTP Ports** | `8080` |
-| **Docker Command** | `bash -c "git clone --depth 1 https://github.com/GBMe-Build/plinth.git /workspace/sdxl-lora-studio 2>/dev/null || git -C /workspace/sdxl-lora-studio pull --ff-only; bash /workspace/sdxl-lora-studio/runpod/start.sh"` |
+### 2. Native LoRA Trainer
+- **4-step guided workflow:** Project Setup → Interactive Cropper & Dataset Snapshots → JoyCaption Beta One Family-Adaptive Tagging → Live Training & Epoch Previews.
+- **Goal-tuned presets:**
+  - **Person / Character** — identity-preserving tag stripping, SNR-scheduled pseudo-Huber loss, face-weighted loss mask, EMA, and tag shuffling.
+  - **Detail / Feature** — LoCon (`dim 32 / alpha 16`, `conv 16 / 8`), SNR pseudo-Huber loss, IP noise regularization, and tag shuffling.
+  - **Style / Lighting** — SNR pseudo-Huber loss, IP noise regularization, tag shuffling, and family-aware TE LR/freeze scheduling.
+  - **Pose / Concept** — posture/angle tag stripping with uniform block learning.
+- **Hybrid Diffusion-DPO + SFT Training from Ratings** — create a new preference LoRA or continue an existing `.safetensors` LoRA directly from your thumbs-up / thumbs-down ratings with zero-VRAM reference passes and optional dataset replay mixing.
+- **Manifest-keyed latent & text-encoder caching** for instant repeat-run starts, plus automatic VRAM tiering (12 GB → 48 GB+ GPUs).
 
-Once the pod boots, open **HTTP Service Port `8080`** for **Plinth** (ready in ~15–30 seconds — no Forge Neo install or port 7860 wait).
+### 3. Strict-Fidelity Upscale
+- Dedicated tile-based upscaling using Spandrel (`DAT2`, `RealPLKSR`, `HAT`, `SwinIR`, `ESRGAN`) with optional subtle diffusion refinement and before/after comparison slider.
+
+### 4. Models Browser & Library
+- **Installed Models** — header-only `.safetensors` inspection (architecture, subfamily, dtype, embedded trigger words), preview thumbnails, sidecar metadata, and chunked browser uploads with automatic category routing.
+- **Browse CivitAI** — search, filter, inspect versions/trigger words, and download directly to your library (with graceful HTTP 451 regional-notice handling).
+- **Browse Hugging Face** — search SDXL/Pony/Illustrious checkpoints, LoRAs, VAEs, and upscalers with single-click downloads and optional HF token support.
+
+### 5. Checkpoint & LoRA Merge
+- Full **SuperMerger-parity** merging: Weighted Sum, Add Difference, Cosine / SLERP, Per-Block Weights (SDXL 20-block sliders + presets), LoRA baking into checkpoints, LoRA-to-LoRA merge, and safetensors metadata inspection/cleaning.
 
 ---
 
-## Local Development & Testing
+## Requirements
+
+- **OS:** Linux (Ubuntu 22.04+ recommended)
+- **GPU:** NVIDIA CUDA GPU (12 GB+ VRAM recommended; 24–48 GB ideal for fast SDXL LoRA training)
+- **Python:** 3.10+
+- **Disk:** 30 GB+ free space for checkpoints, LoRAs, and training caches
+
+---
+
+## Quick Start (Local CUDA / Linux)
 
 ```bash
-uv venv .venv
-uv pip install --python .venv/bin/python -r requirements.txt
-.venv/bin/pytest -v
-.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8080
+git clone https://github.com/GBMe-Build/plinth.git
+cd plinth
+
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install -r requirements.txt
+
+# Optional: set workspace storage root (defaults to /workspace if writable, else ./workspace)
+export PLINTH_WORKSPACE_DIR="$(pwd)/workspace"
+
+uvicorn app.main:app --host 0.0.0.0 --port 7865
 ```
+
+Open **`http://localhost:7865`** in your browser.
+
+---
+
+## Quick Start (RunPod)
+
+1. Deploy a CUDA PyTorch pod with port **`7865`** exposed and a persistent volume mounted at `/workspace`.
+2. In the pod terminal, run:
+
+```bash
+git clone https://github.com/GBMe-Build/plinth.git /workspace/sdxl-lora-studio
+bash /workspace/sdxl-lora-studio/runpod/start.sh
+```
+
+`runpod/start.sh` sets up the Python environment, installs dependencies, and launches Plinth on port `7865`.
+
+---
+
+## Running Tests
+
+```bash
+.venv/bin/pytest -q
+```
+
+---
+
+## License
+
+MIT
