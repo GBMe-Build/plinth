@@ -1639,7 +1639,7 @@ function renderSamplePromptCards(entries) {
   if (!box) return;
   state.samplePromptEntries = entries.map((e) => Object.assign({}, e));
   if (!entries.length) {
-    box.innerHTML = '<div class="sample-prompt-empty">No preview prompts — training will run without per-epoch preview images. Use “+ Add Sample Prompt” or “Reset Suggested” to add some.</div>';
+    box.innerHTML = '<div class="sample-prompt-empty">No preview prompts — training will run without per-epoch preview images. Use “+ Add Prompt” or “Reset Suggested” to add some.</div>';
   } else {
     box.innerHTML = entries.map((e, i) => sampleCardHtml(e, i)).join("");
   }

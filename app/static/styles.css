@@ -1268,12 +1268,29 @@ body.lightbox-open { overflow: hidden; }
 }
 .sample-neg[open] > summary .sample-neg-preview { display: none; }
 .sample-neg textarea { margin-top: 6px; min-height: 44px; }
+.sample-prompt-card {
+  container-type: inline-size;
+  min-width: 0;
+}
 .sample-prompt-options {
   display: grid;
-  grid-template-columns: minmax(190px, 1.6fr) repeat(3, minmax(80px, 1fr));
+  grid-template-columns: minmax(0, 1.6fr) repeat(3, minmax(0, 1fr));
   gap: 10px;
-  align-items: end;
+  align-items: start;
 }
+.sample-prompt-options > .field { min-width: 0; }
+.sample-prompt-options select,
+.sample-prompt-options input {
+  min-width: 0;
+  height: 34px;
+  box-sizing: border-box;
+}
+.sample-custom-res input { min-width: 0; }
+@container (max-width: 470px) {
+  .sample-prompt-options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .sample-prompt-options > .field:first-child { grid-column: 1 / -1; }
+}
+.sample-prompt-empty { grid-column: 1 / -1; }
 .sample-prompt-options .field > span { font-size: 12px; color: var(--muted); }
 .sample-custom-res { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
 .sample-custom-res.hidden { display: none; }
@@ -2874,7 +2891,7 @@ body.lightbox-open { overflow: hidden; }
 }
 .sample-prompt-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 500px), 1fr));
   gap: 10px;
 }
 
