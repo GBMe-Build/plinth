@@ -14,6 +14,8 @@ SECURITY & RELIABILITY:
 
 from __future__ import annotations
 
+import contextvars
+import functools
 import hashlib
 import json
 import os
@@ -41,6 +43,40 @@ from app.services.civitai_browser import (
 )
 from app.services.safetensors_io import inspect_safetensors
 from app.state import session_secrets
+from app.services.download_security import (
+    extract_url_credentials,
+    is_safe_auth_url,
+    redact_secrets,
+    strip_url_credentials,
+)
+
+
+def _next_download_url(current_url: str, location: str) -> str:
+    return strip_url_credentials(urljoin(current_url, location))
+
+
+# Per-download credentials extracted from user-supplied URLs; never persisted.
+_job_credentials: contextvars.ContextVar[Optional[dict[str, str]]] = contextvars.ContextVar(
+    "plinth_download_credentials", default=None
+)
+
+
+def _current_civitai_key() -> Optional[str]:
+    job_creds = _job_credentials.get() or {}
+    if job_creds.get("civitai"):
+        return job_creds["civitai"]
+    return session_secrets.get_civitai_key()
+
+def _isolate_download_credentials(fn):
+    @functools.wraps(fn)
+    def wrapper(self, job_id, *args, **kwargs):
+        token = _job_credentials.set(None)
+        try:
+            return fn(self, job_id, *args, **kwargs)
+        finally:
+            _job_credentials.reset(token)
+    return wrapper
+
 
 VALID_CATEGORIES = ("checkpoints", "loras", "vae", "text_encoder", "embeddings", "upscalers")
 CATEGORY_LABELS = {
@@ -281,8 +317,7 @@ def _looks_like_html_or_json(chunk: bytes) -> bool:
 
 
 def _is_civitai_auth_host(url: str) -> bool:
-    host = (urlparse(url).hostname or "").lower()
-    return host in CIVITAI_ALLOWED_AUTH_HOSTS
+    return is_safe_auth_url(url, CIVITAI_ALLOWED_AUTH_HOSTS)
 
 
 HUGGINGFACE_HOSTS = {"huggingface.co", "www.huggingface.co", "hf.co"}
@@ -291,8 +326,7 @@ _HF_REV_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
 
 
 def _is_huggingface_host(url: str) -> bool:
-    parsed = urlparse(url)
-    return parsed.scheme.lower() == "https" and (parsed.hostname or "").lower() in HUGGINGFACE_HOSTS
+    return is_safe_auth_url(url, HUGGINGFACE_HOSTS)
 
 
 def normalize_huggingface_download(
@@ -562,10 +596,11 @@ def build_aria2_command(
     part_name: str,
     api_key: Optional[str] = None,
 ) -> list[str]:
-    """Build the 8-connection aria2c command.
+    """Build the 16-connection aria2c command.
 
-    The CivitAI Authorization header is added ONLY when the resolved final URL is on an
-    official CivitAI host. Cross-host presigned CDN URLs (R2/S3/Cloudflare) never get it.
+    aria2c forwards custom headers when it follows redirects, and command-line arguments
+    are visible to other local processes. Never pass credentials to aria2c; authenticated
+    downloads that remain on CivitAI use the built-in downloader instead.
     """
     cmd = [
         aria2_bin,
@@ -585,10 +620,9 @@ def build_aria2_command(
         f"--dir={dest_dir}",
         f"--out={part_name}",
     ]
-    if api_key and _is_civitai_auth_host(final_url):
-        cmd.append(f"--header=Authorization: Bearer {api_key}")
+    # api_key is retained for call compatibility and is intentionally never passed on.
     cmd.append("--")
-    cmd.append(final_url)
+    cmd.append(strip_url_credentials(final_url))
     return cmd
 
 
@@ -702,6 +736,7 @@ class ModelManager:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._hf_tokens: dict[str, str] = {}
+        self._url_credentials: dict[str, dict[str, str]] = {}
         self._inspect_cache: dict[tuple[str, float, int], dict[str, Any]] = {}
         self._disk_headroom_bytes = disk_headroom_bytes
         self._http_client_factory = http_client_factory
@@ -717,6 +752,7 @@ class ModelManager:
         with self._lock:
             if self._loaded_state_path == sf:
                 return
+            migrated = False
             self._loaded_state_path = sf
             self._jobs = {}
             self._cancel_events = {}
@@ -731,9 +767,52 @@ class ModelManager:
                             if item.get("status") in ("queued", "downloading", "verifying"):
                                 item["status"] = "cancelled"
                                 item["error"] = "Interrupted by server restart — click Resume to continue."
-                            self._jobs[item["job_id"]] = item
+                            self._remember_url_credentials(item)
+                            clean = self._sanitize_job(item)
+                            if clean != item:
+                                migrated = True
+                            self._jobs[item["job_id"]] = clean
                 except Exception:
                     pass
+            if migrated:
+                self._persist_state_locked()
+
+    def _remember_url_credentials(self, job: dict[str, Any]) -> None:
+        url = str(job.get("download_url") or "").strip()
+        values = extract_url_credentials(url)
+        if not values:
+            return
+        creds = self._url_credentials.setdefault(job["job_id"], {})
+        creds["raw_" + str(len(creds))] = values[0]
+        for i, extra in enumerate(values[1:], 1):
+            creds["raw_" + str(len(creds)) + "_" + str(i)] = extra
+        if _is_civitai_auth_host(url):
+            creds.setdefault("civitai", values[0])
+        elif _is_huggingface_host(url):
+            creds.setdefault("hf", values[0])
+
+    def _known_secrets(self, job_id: Optional[str] = None) -> list[str]:
+        values = [session_secrets.get_civitai_key(), session_secrets.get_hf_token()]
+        values.extend((_job_credentials.get() or {}).values())
+        if job_id is not None:
+            values.extend(self._url_credentials.get(job_id, {}).values())
+            values.append(self._hf_tokens.get(job_id, ""))
+        else:
+            for creds in self._url_credentials.values():
+                values.extend(creds.values())
+            values.extend(self._hf_tokens.values())
+        return [v for v in values if v]
+
+    def _sanitize_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        clean = dict(job)
+        for key in ("download_url", "civitai_url", "preview_url"):
+            if isinstance(clean.get(key), str):
+                clean[key] = strip_url_credentials(clean[key])
+        secrets = self._known_secrets(str(job.get("job_id") or ""))
+        for key in ("error", "fallback_reason"):
+            if isinstance(clean.get(key), str) and clean[key]:
+                clean[key] = redact_secrets(clean[key], secrets)
+        return clean
 
     def _persist_state_locked(self) -> None:
         try:
@@ -745,6 +824,7 @@ class ModelManager:
                 reverse=True,
             )[:50]
             tmp = sf.with_suffix(".json.tmp")
+            items = [self._sanitize_job(j) for j in items]
             tmp.write_text(json.dumps(items, indent=2), encoding="utf-8")
             tmp.replace(sf)
         except Exception:
@@ -757,6 +837,7 @@ class ModelManager:
                 return
             job.update(kwargs)
             job["updated_at"] = _now_iso()
+            job.update(self._sanitize_job(job))
             if persist:
                 self._persist_state_locked()
 
@@ -777,13 +858,17 @@ class ModelManager:
             tok = self._hf_tokens.get(job_id, "")
         if tok:
             return tok
+        with self._lock:
+            tok = self._url_credentials.get(job_id, {}).get("hf", "")
+        if tok:
+            return tok
         return (session_secrets.get_hf_token() or "").strip()
 
     def _auth_headers_for_url(self, job_id: str, url: str) -> dict[str, str]:
         """Build request headers, attaching host-scoped auth tokens only to their own hosts."""
         headers: dict[str, str] = {"User-Agent": USER_AGENT}
         if _is_civitai_auth_host(url):
-            api_key = session_secrets.get_civitai_key()
+            api_key = _current_civitai_key()
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
         elif _is_huggingface_host(url):
@@ -893,6 +978,9 @@ class ModelManager:
             "created_at": now,
             "updated_at": now,
         }
+
+        self._remember_url_credentials(job)
+        job = self._sanitize_job(job)
 
         cancel_ev = threading.Event()
         with self._lock:
@@ -1011,6 +1099,7 @@ class ModelManager:
             self._jobs.pop(job_id, None)
             self._cancel_events.pop(job_id, None)
             self._hf_tokens.pop(job_id, None)
+            self._url_credentials.pop(job_id, None)
             self._persist_state_locked()
             return True
 
@@ -1031,6 +1120,7 @@ class ModelManager:
                     urls.append(u)
         return urls
 
+    @_isolate_download_credentials
     def _run_download_job(self, job_id: str) -> None:
         job = self.get_download(job_id)
         if not job:
@@ -1050,8 +1140,11 @@ class ModelManager:
             if cancel_ev.is_set():
                 self._update_job(job_id, persist=True, status="cancelled", speed_mbps=0.0, eta_seconds=None)
                 return
+            with self._lock:
+                creds = dict(self._url_credentials.get(job_id, {}))
+            context_token = _job_credentials.set(creds)
             try:
-                self._download_from_url(job_id, url, cancel_ev)
+                self._download_from_url(job_id, strip_url_credentials(url), cancel_ev)
                 return
             except InterruptedError:
                 self._update_job(job_id, persist=True, status="cancelled", speed_mbps=0.0, eta_seconds=None)
@@ -1124,8 +1217,8 @@ class ModelManager:
                 cleanup_download_sidecars(part_path)
 
         existing_bytes = part_path.stat().st_size if part_path.exists() else 0
-        api_key = session_secrets.get_civitai_key()
-        current_url = start_url
+        api_key = _current_civitai_key()
+        current_url = strip_url_credentials(start_url)
         force_single = False
 
         with self._make_client() as client:
@@ -1146,7 +1239,7 @@ class ModelManager:
                             raise _FatalDownloadError("Redirect response missing Location header.")
                         if hop == MAX_REDIRECTS:
                             raise _FatalDownloadError("Too many redirects while downloading.")
-                        current_url = urljoin(current_url, location)
+                        current_url = _next_download_url(current_url, location)
                         continue
 
                     if resp.status_code in (401, 403):
@@ -1317,7 +1410,7 @@ class ModelManager:
         """Fetch the first bytes of the resolved URL and reject HTML/JSON login walls."""
         if cancel_ev.is_set():
             raise InterruptedError("Cancelled")
-        api_key = session_secrets.get_civitai_key()
+        api_key = _current_civitai_key()
         headers = {"User-Agent": USER_AGENT, "Range": "bytes=0-63"}
         if api_key and _is_civitai_auth_host(final_url):
             headers["Authorization"] = f"Bearer {api_key}"
@@ -1423,8 +1516,8 @@ class ModelManager:
         Returns final_url, filename, part_path, total_bytes, accept_ranges.
         Never opens a full download stream.
         """
-        api_key = session_secrets.get_civitai_key()
-        current_url = start_url
+        api_key = _current_civitai_key()
+        current_url = strip_url_credentials(start_url)
         with self._make_client() as client:
             for hop in range(MAX_REDIRECTS + 1):
                 if cancel_ev.is_set():
@@ -1438,7 +1531,7 @@ class ModelManager:
                             raise _FatalDownloadError("Redirect response missing Location header.")
                         if hop == MAX_REDIRECTS:
                             raise _FatalDownloadError("Too many redirects while downloading.")
-                        current_url = urljoin(current_url, location)
+                        current_url = _next_download_url(current_url, location)
                         continue
                     if resp.status_code in (401, 403):
                         job_snap = self.get_download(job_id) or {}
@@ -1543,8 +1636,10 @@ class ModelManager:
     ) -> None:
         import subprocess
 
-        api_key = session_secrets.get_civitai_key()
-        cmd = build_aria2_command(aria2_bin, final_url, dest_dir, part_path.name, api_key)
+        api_key = _current_civitai_key()
+        if api_key and _is_civitai_auth_host(final_url):
+            raise RuntimeError("Authenticated CivitAI downloads use the built-in downloader.")
+        cmd = build_aria2_command(aria2_bin, final_url, dest_dir, part_path.name)
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -1564,14 +1659,24 @@ class ModelManager:
                 buf += chunk
                 parts = re.split(rb"[\r\n]", buf)
                 buf = parts.pop()
-                for line in parts + ([buf] if buf else []):
+                for line in parts:
                     text = line.decode("utf-8", "replace")
                     parsed = parse_aria2_progress(text)
                     if parsed:
                         progress["done"], progress["total"] = parsed
                     elif text.strip():
-                        tail.append(text.strip())
+                        tail.append(redact_secrets(text.strip(), self._known_secrets(job_id)))
                         del tail[:-15]
+                if buf:
+                    # Only retain complete error lines, so a split credential cannot escape redaction.
+                    parsed = parse_aria2_progress(buf.decode("utf-8", "replace"))
+                    if parsed:
+                        progress["done"], progress["total"] = parsed
+            if buf.strip():
+                text = buf.decode("utf-8", "replace")
+                if not parse_aria2_progress(text):
+                    tail.append(redact_secrets(text.strip(), self._known_secrets(job_id)))
+                    del tail[:-15]
 
         reader = threading.Thread(target=_reader, daemon=True)
         reader.start()
@@ -1622,7 +1727,7 @@ class ModelManager:
         counter: dict[str, int],
         counter_lock: threading.Lock,
     ) -> None:
-        api_key = session_secrets.get_civitai_key()
+        api_key = _current_civitai_key()
         attempts = 0
         while True:
             if stop_ev.is_set() or cancel_ev.is_set():
@@ -1645,7 +1750,7 @@ class ModelManager:
                                 location = resp.headers.get("location")
                                 if not location or hop == MAX_REDIRECTS:
                                     raise _ParallelUnsupported("Bad redirect during ranged download.")
-                                current_url = urljoin(current_url, location)
+                                current_url = _next_download_url(current_url, location)
                                 continue
                             if resp.status_code in (401, 403):
                                 raise _AuthRequiredError(
@@ -1743,6 +1848,7 @@ class ModelManager:
             with ThreadPoolExecutor(max_workers=PARALLEL_CONNECTIONS) as pool:
                 futures = [
                     pool.submit(
+                        contextvars.copy_context().run,
                         self._fetch_range_segment, final_url, fd, s, stop_ev, cancel_ev, counter, counter_lock
                     )
                     for s in pending
@@ -1870,6 +1976,7 @@ class ModelManager:
 
         with self._lock:
             self._hf_tokens.pop(job_id, None)
+            self._url_credentials.pop(job_id, None)
 
                 # Best-effort Forge refresh in background
         threading.Thread(target=_trigger_forge_refresh, args=(cat,), daemon=True).start()
@@ -1890,6 +1997,10 @@ class ModelManager:
         """Try aria2c (16x) then 8-thread Range download. Returns True if the .part is complete."""
         aria2_bin = self._aria2_available()
         fallback_reason = ""
+        protected_civitai = bool(_current_civitai_key() and _is_civitai_auth_host(final_url))
+        if aria2_bin and protected_civitai:
+            # Use the built-in downloader, which removes auth on every cross-host redirect.
+            aria2_bin = None
         if aria2_bin and resume_state is None and (prefix_bytes == 0 or aria2_resume):
             try:
                 self._update_job(job_id, download_engine="aria2c", fallback_reason="")
@@ -1902,7 +2013,8 @@ class ModelManager:
             except Exception as exc:
                 if cancel_ev.is_set():
                     raise InterruptedError("Cancelled")
-                fallback_reason = f"aria2c failed ({str(exc)[:160]}); using 8-thread fallback"
+                safe_error = redact_secrets(str(exc), self._known_secrets(job_id))
+                fallback_reason = f"aria2c failed ({safe_error[:160]}); using 8-thread fallback"
                 print(f"[Plinth Download] {fallback_reason}", flush=True)
                 # aria2 left a segmented partial that is unsafe for sequential resume
                 _unlink_quiet(part_path)
@@ -1910,7 +2022,9 @@ class ModelManager:
                 prefix_bytes = 0
                 aria2_resume = False
         else:
-            if not aria2_bin:
+            if not aria2_bin and protected_civitai:
+                fallback_reason = ""
+            elif not aria2_bin:
                 fallback_reason = "aria2c not installed on pod"
             elif resume_state is not None:
                 fallback_reason = "resuming 8-thread partial"

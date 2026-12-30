@@ -8,7 +8,7 @@ Authorization: Bearer header, and never logged or written to disk.
 from __future__ import annotations
 
 import re
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlsplit
 import threading
 import uuid
 from pathlib import Path
@@ -19,8 +19,24 @@ import httpx
 from app.config import DEFAULT_CHECKPOINT, SDXL_FP16_FIX_VAE, get_paths
 from app.services.civitai_browser import CIVITAI_ALLOWED_AUTH_HOSTS, CIVITAI_LEGAL_BLOCK_MESSAGE
 from app.state import session_secrets
+from app.services.download_security import is_safe_auth_url, redact_secrets, strip_url_credentials
 
 _MAX_REDIRECTS = 10
+
+
+def _safe_download_path(dest_dir: Path, name: str) -> Path:
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or chr(92) in name
+        or any(ord(c) < 32 or ord(c) == 127 for c in name)
+    ):
+        raise ValueError("Invalid model filename.")
+    target = dest_dir / name
+    if target.is_symlink() or target.resolve().parent != dest_dir.resolve():
+        raise ValueError("Invalid model filename.")
+    return target
 
 
 class _LegalBlockError(RuntimeError):
@@ -65,7 +81,7 @@ class DownloadManager:
 
         target_name = filename or f"civitai_model_{clean_version}.safetensors"
         dest_dir = get_paths()["checkpoints"]
-        dest_path = dest_dir / target_name
+        dest_path = _safe_download_path(dest_dir, target_name)
 
         job_id = uuid.uuid4().hex[:10]
         job = {
@@ -133,7 +149,8 @@ class DownloadManager:
                 break
             except Exception as exc:
                 # Never include headers or API key in error strings
-                last_error = f"{host}: {type(exc).__name__}: {str(exc)[:200]}"
+                detail = redact_secrets(str(exc), [api_key])
+                last_error = f"{host}: {type(exc).__name__}: {detail[:200]}"
                 continue
 
         self._update(job_id, status="error", error=last_error)
@@ -190,7 +207,8 @@ class DownloadManager:
                 default_filename=filename,
             )
         except Exception as exc:
-            self._update(job_id, status="error", error=f"{type(exc).__name__}: {str(exc)[:200]}")
+            detail = redact_secrets(str(exc), [session_secrets.get_hf_token()])
+            self._update(job_id, status="error", error=f"{type(exc).__name__}: {detail[:200]}")
 
     def _stream_download(
         self,
@@ -204,19 +222,21 @@ class DownloadManager:
         # Follow redirects manually so the CivitAI Authorization header is only ever sent
         # to official CivitAI hosts and is stripped on cross-host CDN redirects.
         with httpx.Client(follow_redirects=False, timeout=httpx.Timeout(30.0, read=120.0)) as client:
-            current_url = url
+            current_url = strip_url_credentials(url)
             base_headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
             auth_value = next((v for k, v in headers.items() if k.lower() == "authorization"), "")
             for _hop in range(_MAX_REDIRECTS + 1):
                 hop_headers = dict(base_headers)
-                if auth_value and (urlparse(current_url).hostname or "").lower() in CIVITAI_ALLOWED_AUTH_HOSTS:
+                if auth_value and is_safe_auth_url(current_url, CIVITAI_ALLOWED_AUTH_HOSTS):
                     hop_headers["Authorization"] = auth_value
                 with client.stream("GET", current_url, headers=hop_headers) as resp:
                     if resp.status_code in (301, 302, 303, 307, 308):
                         location = resp.headers.get("location")
                         if not location:
                             raise RuntimeError("Redirect response missing Location header.")
-                        current_url = urljoin(current_url, location)
+                        current_url = strip_url_credentials(urljoin(current_url, location))
+                        if urlsplit(current_url).scheme.lower() not in ("http", "https"):
+                            raise RuntimeError("Unsupported redirect URL while downloading.")
                         continue
                     self._consume_download_response(resp, job_id, dest_dir, default_filename)
                     return
@@ -247,8 +267,8 @@ class DownloadManager:
             if candidate.endswith(".safetensors"):
                 resolved_name = candidate
 
-        final_path = dest_dir / resolved_name
-        part_path = dest_dir / f".{resolved_name}.{job_id}.part"
+        final_path = _safe_download_path(dest_dir, resolved_name)
+        part_path = _safe_download_path(dest_dir, f".{resolved_name}.{job_id}.part")
         total = int(resp.headers.get("content-length") or 0)
         downloaded = 0
 

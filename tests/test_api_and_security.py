@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import io
+import json
+import logging
 import time
+import zipfile
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from app.state import project_store, session_secrets
 from tests.conftest import make_sharp_image_bytes
 
 
@@ -20,7 +25,8 @@ def _assert_secret_never_on_disk(root: Path, secret: str) -> None:
             assert secret.encode("utf-8") not in data, f"Secret leaked to disk in {path}!"
 
 
-def test_full_end_to_end_workflow_and_security(client: TestClient, temp_workspace: Path):
+def test_full_end_to_end_workflow_and_security(client: TestClient, temp_workspace: Path, caplog, capfd):
+    caplog.set_level(logging.DEBUG)
     # 1. Health & frontend HTML/CSS/JS serve 200
     assert client.get("/").status_code == 200
     assert client.get("/static/styles.css").status_code == 200
@@ -147,22 +153,48 @@ def test_full_end_to_end_workflow_and_security(client: TestClient, temp_workspac
     assert r_imp.json()["imported_count"] == 2
     assert r_imp.json()["captions_count"] == 2
 
-    # 9. Dry-run training start -> writes dataset.toml, training_config.toml, sample_prompts.txt
+    # 9. Native dry-run training start -> writes native_train_config.json and sample_prompts.txt
     r_train = client.post(
         f"/api/projects/{slug}/training/start",
         json={"dry_run": True},
     )
     assert r_train.status_code == 200
-    cfg_files = r_train.json()["config_files"]
-    assert Path(cfg_files["dataset_toml"]).exists()
-    assert Path(cfg_files["training_toml"]).exists()
+    train_data = r_train.json()
+    assert train_data["engine"] == "native"
+    assert train_data["status"]["status"] == "dry_run"
+    cfg_files = train_data["config_files"]
     assert Path(cfg_files["sample_prompts"]).exists()
-    assert "enable_bucket = true" in Path(cfg_files["dataset_toml"]).read_text(encoding="utf-8")
+    native_cfg = project_store.ensure_project_dirs(slug)["config"] / "native_train_config.json"
+    assert native_cfg.is_file()
+    native_data = json.loads(native_cfg.read_text(encoding="utf-8"))
+    assert native_data["enable_bucket"] is True
+    assert Path(native_data["subset_dir"]).is_dir()
+    assert str(native_cfg) in train_data["status"]["command"]
 
     # 10. SECURITY CHECK: Verify Civitai API key NEVER touched disk anywhere
     _assert_secret_never_on_disk(temp_workspace, SECRET_TEST_KEY)
+    with zipfile.ZipFile(io.BytesIO(r_zip.content)) as archive:
+        for name in archive.namelist():
+            assert SECRET_TEST_KEY not in name
+            assert SECRET_TEST_KEY.encode() not in archive.read(name), f"Secret leaked in exported ZIP: {name}"
+    responses = [
+        r_key, r_proj, r_up, r_crop, r_cap, r_bulk, r_proj2, r_imp, r_train,
+        client.get(f"/api/projects/{slug}"),
+        client.get(f"/api/projects/{slug}/training/status"),
+        client.get("/api/training/active"),
+        client.get("/api/session/civitai-key/status"),
+        client.get("/api/health"),
+    ]
+    for response in responses:
+        assert SECRET_TEST_KEY not in response.text
+    assert SECRET_TEST_KEY not in caplog.text
+    captured = capfd.readouterr()
+    assert SECRET_TEST_KEY not in captured.out
+    assert SECRET_TEST_KEY not in captured.err
 
     # Clear key from RAM and confirm
     r_del = client.delete("/api/session/civitai-key")
     assert r_del.status_code == 200
     assert client.get("/api/session/civitai-key/status").json()["has_key"] is False
+    assert session_secrets.get_civitai_key() is None
+    _assert_secret_never_on_disk(temp_workspace, SECRET_TEST_KEY)

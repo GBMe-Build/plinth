@@ -670,11 +670,32 @@ def test_aria2_command_builder_never_leaks_auth_cross_host(tmp_path: Path) -> No
         ".model.safetensors.part",
         api_key="secret-token",
     )
-    assert cmd[cmd.index("-x") + 1] == "8"
-    assert cmd[cmd.index("-s") + 1] == "8"
+    assert cmd[cmd.index("-x") + 1] == "16"
+    assert cmd[cmd.index("-s") + 1] == "16"
     assert "--out=.model.safetensors.part" in cmd
     assert "--continue=true" in cmd
-    assert "--header=Authorization: Bearer secret-token" in cmd
+    # aria2c forwards custom headers across redirects, so it never receives credentials.
+    assert not any("secret-token" in c or "authorization" in c.lower() or c.startswith("--header") for c in cmd)
+    assert cmd[-2:] == ["--", "https://civitai.com/api/download/models/1"]
+
+    token_cmd = build_aria2_command(
+        "/usr/bin/aria2c",
+        "https://cdn.r2.cloudflarestorage.com/model.safetensors?token=secret-token&api_key=secret-token&sig=abc",
+        tmp_path,
+        ".model.safetensors.part",
+        api_key="secret-token",
+    )
+    assert not any("secret-token" in c for c in token_cmd)
+    assert token_cmd[-1] == "https://cdn.r2.cloudflarestorage.com/model.safetensors?sig=abc"
+
+    for url in (
+        "http://civitai.com/api/download/models/1",
+        "https://civitai.com:8443/api/download/models/1",
+        "https://civitai.com.evil.example/model.safetensors",
+        "https://bucket.s3.amazonaws.com/model.safetensors?X-Amz-Signature=abc",
+    ):
+        other = build_aria2_command("/usr/bin/aria2c", url, tmp_path, ".model.safetensors.part", api_key="secret-token")
+        assert not any("secret-token" in c or "authorization" in c.lower() for c in other)
 
     cdn_cmd = build_aria2_command(
         "/usr/bin/aria2c",
