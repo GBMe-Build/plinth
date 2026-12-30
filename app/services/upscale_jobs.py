@@ -56,6 +56,10 @@ class UpscaleJobManager:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._cancel_flags: dict[str, threading.Event] = {}
 
+    def has_active_job(self) -> bool:
+        with self._lock:
+            return any(j.get("status") in ("queued", "running") for j in self._jobs.values())
+
     def _jobs_root(self) -> Path:
         d = get_paths()["root"] / "plinth" / "upscale_jobs"
         d.mkdir(parents=True, exist_ok=True)

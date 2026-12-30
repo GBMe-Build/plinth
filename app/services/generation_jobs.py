@@ -17,7 +17,7 @@ from typing import Any, Optional
 
 from app.routes_merge import record_generate_active_state
 from app.services.gallery_store import gallery_store
-from app.services.gpu_coordinator import GpuBusyError
+from app.services.gpu_coordinator import GpuBusyError, gpu_coordinator
 from app.services.native_engine import native_engine
 from app.services.native_prompt import extract_loras_and_clean_prompt
 from app.services.safetensors_io import resolve_clip_skip
@@ -211,6 +211,10 @@ class NativeGenerationJobManager:
     def _has_active_job_locked(self) -> bool:
         return any(j.get("status") in ("queued", "running") for j in self._jobs.values())
 
+    def has_active_job(self) -> bool:
+        with self._lock:
+            return self._has_active_job_locked()
+
     def start_txt2img(self, payload: dict[str, Any]) -> dict[str, Any]:
         ov = payload.get("override_settings") or {}
         ckpt = str(payload.get("checkpoint") or ov.get("sd_model_checkpoint") or "")
@@ -222,9 +226,10 @@ class NativeGenerationJobManager:
 
         job_id = uuid.uuid4().hex[:12]
         now = time.time()
+        gpu_coordinator.check_native_allowed("image generation")
         with self._lock:
             if self._has_active_job_locked():
-                raise GpuBusyError("A Plinth Native generation job is already running.")
+                raise GpuBusyError("GPU busy: a Plinth Native generation job is already running.")
             job: dict[str, Any] = {
                 "job_id": job_id,
                 "kind": "txt2img",
@@ -256,9 +261,10 @@ class NativeGenerationJobManager:
 
         job_id = uuid.uuid4().hex[:12]
         now = time.time()
+        gpu_coordinator.check_native_allowed("Hires Fix")
         with self._lock:
             if self._has_active_job_locked():
-                raise GpuBusyError("A Plinth Native generation job is already running.")
+                raise GpuBusyError("GPU busy: a Plinth Native generation job is already running.")
             job: dict[str, Any] = {
                 "job_id": job_id,
                 "kind": "hires_fix",

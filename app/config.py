@@ -72,6 +72,8 @@ def get_paths() -> dict[str, Path]:
         "datasets": root / "plinth" / "datasets",
         "train_cache": root / "plinth" / "train_cache",
         "preferences": root / "preferences",
+        "experimental": root / "experimental",
+        "aux_models": root / "models" / "aux",
     }
     for path in paths.values():
         path.mkdir(parents=True, exist_ok=True)

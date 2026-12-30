@@ -93,9 +93,13 @@ from app.routes_merge import record_generate_active_state, router as merge_route
 from app.routes_models import router as models_router
 from app.routes_native import router as native_router
 from app.routes_preferences import router as preferences_router
+from app.routes_experimental import router as experimental_router
 from app.routes_upscale import router as upscale_router
 from app.services.gallery_store import gallery_store
-from app.services.gpu_coordinator import gpu_coordinator
+from app.services.experimental_loop import experimental_loop_manager
+from app.services.generation_jobs import generation_job_manager
+from app.services.gpu_coordinator import GpuBusyError, gpu_coordinator
+from app.services.upscale_jobs import upscale_job_manager
 from app.services.native_engine import native_engine
 from app.services.native_prompt import extract_loras_and_clean_prompt
 from app.services.model_manager import model_manager
@@ -132,9 +136,12 @@ app.include_router(merge_router)
 app.include_router(models_router)
 app.include_router(native_router)
 app.include_router(preferences_router)
+app.include_router(experimental_router)
 app.include_router(upscale_router)
 
 gpu_coordinator.register_live_checker("training", lambda: bool(native_trainer.list_active()))
+gpu_coordinator.register_live_checker("experimental", lambda: experimental_loop_manager.is_active())
+gpu_coordinator.register_live_checker("native_busy", lambda: generation_job_manager.has_active_job() or upscale_job_manager.has_active_job())
 gpu_coordinator.register_live_checker(
     "captioning",
     lambda: any(
@@ -960,7 +967,10 @@ def api_generate_captions(slug: str, body: GenerateCaptionsRequest) -> dict[str,
         project["tags_only_captions"] = bool(body.tags_only)
     project_store.save_project(slug, project)
 
-    gpu_coordinator.acquire_for_heavy_task("captioning", detail=slug)
+    try:
+        gpu_coordinator.acquire_for_heavy_task("captioning", detail=slug)
+    except GpuBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     try:
         job = caption_job_manager.start_tagging(
             slug=slug,
@@ -1231,7 +1241,10 @@ def api_start_training(slug: str, body: StartTrainingRequest) -> dict[str, Any]:
             detail="Another training run is already active on the GPU. Stop it or wait for it to finish first.",
         )
 
-    gpu_coordinator.acquire_for_heavy_task("training", detail=f"{slug} (native)")
+    try:
+        gpu_coordinator.acquire_for_heavy_task("training", detail=f"{slug} (native)")
+    except GpuBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     try:
         status = native_trainer.start_training(
             slug=slug,

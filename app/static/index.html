@@ -31,6 +31,7 @@
     <nav class="primary-nav" aria-label="Workspace Mode">
       <button type="button" class="nav-mode-btn active" data-mode="generate">Generate</button>
       <button type="button" class="nav-mode-btn" data-mode="trainer">LoRA Trainer</button>
+      <button type="button" id="xtTabBtn" class="nav-mode-btn" data-mode="experimental"><span class="xt-tab-label-full">Experimental Training</span><span class="xt-tab-label-short">Experimental</span> <span class="badge slate xt-beta-badge">Beta</span></button>
       <button type="button" class="nav-mode-btn" data-mode="merge">Merge</button>
       <button type="button" class="nav-mode-btn" data-mode="models">Models</button>
       <button type="button" class="nav-mode-btn" data-mode="png-info">PNG Info</button>
@@ -45,6 +46,10 @@
       <button type="button" id="trainingIndicatorPill" class="training-indicator-pill hidden" title="Training is running — open LoRA Trainer">
         <span class="training-indicator-dot" aria-hidden="true"></span>
         <span id="trainingIndicatorLabel">Training…</span>
+      </button>
+      <button type="button" id="xtIndicatorPill" class="training-indicator-pill hidden" title="Experimental Training is running — open Experimental Training tab">
+        <span class="training-indicator-dot" aria-hidden="true"></span>
+        <span id="xtIndicatorLabel">Experimental…</span>
       </button>
     </nav>
 
@@ -2431,6 +2436,217 @@
       </div>
     </div>
 
+
+    <!-- =================================================================
+         MODE 6: EXPERIMENTAL TRAINING (LIMITED-DATA SELF-IMPROVEMENT LOOP)
+         ================================================================= -->
+    <section id="view-experimental" class="mode-view xt-view">
+      <div class="gen-layout xt-layout">
+        <!-- Left Column: Setup Cards + Sticky Action Row (only scrolling column on >=1081px) -->
+        <div class="gen-controls-col xt-controls-col">
+          <div id="xtHeader" class="xt-header">
+            <div class="xt-header-row">
+              <h2 class="xt-title">Experimental Training <span class="badge slate">Beta</span></h2>
+              <span id="xtStatusBadge" class="badge slate">Not set up</span>
+            </div>
+            <p class="muted small">Improve a LoRA from a small set of photos. Each round makes new images, keeps the ones that still look like your subject, and trains a little more.</p>
+          </div>
+
+          <!-- Card 1: Dataset -->
+          <div class="card xt-card">
+            <div class="card-head-row">
+              <h3 class="card-title">1 · Photos of your subject</h3>
+              <span id="xtDatasetCount" class="badge slate hidden">0 photos</span>
+            </div>
+            <label class="field">
+              <span>Dataset</span>
+              <select id="xtDatasetSelect">
+                <option value="">Choose a dataset…</option>
+              </select>
+              <span class="hint">Pick 10–50 real photos of one person or subject. Trainer projects and saved dataset snapshots both work.</span>
+            </label>
+            <div id="xtDatasetThumbs" class="xt-thumbs hidden"></div>
+            <div id="xtDatasetMsg" class="muted small hidden"></div>
+            <div class="row-actions" style="margin-top:8px;">
+              <button type="button" id="xtOpenTrainerBtn" class="btn ghost sm">Open in LoRA Trainer</button>
+            </div>
+          </div>
+
+          <!-- Card 2: Model -->
+          <div class="card xt-card">
+            <div class="card-head-row">
+              <h3 class="card-title">2 · Model</h3>
+              <div class="xt-card-head-right">
+                <span id="xtFamilyBadge" class="badge slate">Standard SDXL</span>
+                <button type="button" id="xtRefreshModelsBtn" class="btn ghost sm" title="Refresh checkpoints and LoRAs">Refresh</button>
+              </div>
+            </div>
+            <label class="field">
+              <span title="The model your LoRA is trained on. The badge shows which model family it belongs to.">Base Checkpoint</span>
+              <select id="xtCheckpointSelect">
+                <option value="">Choose a base checkpoint…</option>
+              </select>
+            </label>
+            <div class="field" style="margin-top:10px;">
+              <span>Starting point</span>
+              <div id="xtStartModeGroup" class="segmented" role="group" aria-label="Starting mode">
+                <button type="button" id="xtModeContinueBtn" class="seg-btn active" data-start-mode="continue">Continue an existing LoRA</button>
+                <button type="button" id="xtModeScratchBtn" class="seg-btn" data-start-mode="scratch">Start from scratch</button>
+              </div>
+            </div>
+            <div id="xtContinueWrap" class="field" style="margin-top:10px;">
+              <span>Starting LoRA</span>
+              <select id="xtLoraSelect">
+                <option value="">Choose a LoRA…</option>
+              </select>
+              <span class="hint">Your original file is never overwritten. Each round is saved as a new copy.</span>
+              <div id="xtLoraFamilyWarn" class="alert amber small hidden" style="margin-top:6px;">This LoRA was trained on a different model family. Results may be poor.</div>
+            </div>
+            <div id="xtScratchWrap" class="field hidden" style="margin-top:10px;">
+              <span>New LoRA name</span>
+              <input type="text" id="xtNewLoraName" value="subject_experimental" placeholder="subject_experimental" />
+              <span class="hint">Starts a fresh LoRA on the base checkpoint.</span>
+            </div>
+          </div>
+
+          <!-- Card 3: Rounds -->
+          <div class="card xt-card">
+            <div class="card-head-row">
+              <h3 class="card-title">3 · Rounds</h3>
+            </div>
+            <div id="xtSettingsSummary" class="small" style="margin-bottom:4px;">3 rounds · 24 images per round · up to 35% generated images · Auto scoring · Medium strength</div>
+            <div id="xtVramNote" class="muted small" style="margin-bottom:10px;">Checking GPU memory…</div>
+
+            <details id="xtAdvanced" class="card gen-accordion xt-advanced">
+              <summary class="gen-accordion-summary">
+                <span>Advanced</span>
+              </summary>
+              <div class="gen-accordion-body stack">
+                <div class="form-row-2">
+                  <label class="field compact">
+                    <span title="More rounds can improve likeness but take longer. You can stop anytime.">Rounds (1–5)</span>
+                    <input type="number" id="xtRounds" min="1" max="5" step="1" value="3" />
+                    <span class="hint">How many rounds to run.</span>
+                  </label>
+                  <label class="field compact">
+                    <span>Images per round</span>
+                    <input type="number" id="xtCandidates" min="4" max="64" step="1" value="24" />
+                    <span class="hint">How many new images to make each round.</span>
+                  </label>
+                </div>
+                <label class="field compact">
+                  <span>Resolution</span>
+                  <select id="xtResolution">
+                    <option value="832x1152" selected>832 × 1152 (Portrait)</option>
+                    <option value="832x1216">832 × 1216 (Tall Portrait)</option>
+                    <option value="1024x1024">1024 × 1024 (Square)</option>
+                    <option value="1152x832">1152 × 832 (Landscape)</option>
+                  </select>
+                </label>
+                <label class="field compact">
+                  <span>Generated images in training (30–40%): <strong id="xtSyntheticCapValue">35%</strong></span>
+                  <input type="range" id="xtSyntheticCap" min="30" max="40" step="1" value="35" />
+                  <span class="hint">Keeps most of the training on your real photos so the LoRA doesn't drift.</span>
+                </label>
+                <div class="field compact">
+                  <span>How images are judged</span>
+                  <div id="xtPrefSourceGroup" class="segmented" role="group" aria-label="How images are judged">
+                    <button type="button" id="xtPrefAutoBtn" class="seg-btn active" data-pref-source="auto" title="Plinth checks that each image looks like your subject and isn't a near-copy.">Auto (recommended)</button>
+                    <button type="button" id="xtPrefRatingsBtn" class="seg-btn" data-pref-source="ratings" title="Uses the 👍 / 👎 you've given in Generate.">My 👍 / 👎 ratings</button>
+                  </div>
+                  <span id="xtRatingsCount" class="hint">0 ratings in Generate</span>
+                </div>
+                <div class="field compact">
+                  <span title="How strongly your likes and dislikes steer training.">Preference strength</span>
+                  <div id="xtPrefStrength" class="segmented" role="group" aria-label="Preference strength">
+                    <button type="button" class="seg-btn" data-strength="low">Low</button>
+                    <button type="button" class="seg-btn active" data-strength="medium">Medium</button>
+                    <button type="button" class="seg-btn" data-strength="high">High</button>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <!-- Sticky Start / Stop / Retry Row -->
+          <div class="xt-sticky-actions">
+            <div id="xtValidationMsg" class="muted small">Choose a dataset to continue.</div>
+            <div class="row-actions">
+              <button type="button" id="xtStartBtn" class="btn primary" disabled>Start Experimental Training</button>
+              <button type="button" id="xtStopBtn" class="btn danger hidden">Stop</button>
+              <button type="button" id="xtRetryBtn" class="btn primary hidden">Try Again</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Column: Non-scrolling Run Panel (paginated candidates + sparklines + saved rounds) -->
+        <div class="gen-output-col xt-output-col">
+          <div id="xtRunPanel" class="card xt-run-panel">
+            <div id="xtRunHead" class="xt-run-head">
+              <div class="xt-run-head-top">
+                <strong id="xtRoundLabel">Round 0 of 3</strong>
+                <span id="xtPhaseBadge" class="badge slate hidden">Making images</span>
+              </div>
+              <div id="xtRunProgressWrap" class="progress-wrap hidden">
+                <div class="xt-progress-meta">
+                  <span id="xtRunProgressText" class="small muted">Preparing…</span>
+                  <span id="xtEtaText" class="small muted"></span>
+                </div>
+                <div class="progress-track lg">
+                  <div id="xtRunProgressBar" class="progress-fill" style="width:0%"></div>
+                </div>
+              </div>
+            </div>
+
+            <div id="xtRunBanner" class="alert hidden"></div>
+
+            <div class="xt-cand-section">
+              <div class="xt-cand-toolbar">
+                <div id="xtCandidateFilter" class="xt-filter-chips" role="group" aria-label="Filter candidates">
+                  <button type="button" class="chip active" data-filter="all">All</button>
+                  <button type="button" class="chip" data-filter="accepted">Accepted</button>
+                  <button type="button" class="chip" data-filter="rejected">Rejected</button>
+                </div>
+                <div id="xtCandidatePager" class="xt-pager hidden">
+                  <button type="button" id="xtCandPrevBtn" class="btn ghost sm">Prev</button>
+                  <span id="xtCandPageLabel" class="small muted">Page 1 of 1</span>
+                  <button type="button" id="xtCandNextBtn" class="btn ghost sm">Next</button>
+                </div>
+              </div>
+              <div id="xtCandidateGrid" class="xt-cand-grid is-empty">
+                <div class="empty-state xt-empty-state">Your rounds will show up here. Choose photos and a model, then press Start.</div>
+              </div>
+            </div>
+
+            <div id="xtTrends" class="xt-trends">
+              <div class="xt-trend-box">
+                <div class="xt-trend-head">
+                  <span class="small muted">Likeness</span>
+                  <strong id="xtIdentityValue" class="small">—</strong>
+                </div>
+                <svg id="xtIdentitySpark" class="train-loss-sparkline xt-spark" viewBox="0 0 200 40" preserveAspectRatio="none"></svg>
+              </div>
+              <div class="xt-trend-box">
+                <div class="xt-trend-head">
+                  <span class="small muted">Variety</span>
+                  <strong id="xtDiversityValue" class="small">—</strong>
+                </div>
+                <svg id="xtDiversitySpark" class="train-loss-sparkline xt-spark" viewBox="0 0 200 40" preserveAspectRatio="none"></svg>
+              </div>
+            </div>
+
+            <div class="xt-snapshots-section">
+              <div class="xt-snapshots-head">
+                <strong class="small">Saved rounds</strong>
+              </div>
+              <div id="xtSnapshotList" class="xt-snapshot-list">
+                <div class="muted small">No saved rounds yet.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <!-- Fullscreen Image Lightbox (Generate gallery + Quick Epoch Compare) -->
@@ -2520,6 +2736,27 @@
     </div>
   </div>
   <script src="/static/upscale.js"></script>
+
+  <!-- Experimental Training Confirm Modal -->
+  <div id="xtConfirmModal" class="models-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="xtConfirmTitle">
+    <div class="models-modal-sheet models-modal-sm">
+      <div class="models-modal-head">
+        <h3 id="xtConfirmTitle" class="models-modal-title">Confirm</h3>
+      </div>
+      <div class="models-modal-body">
+        <p id="xtConfirmBody" class="small"></p>
+        <label id="xtConfirmNameWrap" class="field compact hidden" style="margin-top:10px;">
+          <span>LoRA name</span>
+          <input type="text" id="xtConfirmNameInput" value="" />
+        </label>
+      </div>
+      <div class="models-modal-foot">
+        <button type="button" id="xtConfirmCancelBtn" class="btn ghost sm">Cancel</button>
+        <button type="button" id="xtConfirmOkBtn" class="btn primary sm">Confirm</button>
+      </div>
+    </div>
+  </div>
+  <script src="/static/experimental.js"></script>
 
   <!-- Pod Dataset Snapshots Modal -->
   <div id="podDatasetsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Saved Dataset Snapshots">

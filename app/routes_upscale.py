@@ -7,6 +7,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 
+from app.services.gpu_coordinator import GpuBusyError, gpu_coordinator
 from app.services.upscale_jobs import FORMAT_MEDIA_TYPES, upscale_job_manager
 
 router = APIRouter(tags=["upscale"])
@@ -26,6 +27,7 @@ async def api_start_upscale_job(
     jpg_quality: int = Form(default=95),
 ) -> dict[str, Any]:
     try:
+        gpu_coordinator.check_native_allowed("photo upscaling")
         if file is not None:
             image_bytes = await file.read()
             orig_name = file.filename or "photo.png"
@@ -47,6 +49,8 @@ async def api_start_upscale_job(
             jpg_quality=jpg_quality,
         )
         return {"ok": True, "job": job}
+    except GpuBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

@@ -232,6 +232,9 @@ function setWorkspaceMode(mode) {
   if (mode === "models" && typeof window.onModelsTabOpen === "function") {
     window.onModelsTabOpen();
   }
+  if (mode === "experimental" && typeof window.onExperimentalTabOpen === "function") {
+    window.onExperimentalTabOpen();
+  }
   rememberUiLocation();
 }
 

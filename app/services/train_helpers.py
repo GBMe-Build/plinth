@@ -749,8 +749,9 @@ def compute_latent_cache_key(
     enable_face_loss_mask: bool,
     face_loss_weight: float,
     pref_manifest_hash: str = "",
+    exp_round: Optional[int] = None,
 ) -> str:
-    """Compute the latents_v3 cache key, including preference manifest hash when present."""
+    """Compute the latents_v3 cache key, including preference manifest hash and experimental round when present."""
     import hashlib
 
     raw = (
@@ -760,6 +761,8 @@ def compute_latent_cache_key(
     )
     if pref_manifest_hash:
         raw += f"|pm={pref_manifest_hash}"
+    if exp_round is not None:
+        raw += f"|xr={int(exp_round)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
 
