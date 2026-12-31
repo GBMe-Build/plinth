@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standalone L40S fixed-seed before/after verification script for Plinth speedups.
 
-Implements Plinth Tester's 3-case zero-quality-loss check:
+Runs a 3-case zero-quality-loss check:
   Case 1: Spandrel tiled upscale (batched vs unbatched, cold vs warm cache)
   Case 2: Multi-image txt2img generation (batched vs sequential, fused LoRA)
   Case 3: Fast lossless PNG saving (compress_level=1 vs default compress_level=6)

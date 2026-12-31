@@ -1,4 +1,4 @@
-"""Tests for the 8 Plinth UI parity fixes (upload progress, 1 default preview prompt,
+"""Tests for the 8 UI parity fixes (upload progress, 1 default preview prompt,
 Forge parity, Hires CFG, caption inspector nav, tags-only captions, training lightbox,
 Generate resolution pills)."""
 
