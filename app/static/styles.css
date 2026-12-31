@@ -4547,18 +4547,26 @@ a.btn:focus-visible {
 #view-trainer .trainer-adv-toggle {
   margin-top: 12px;
   width: 100%;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  padding: 9px 12px;
+  min-height: 34px;
+  padding: 7px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg);
+  box-shadow: none;
   color: var(--text);
   font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
   text-align: left;
   cursor: pointer;
+}
+#view-trainer .trainer-adv-toggle .gen-accordion-summary {
+  flex: 1 1 auto;
+  text-align: right;
 }
 #view-trainer .trainer-adv-toggle:hover {
   border-color: var(--border-strong);
@@ -4816,4 +4824,74 @@ a.btn:focus-visible {
     max-height: none;
     overflow: visible;
   }
+}
+
+
+/* Shared opt-in nested accordion modifier (Experimental #xtAdvanced & Trainer nested <details>) */
+.gen-accordion.is-nested {
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  box-shadow: none;
+}
+.gen-accordion.is-nested > summary,
+.gen-accordion.is-nested > summary.gen-accordion-head,
+#view-trainer .gen-accordion.is-nested > summary.gen-accordion-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 34px;
+  padding: 7px 10px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: left;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.gen-accordion.is-nested > summary::-webkit-details-marker {
+  display: none;
+}
+.gen-accordion.is-nested > summary > .gen-accordion-chevron {
+  display: none;
+}
+.gen-accordion.is-nested > summary > .gen-accordion-summary {
+  flex: 1 1 auto;
+  text-align: right;
+}
+.gen-accordion.is-nested > summary::after {
+  content: "▾";
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  transition: transform 0.15s ease;
+}
+.gen-accordion.is-nested[open] > summary::after {
+  transform: rotate(180deg);
+}
+.gen-accordion.is-nested > .gen-accordion-body,
+.gen-accordion.is-nested > .collapsible-overrides-body,
+#view-trainer .gen-accordion.is-nested > .gen-accordion-body {
+  padding: 10px;
+}
+
+/* High-visibility validation & load-error callout in Experimental sticky action row */
+.xt-validation-msg {
+  display: block;
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: #92400e;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  border-radius: var(--radius-sm);
+  padding: 6px 9px;
+  word-break: break-word;
+}
+.xt-validation-msg.is-error {
+  color: #991b1b;
+  background: #fef2f2;
+  border-color: #fca5a5;
 }

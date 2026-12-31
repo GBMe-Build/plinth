@@ -48,6 +48,7 @@ from app.services.train_helpers import (
     compute_pseudo_huber_loss,
     compute_sdxl_time_ids,
     cosine_similarity,
+    describe_face_detection_backend,
     detect_face_boxes_for_training,
     infer_lora_dim_alpha_from_state,
     load_kohya_lora_safetensors,
@@ -634,6 +635,7 @@ def run_training(cfg: dict[str, Any]) -> int:
         f"(mode={gc_mode}, train_te={train_te}, vae_bs={vae_encode_batch}, "
         f"preview_vae={preview_vae_dtype_name}, max_bucket_area={max_bucket_area or 'unlimited'})"
     )
+    log_line(describe_face_detection_backend()["summary"])
 
     # ------------------------------------------------------------------
     # 2. Discover Dataset Images & Captions

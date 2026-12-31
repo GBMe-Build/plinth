@@ -242,6 +242,67 @@ def _find_face_model_path(filename: str, env_var: str = "") -> Optional[Path]:
     return None
 
 
+def describe_face_detection_backend() -> dict[str, Any]:
+    """Report whether OpenCV YuNet face-weighted loss and SFace best-epoch scoring are active or in fallback."""
+    yunet_path = _find_face_model_path(YUNET_MODEL_FILENAME, "PLINTH_YUNET_MODEL_PATH")
+    sface_path = _find_face_model_path(SFACE_MODEL_FILENAME, "PLINTH_SFACE_MODEL_PATH")
+    try:
+        import cv2  # type: ignore
+    except Exception as exc:
+        reason = f"cv2 not installed ({exc})"
+        return {
+            "face_mask_active": False,
+            "sface_active": False,
+            "face_mask_backend": "uniform_fallback",
+            "sface_backend": "pil_fallback",
+            "reason": reason,
+            "summary": (
+                f"Face-weighted loss & SFace best-epoch: FALLBACK ({reason}; "
+                "face mask using uniform weights, best-epoch using PIL heuristic)"
+            ),
+        }
+
+    has_yunet_api = hasattr(cv2, "FaceDetectorYN")
+    has_sface_api = hasattr(cv2, "FaceRecognizerSF")
+    yunet_ok = bool(yunet_path is not None and has_yunet_api)
+    sface_ok = bool(yunet_ok and sface_path is not None and has_sface_api)
+
+    reasons: list[str] = []
+    if not has_yunet_api:
+        reasons.append("cv2.FaceDetectorYN unavailable")
+    elif yunet_path is None:
+        reasons.append(f"{YUNET_MODEL_FILENAME} not found")
+    if not has_sface_api:
+        reasons.append("cv2.FaceRecognizerSF unavailable")
+    elif sface_path is None:
+        reasons.append(f"{SFACE_MODEL_FILENAME} not found")
+
+    if yunet_ok and sface_ok:
+        return {
+            "face_mask_active": True,
+            "sface_active": True,
+            "face_mask_backend": "yunet_onnx",
+            "sface_backend": "sface_onnx",
+            "reason": "",
+            "summary": "Face-weighted loss & SFace best-epoch: ACTIVE (cv2 + YuNet + SFace ONNX)",
+        }
+
+    face_backend = "yunet_onnx" if yunet_ok else "haar_or_uniform_fallback"
+    sface_backend = "sface_onnx" if sface_ok else "pil_fallback"
+    reason_str = "; ".join(reasons) or "optional ONNX model unavailable"
+    return {
+        "face_mask_active": yunet_ok,
+        "sface_active": sface_ok,
+        "face_mask_backend": face_backend,
+        "sface_backend": sface_backend,
+        "reason": reason_str,
+        "summary": (
+            f"Face-weighted loss ({face_backend}) & SFace best-epoch ({sface_backend}): "
+            f"FALLBACK ({reason_str})"
+        ),
+    }
+
+
 def detect_face_boxes_for_training(img: Image.Image) -> list[tuple[int, int, int, int]]:
     """Detect face bounding boxes (x1, y1, x2, y2) using OpenCV YuNet with Haar fallback.
 

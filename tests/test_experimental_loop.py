@@ -32,6 +32,28 @@ def _make_rgb_png_bytes(color: tuple[int, int, int] = (120, 140, 160), size: tup
 
 
 def _create_fake_project(slug: str, num_photos: int = 12) -> None:
+    dirs = project_store.ensure_project_dirs(slug)
+    cdir = project_store.get_cropped_subset_dir(slug, 10, "ohwx person")
+    cdir.mkdir(parents=True, exist_ok=True)
+    raw = _make_rgb_png_bytes()
+    images = []
+    for i in range(num_photos):
+        img_id = f"img{i:02d}"
+        fname = f"img_{i:02d}.png"
+        (dirs["raw"] / fname).write_bytes(raw)
+        (cdir / fname).write_bytes(raw)
+        (cdir / f"img_{i:02d}.txt").write_text(f"ohwx person, studio portrait {i}", encoding="utf-8")
+        images.append(
+            {
+                "id": img_id,
+                "raw_filename": fname,
+                "cropped": True,
+                "cropped_filename": fname,
+                "caption": f"ohwx person, studio portrait {i}",
+                "cropped_width": 64,
+                "cropped_height": 64,
+            }
+        )
     project_store.save_project(
         slug,
         {
@@ -39,13 +61,10 @@ def _create_fake_project(slug: str, num_photos: int = 12) -> None:
             "name": f"Project {slug}",
             "trigger_word": "ohwx person",
             "model_family": "sdxl",
+            "cropped_dir": str(cdir),
+            "images": images,
         },
     )
-    cdir = project_store.project_dir(slug) / "cropped"
-    cdir.mkdir(parents=True, exist_ok=True)
-    raw = _make_rgb_png_bytes()
-    for i in range(num_photos):
-        (cdir / f"img_{i:02d}.png").write_bytes(raw)
 
 
 def _create_fake_ckpt(filename: str) -> Path:
@@ -132,6 +151,9 @@ class FakeExperimentalAdapter(el.ExperimentalWorkerAdapter):
         manifest_hash: str,
         rated_pairs: Sequence[dict[str, Any]],
         offload_unet: bool,
+        real_captions: Optional[Sequence[str]] = None,
+        trigger_word: str = "",
+        dataset_manifest_hash: str = "",
         on_step: Optional[Callable[[int, int], None]] = None,
         stop_event: Optional[Any] = None,
     ) -> dict[str, Any]:
@@ -560,6 +582,8 @@ def test_ast_no_undefined_names_and_dom_ids_unique():
     repo_root = Path(__file__).resolve().parent.parent
     for rel in (
         "app/services/experimental_loop.py",
+        "app/services/experimental_worker.py",
+        "app/services/train_helpers.py",
         "app/routes_experimental.py",
         "app/services/gpu_coordinator.py",
     ):
@@ -570,3 +594,360 @@ def test_ast_no_undefined_names_and_dom_ids_unique():
     ids = re.findall(r'\bid="([^"]+)"', html)
     dupes = {k: v for k, v in Counter(ids).items() if v > 1}
     assert dupes == {}, f"Duplicate DOM IDs in index.html: {dupes}"
+
+
+def test_real_trainer_project_crops_captions_thumbnails_and_no_crops_error(temp_workspace: Path):
+    client = TestClient(app)
+
+    # Create a real Trainer project through the normal API
+    r_create = client.post(
+        "/api/projects",
+        json={
+            "name": "Dataset Alpha",
+            "trigger_word": "sks subject",
+            "training_goal": "person",
+            "model_family": "sdxl",
+            "target_width": 832,
+            "target_height": 1152,
+        },
+    )
+    assert r_create.status_code == 200
+    slug = r_create.json()["project"]["slug"]
+
+    # Upload 10 raw images via normal API
+    raw_bytes = _make_rgb_png_bytes((110, 130, 150), size=(256, 256))
+    files = [("files", (f"photo_{i:02d}.png", raw_bytes, "image/png")) for i in range(10)]
+    r_up = client.post(f"/api/projects/{slug}/images", files=files)
+    assert r_up.status_code == 200
+    uploaded = r_up.json()["images"]
+    assert len(uploaded) == 10
+
+    # Before crops: resolve_dataset_items MUST error without falling back to raw/
+    with pytest.raises(ValueError, match="Apply crops in LoRA Trainer Step 2 first."):
+        el.resolve_dataset_items("project", slug)
+
+    r_opts_pre = client.get("/api/experimental/options")
+    assert r_opts_pre.status_code == 200
+    proj_pre = next(p for p in r_opts_pre.json()["datasets"]["projects"] if p["id"] == slug)
+    assert proj_pre["image_count"] == 0
+    assert proj_pre["needs_crops"] is True
+    assert proj_pre["thumbnails"] == []
+
+    # Apply crops via normal API
+    r_crop = client.post(f"/api/projects/{slug}/crop", json={"crops": []})
+    assert r_crop.status_code == 200
+
+    # Add captions beside cropped files
+    proj_loaded = project_store.load_project(slug)
+    assert proj_loaded is not None
+    cdir = Path(proj_loaded["cropped_dir"])
+    for idx, im in enumerate(proj_loaded["images"]):
+        cfname = im["cropped_filename"]
+        (cdir / f"{Path(cfname).stem}.txt").write_text(f"sks subject, close-up portrait {idx}", encoding="utf-8")
+
+    # Resolve cropped dataset + captions deterministically
+    info1 = el.resolve_dataset_items("project", slug)
+    info2 = el.resolve_dataset_items("project", slug)
+    assert len(info1["items"]) == 10
+    assert [it["filename"] for it in info1["items"]] == [it["filename"] for it in info2["items"]]
+    assert all(Path(it["path"]).parent == cdir for it in info1["items"])
+    assert all("close-up portrait" in it["caption"] for it in info1["items"])
+    assert info1["manifest_hash"] == info2["manifest_hash"]
+
+    # Options exposes cropped count and real working thumbnail routes (HTTP 200)
+    r_opts = client.get("/api/experimental/options")
+    assert r_opts.status_code == 200
+    proj_opt = next(p for p in r_opts.json()["datasets"]["projects"] if p["id"] == slug)
+    assert proj_opt["image_count"] == 10
+    assert proj_opt["needs_crops"] is False
+    assert len(proj_opt["thumbnails"]) == 8
+    for thumb_url in proj_opt["thumbnails"]:
+        assert thumb_url.startswith(f"/api/projects/{slug}/images/")
+        assert thumb_url.endswith("/cropped")
+        r_th = client.get(thumb_url)
+        assert r_th.status_code == 200
+
+
+def test_snapshot_dataset_resolution_captions_and_thumbnails(temp_workspace: Path):
+    from app.services.pod_datasets import save_project_to_pod
+
+    _create_fake_project("snap_src", num_photos=10)
+    proj = project_store.load_project("snap_src")
+    assert proj is not None
+    snap = save_project_to_pod(proj, Path(proj["cropped_dir"]), snapshot_name="Subject Snapshot A")
+    sid = snap["slug"]
+
+    info = el.resolve_dataset_items("snapshot", sid)
+    assert len(info["items"]) == 10
+    assert info["trigger_word"] == "ohwx person"
+    assert all("studio portrait" in it["caption"] for it in info["items"])
+
+    client = TestClient(app)
+    r_opts = client.get("/api/experimental/options")
+    assert r_opts.status_code == 200
+    snap_opt = next(s for s in r_opts.json()["datasets"]["snapshots"] if s["id"] == sid)
+    assert snap_opt["image_count"] == 10
+    assert len(snap_opt["thumbnails"]) == 8
+    r_th = client.get(snap_opt["thumbnails"][0])
+    assert r_th.status_code == 200
+
+    # Path traversal protection on snapshot thumbnail route
+    r_bad = client.get(f"/api/experimental/snapshot-thumb/{sid}/..%2Fdataset_manifest.json")
+    assert r_bad.status_code in (400, 404)
+
+
+def test_options_resilient_to_broken_project_and_checkpoint(temp_workspace: Path):
+    _create_fake_project("good_proj", num_photos=12)
+    _create_fake_ckpt("good_sdxl.safetensors")
+
+    # Create a corrupt project.json
+    bad_pdir = get_paths()["projects"] / "corrupt_proj"
+    bad_pdir.mkdir(parents=True, exist_ok=True)
+    (bad_pdir / "project.json").write_text("{not valid json", encoding="utf-8")
+
+    # Create a checkpoint whose header detection raises
+    bad_ckpt = get_paths()["checkpoints"] / "broken_ckpt.safetensors"
+    bad_ckpt.parent.mkdir(parents=True, exist_ok=True)
+    bad_ckpt.write_bytes(b"corrupt")
+
+    orig_detect = el.detect_checkpoint_family
+
+    def _flaky_detect(path: Path, explicit_override: str = "") -> str:
+        if path.name == "broken_ckpt.safetensors":
+            raise RuntimeError("corrupt safetensors header")
+        return orig_detect(path, explicit_override=explicit_override)
+
+    el.detect_checkpoint_family = _flaky_detect  # type: ignore[assignment]
+    try:
+        client = TestClient(app)
+        r = client.get("/api/experimental/options")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["ok"] is True
+        assert any(p["id"] == "good_proj" for p in data["datasets"]["projects"])
+        assert any(c["filename"] == "good_sdxl.safetensors" for c in data["checkpoints"])
+    finally:
+        el.detect_checkpoint_family = orig_detect  # type: ignore[assignment]
+
+
+def test_trained_project_loras_listed_with_best_match_first(temp_workspace: Path):
+    _create_fake_project("trained_subj", num_photos=10)
+    out_dir = project_store.project_dir("trained_subj") / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ep5 = out_dir / "trained_subj-000005.safetensors"
+    ep10 = out_dir / "trained_subj-000010.safetensors"
+    ema = out_dir / "trained_subj-ema.safetensors"
+    for p in (ep5, ep10, ema):
+        p.write_bytes(b"fake-lora")
+    (out_dir / "epoch_scores.json").write_text(
+        json.dumps({"recommended_best_epoch": 5, "scores": {"5": 0.88, "10": 0.79}}),
+        encoding="utf-8",
+    )
+    # Also create a symlink in models/loras to verify deduplication
+    link_dir = get_paths()["loras"] / "trained_subj"
+    link_dir.mkdir(parents=True, exist_ok=True)
+    (link_dir / ep5.name).symlink_to(ep5.resolve())
+
+    client = TestClient(app)
+    r = client.get("/api/experimental/options")
+    assert r.status_code == 200
+    loras = r.json()["loras"]
+    assert len(loras) == 3
+    assert loras[0]["filename"] == ep5.name
+    assert loras[0]["is_best_match"] is True
+    assert "★" in loras[0]["name"]
+    assert "Epoch 5" in loras[0]["name"]
+
+
+def test_latent_cache_key_changes_with_dataset_manifest_hash(temp_workspace: Path):
+    _create_fake_project("hash_subj", num_photos=10)
+    info1 = el.resolve_dataset_items("project", "hash_subj")
+    k1 = compute_latent_cache_key(
+        dataset_sha=info1["manifest_hash"][:16],
+        vae_fp="base.safetensors",
+        target_w=832,
+        target_h=1152,
+        enable_bucket=True,
+        bucket_no_upscale=False,
+        max_bucket_area=0,
+        enable_face_loss_mask=True,
+        face_loss_weight=el.DEFAULT_FACE_MASK_WEIGHT,
+        pref_manifest_hash="m1",
+        exp_round=1,
+    )
+    # Modify a caption file -> manifest hash & latent cache key must change
+    first_img = Path(info1["items"][0]["path"])
+    first_img.with_suffix(".txt").write_text("ohwx person, outdoor golden hour portrait", encoding="utf-8")
+    info2 = el.resolve_dataset_items("project", "hash_subj")
+    assert info2["manifest_hash"] != info1["manifest_hash"]
+    k2 = compute_latent_cache_key(
+        dataset_sha=info2["manifest_hash"][:16],
+        vae_fp="base.safetensors",
+        target_w=832,
+        target_h=1152,
+        enable_bucket=True,
+        bucket_no_upscale=False,
+        max_bucket_area=0,
+        enable_face_loss_mask=True,
+        face_loss_weight=el.DEFAULT_FACE_MASK_WEIGHT,
+        pref_manifest_hash="m1",
+        exp_round=1,
+    )
+    assert k2 != k1
+
+
+def test_gpu_subprocess_worker_integration_and_stop_and_error(temp_workspace: Path):
+    import sys
+
+    el.experimental_loop_manager.reset_for_tests()
+    gpu_coordinator.reset()
+    _create_fake_project("subproc_subj", num_photos=12)
+    _create_fake_ckpt("base_sdxl.safetensors")
+
+    # 1. Success stub worker exercising JSON-lines protocol + state persistence
+    ok_worker = temp_workspace / "stub_worker_ok.py"
+    ok_worker.write_text(
+        """
+import argparse, json
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--config", required=True)
+args = parser.parse_args()
+cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+rdir = Path(cfg["run_dir"])
+r0 = rdir / "round_00"
+r0.mkdir(parents=True, exist_ok=True)
+lora_p = r0 / "stub_r00.safetensors"
+lora_p.write_bytes(b"stub-lora")
+
+def emit(ev):
+    print("PLINTH_EVENT:" + json.dumps(ev), flush=True)
+
+emit({"event": "progress", "current_round": 0, "phase": "initializing", "phase_label": "Checking images", "progress": 0.1, "progress_text": "Stub checking"})
+emit({"event": "snapshot", "round": 0, "identity_mean": 0.85, "diversity": 0.42, "rolled_back": False, "snapshot": {"round": 0, "identity_mean": 0.85, "identity_pass_rate": 1.0, "diversity": 0.42, "kept": 0, "rejected": 0, "rolled_back": False, "rollback_reasons": [], "is_current": True, "is_best": True, "inactive": False, "lora_path": str(lora_p)}})
+emit({"event": "finished", "status": "completed", "banner": "Stub completed."})
+""",
+        encoding="utf-8",
+    )
+
+    el.experimental_loop_manager.set_worker_override(python_bin=sys.executable, worker_script=ok_worker)
+    try:
+        st0 = el.experimental_loop_manager.start(
+            {
+                "dataset_kind": "project",
+                "dataset_id": "subproc_subj",
+                "checkpoint": "base_sdxl.safetensors",
+                "start_mode": "scratch",
+                "rounds": 1,
+            }
+        )
+        assert st0["status"] == "running"
+        for _ in range(100):
+            st = el.experimental_loop_manager.get_status()
+            if st["status"] in ("completed", "error", "stopped"):
+                break
+            time.sleep(0.05)
+        assert st["status"] == "completed", st
+        assert len(st["snapshots"]) == 1
+        assert st["trends"]["identity"] == [0.85]
+        assert gpu_coordinator.get_status()["owner"] == "idle"
+    finally:
+        el.experimental_loop_manager.reset_for_tests()
+        gpu_coordinator.reset()
+
+    # 2. Stop-flag stub worker
+    stop_worker = temp_workspace / "stub_worker_stop.py"
+    stop_worker.write_text(
+        """
+import argparse, json, time
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--config", required=True)
+args = parser.parse_args()
+cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+stop_flag = Path(cfg["stop_flag"])
+print("PLINTH_EVENT:" + json.dumps({"event": "progress", "current_round": 1, "phase": "generating", "phase_label": "Making images", "progress": 0.2, "progress_text": "Waiting for stop"}), flush=True)
+for _ in range(200):
+    if stop_flag.exists():
+        print("PLINTH_EVENT:" + json.dumps({"event": "finished", "status": "stopped", "banner": "Stopped cleanly via flag."}), flush=True)
+        raise SystemExit(0)
+    time.sleep(0.02)
+""",
+        encoding="utf-8",
+    )
+    el.experimental_loop_manager.set_worker_override(python_bin=sys.executable, worker_script=stop_worker)
+    try:
+        el.experimental_loop_manager.start(
+            {
+                "dataset_kind": "project",
+                "dataset_id": "subproc_subj",
+                "checkpoint": "base_sdxl.safetensors",
+                "start_mode": "scratch",
+                "rounds": 1,
+            }
+        )
+        time.sleep(0.15)
+        el.experimental_loop_manager.stop()
+        for _ in range(100):
+            st = el.experimental_loop_manager.get_status()
+            if st["status"] in ("stopped", "completed", "error"):
+                break
+            time.sleep(0.05)
+        assert st["status"] == "stopped", st
+        assert gpu_coordinator.get_status()["owner"] == "idle"
+    finally:
+        el.experimental_loop_manager.reset_for_tests()
+        gpu_coordinator.reset()
+
+    # 3. Error propagation stub worker
+    err_worker = temp_workspace / "stub_worker_err.py"
+    err_worker.write_text(
+        """
+import argparse, json
+parser = argparse.ArgumentParser()
+parser.add_argument("--config", required=True)
+parser.parse_args()
+print("PLINTH_EVENT:" + json.dumps({"event": "error", "error": "Simulated GPU worker failure"}), flush=True)
+raise SystemExit(1)
+""",
+        encoding="utf-8",
+    )
+    el.experimental_loop_manager.set_worker_override(python_bin=sys.executable, worker_script=err_worker)
+    try:
+        el.experimental_loop_manager.start(
+            {
+                "dataset_kind": "project",
+                "dataset_id": "subproc_subj",
+                "checkpoint": "base_sdxl.safetensors",
+                "start_mode": "scratch",
+                "rounds": 1,
+            }
+        )
+        for _ in range(100):
+            st = el.experimental_loop_manager.get_status()
+            if st["status"] in ("error", "completed", "stopped"):
+                break
+            time.sleep(0.05)
+        assert st["status"] == "error", st
+        assert "Simulated GPU worker failure" in st["error"]
+        assert gpu_coordinator.get_status()["owner"] == "idle"
+    finally:
+        el.experimental_loop_manager.reset_for_tests()
+        gpu_coordinator.reset()
+
+
+def test_gpu_deps_self_check_and_face_backend_description():
+    import sys
+    from app.services.train_helpers import describe_face_detection_backend
+
+    # Probing the lightweight web-server venv reports missing GPU deps clearly
+    res = el.check_experimental_gpu_deps(force=True, python_bin=sys.executable)
+    assert set(res["deps"].keys()) == set(el.REQUIRED_GPU_DEPS)
+    assert isinstance(res["missing"], list)
+    assert res["ok"] == (len(res["missing"]) == 0)
+
+    face_desc = describe_face_detection_backend()
+    assert "summary" in face_desc
+    assert "ACTIVE" in face_desc["summary"] or "FALLBACK" in face_desc["summary"]

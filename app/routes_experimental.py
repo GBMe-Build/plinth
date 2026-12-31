@@ -11,6 +11,7 @@ from app.services.experimental_loop import (
     AuxModelUnavailableError,
     experimental_loop_manager,
     list_experimental_options,
+    resolve_snapshot_thumbnail,
 )
 from app.services.gpu_coordinator import GpuBusyError
 
@@ -79,3 +80,14 @@ def api_experimental_candidate(run: str, file: str) -> FileResponse:
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return FileResponse(str(path), media_type="image/png")
+
+
+@router.get("/snapshot-thumb/{snapshot_id}/{filename}")
+def api_experimental_snapshot_thumb(snapshot_id: str, filename: str) -> FileResponse:
+    try:
+        path = resolve_snapshot_thumbnail(snapshot_id, filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return FileResponse(str(path))

@@ -167,6 +167,22 @@ if ! PYTHONPATH="/workspace/plinth/native_extras" "$NATIVE_PY" -c "import compel
   tail -n 3 /tmp/plinth_compel_import.err 2>/dev/null || true
 fi
 
+# Ensure OpenCV (cv2) is importable by GPU Python for YuNet/SFace face detection & Experimental Training.
+# Install opencv-python-headless with --no-deps into native_extras so torch and numpy are never modified.
+# 4.10.0.84 supports both numpy 1.x and numpy 2.x.
+if ! PYTHONPATH="/workspace/plinth/native_extras${PYTHONPATH:+:$PYTHONPATH}" "$NATIVE_PY" -c "import cv2" 2>/dev/null; then
+  NP_VER="$("$NATIVE_PY" -c "import numpy; print(numpy.__version__)" 2>/dev/null || echo "unknown")"
+  echo "[Plinth] Installing opencv-python-headless==4.10.0.84 into /workspace/plinth/native_extras (--no-deps, numpy=$NP_VER)..."
+  mkdir -p /workspace/plinth/native_extras
+  "$NATIVE_PY" -m pip install --no-cache-dir --no-deps --target /workspace/plinth/native_extras "opencv-python-headless==4.10.0.84" >/dev/null 2>&1 || \
+    uv pip install --python "$NATIVE_PY" --no-deps --target /workspace/plinth/native_extras "opencv-python-headless==4.10.0.84" >/dev/null 2>&1 || \
+    echo "[Plinth] WARNING: could not install opencv-python-headless into /workspace/plinth/native_extras"
+fi
+if ! PYTHONPATH="/workspace/plinth/native_extras${PYTHONPATH:+:$PYTHONPATH}" "$NATIVE_PY" -c "import cv2" 2>/tmp/plinth_cv2_import.err; then
+  echo "[Plinth] WARNING: cv2 is not importable; YuNet/SFace gates and Experimental Training will be unavailable. Reason:"
+  tail -n 3 /tmp/plinth_cv2_import.err 2>/dev/null || true
+fi
+
 # Pre-cache lightweight (~230 KB) OpenCV YuNet ONNX face detector for ADetailer-level Face Detailer
 YUNET_DIR="/workspace/models/face_detection"
 YUNET_FILE="$YUNET_DIR/face_detection_yunet_2023mar.onnx"

@@ -15,11 +15,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
+import os
 import random
 import re
 import shutil
+import signal
+import subprocess
+import sys
+import tempfile
 import threading
+import time
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -32,6 +39,7 @@ from PIL import Image, ImageOps
 from app.config import ALLOWED_IMAGE_EXTENSIONS, get_paths
 from app.services.gpu import detect_gpu
 from app.services.gpu_coordinator import GpuBusyError, gpu_coordinator
+from app.services.native_engine import find_native_python
 from app.services.pod_datasets import list_pod_snapshots
 from app.services.preferences import preference_store
 from app.services.safetensors_io import detect_model_family
@@ -53,7 +61,10 @@ from app.state import project_store, session_secrets
 # Constants & Family Configuration (detect_model_family() driven only)
 # ---------------------------------------------------------------------------
 
+logger = logging.getLogger(__name__)
+
 SUPPORTED_EXPERIMENTAL_FAMILIES = frozenset({"sdxl", "pony", "illustrious"})
+REQUIRED_GPU_DEPS = ("cv2", "torch", "diffusers", "transformers")
 
 YUNET_MODEL_URL = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/"
@@ -1016,7 +1027,7 @@ class AuxModelsAdapter:
             ) from exc
 
         clip_cache = self.aux_dir / "clip-vit-large-patch14"
-        hf_token = session_secrets.get_hf_token() or None
+        hf_token = os.environ.get("HF_TOKEN") or session_secrets.get_hf_token() or None
         try:
             if clip_cache.is_dir() and any(clip_cache.iterdir()):
                 self._clip_processor = CLIPProcessor.from_pretrained(str(clip_cache))
@@ -1117,6 +1128,34 @@ class AuxModelsAdapter:
 # ---------------------------------------------------------------------------
 
 
+def _pair_caption_with_trigger(caption: str, trigger_word: str) -> str:
+    """Combine a dataset caption with the project trigger word without duplicating it."""
+    cap = (caption or "").strip()
+    trig = (trigger_word or "").strip()
+    if not trig:
+        return cap
+    if not cap:
+        return trig
+    if trig.lower() in cap.lower():
+        return cap
+    return f"{trig}, {cap}"
+
+
+def compute_dataset_manifest_hash(items: Sequence[dict[str, Any]]) -> str:
+    """Compute a deterministic hash over the resolved dataset files and captions."""
+    h = hashlib.sha256()
+    for it in items:
+        p = Path(it["path"])
+        cap = str(it.get("caption") or "").strip()
+        try:
+            st = p.stat()
+            sig = f"{p.name}:{st.st_size}:{st.st_mtime_ns}:{cap}\n"
+        except OSError:
+            sig = f"{p.name}:0:0:{cap}\n"
+        h.update(sig.encode("utf-8"))
+    return h.hexdigest()[:32]
+
+
 class ExperimentalWorkerAdapter:
     """Single-worker adapter combining generation and LoRA training.
 
@@ -1144,7 +1183,7 @@ class ExperimentalWorkerAdapter:
         spec: dict[str, Any],
         offload_unet: bool,
     ) -> Image.Image:
-        """Generate one candidate or probe image using diffusers SDXL in-process."""
+        """Generate one candidate or probe image using diffusers SDXL inside the GPU worker."""
         import torch
         from diffusers import DPMSolverMultistepScheduler, StableDiffusionXLPipeline  # type: ignore
 
@@ -1210,6 +1249,9 @@ class ExperimentalWorkerAdapter:
         manifest_hash: str,
         rated_pairs: Sequence[dict[str, Any]],
         offload_unet: bool,
+        real_captions: Optional[Sequence[str]] = None,
+        trigger_word: str = "",
+        dataset_manifest_hash: str = "",
         on_step: Optional[Callable[[int, int], None]] = None,
         stop_event: Optional[threading.Event] = None,
     ) -> dict[str, Any]:
@@ -1219,11 +1261,24 @@ class ExperimentalWorkerAdapter:
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA GPU is required for Experimental Training.")
 
-        ds_hasher = hashlib.sha256()
-        for p in sorted(str(x) for x in real_images):
-            ds_hasher.update(p.encode("utf-8"))
+        paired_captions = [
+            _pair_caption_with_trigger(
+                real_captions[i] if (real_captions and i < len(real_captions)) else "",
+                trigger_word,
+            )
+            for i in range(len(real_images))
+        ]
+        if dataset_manifest_hash:
+            ds_sha = dataset_manifest_hash[:16]
+        else:
+            ds_sha = compute_dataset_manifest_hash(
+                [
+                    {"path": real_images[i], "caption": paired_captions[i]}
+                    for i in range(len(real_images))
+                ]
+            )[:16]
         cache_key = compute_latent_cache_key(
-            dataset_sha=ds_hasher.hexdigest()[:16],
+            dataset_sha=ds_sha,
             vae_fp=checkpoint_path.name,
             target_w=832,
             target_h=1152,
@@ -1260,6 +1315,7 @@ class ExperimentalWorkerAdapter:
             compute_diffusion_dpo_loss,
             load_starting_lora_into_modules,
             stop_event,
+            paired_captions,
         )
 
         if offload_unet and getattr(self, "_pipe", None) is not None:
@@ -1322,7 +1378,106 @@ class ExperimentalWorkerAdapter:
             "min_snr_gamma": DEFAULT_MIN_SNR_GAMMA,
             "ip_noise_gamma": DEFAULT_IP_NOISE_GAMMA,
             "face_mask_weight": DEFAULT_FACE_MASK_WEIGHT,
+            "captions_count": sum(1 for c in paired_captions if c),
         }
+
+
+# ---------------------------------------------------------------------------
+# GPU Subprocess Dependency Self-Check
+# ---------------------------------------------------------------------------
+
+_GPU_DEPS_CACHE: dict[str, Any] = {"ts": 0.0, "python": "", "result": None}
+_GPU_DEPS_CACHE_TTL_SEC = 30.0
+
+
+def _build_worker_env(include_hf_token: bool = False) -> dict[str, str]:
+    """Build subprocess environment with PLINTH_NATIVE_EXTRAS and repo root on PYTHONPATH."""
+    paths = get_paths()
+    extras_str = str(paths["native_extras"])
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PLINTH_NATIVE_EXTRAS"] = extras_str
+    parts = [extras_str, repo_root]
+    if env.get("PYTHONPATH"):
+        parts.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    if include_hf_token:
+        hf_tok = session_secrets.get_hf_token()
+        if hf_tok:
+            env["HF_TOKEN"] = hf_tok
+    return env
+
+
+def check_experimental_gpu_deps(
+    *,
+    force: bool = False,
+    python_bin: Optional[str] = None,
+) -> dict[str, Any]:
+    """Probe the GPU Python interpreter for cv2, torch, diffusers, and transformers."""
+    py_bin = python_bin or find_native_python()
+    now = time.monotonic()
+    cached = _GPU_DEPS_CACHE.get("result")
+    if (
+        not force
+        and cached is not None
+        and _GPU_DEPS_CACHE.get("python") == py_bin
+        and cached.get("ok") is True
+        and (now - float(_GPU_DEPS_CACHE.get("ts") or 0.0)) < _GPU_DEPS_CACHE_TTL_SEC
+    ):
+        return dict(cached)
+
+    probe_code = (
+        "import importlib, json\n"
+        "mods = ['cv2', 'torch', 'diffusers', 'transformers']\n"
+        "deps = {}\n"
+        "errors = {}\n"
+        "for m in mods:\n"
+        "    try:\n"
+        "        importlib.import_module(m)\n"
+        "        deps[m] = True\n"
+        "    except Exception as exc:\n"
+        "        deps[m] = False\n"
+        "        errors[m] = str(exc)\n"
+        "print(json.dumps({'deps': deps, 'errors': errors}))\n"
+    )
+    env = _build_worker_env(include_hf_token=False)
+    deps: dict[str, bool] = {m: False for m in REQUIRED_GPU_DEPS}
+    errors: dict[str, str] = {}
+    try:
+        proc = subprocess.run(
+            [py_bin, "-c", probe_code],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+        )
+        raw_out = (proc.stdout or "").strip().splitlines()
+        if raw_out:
+            parsed = json.loads(raw_out[-1])
+            for m in REQUIRED_GPU_DEPS:
+                deps[m] = bool((parsed.get("deps") or {}).get(m, False))
+            errors = dict(parsed.get("errors") or {})
+        else:
+            err_msg = (proc.stderr or f"probe exited with code {proc.returncode}").strip()
+            for m in REQUIRED_GPU_DEPS:
+                errors[m] = err_msg
+    except Exception as exc:
+        for m in REQUIRED_GPU_DEPS:
+            errors[m] = str(exc)
+
+    missing = [m for m in REQUIRED_GPU_DEPS if not deps.get(m, False)]
+    result = {
+        "ok": len(missing) == 0,
+        "python": py_bin,
+        "deps": deps,
+        "missing": missing,
+        "errors": errors,
+    }
+    _GPU_DEPS_CACHE["ts"] = now
+    _GPU_DEPS_CACHE["python"] = py_bin
+    _GPU_DEPS_CACHE["result"] = result
+    return dict(result)
 
 
 # ---------------------------------------------------------------------------
@@ -1339,8 +1494,61 @@ def _list_images_in_dir(directory: Path) -> list[Path]:
     )
 
 
-def resolve_dataset_images(dataset_kind: str, dataset_id: str) -> tuple[list[Path], str, str]:
-    """Resolve real training images and trigger word for a project or pod snapshot."""
+def _read_caption_file(img_path: Path, fallback: str = "") -> str:
+    txt_path = img_path.with_suffix(".txt")
+    if txt_path.is_file():
+        try:
+            text = txt_path.read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                return text
+        except OSError:
+            pass
+    return (fallback or "").strip()
+
+
+def _resolve_snapshot_dir(snapshot_id: str) -> Path:
+    safe = Path(snapshot_id).name
+    if not safe or safe in (".", "..") or "/" in snapshot_id or "\\" in snapshot_id:
+        raise ValueError("Invalid dataset snapshot id.")
+    snap_root = get_paths()["datasets"].resolve()
+    sdir = (snap_root / safe).resolve()
+    try:
+        sdir.relative_to(snap_root)
+    except Exception as exc:
+        raise ValueError("Invalid dataset snapshot id.") from exc
+    if not sdir.is_dir():
+        raise ValueError(f"Saved dataset snapshot '{snapshot_id}' not found.")
+    return sdir
+
+
+def _resolve_snapshot_image_dir(sdir: Path) -> Path:
+    for cand in (sdir / "dataset", sdir / "cropped", sdir / "images", sdir):
+        if _list_images_in_dir(cand):
+            return cand
+    return sdir / "dataset"
+
+
+def resolve_snapshot_thumbnail(snapshot_id: str, filename: str) -> Path:
+    """Safely resolve a thumbnail image file inside a saved pod dataset snapshot."""
+    sdir = _resolve_snapshot_dir(snapshot_id)
+    safe_file = Path(filename).name
+    if not safe_file or safe_file != filename or "/" in filename or "\\" in filename or safe_file in (".", ".."):
+        raise ValueError("Invalid snapshot image filename.")
+    if Path(safe_file).suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
+        raise ValueError("Unsupported snapshot image type.")
+    img_dir = _resolve_snapshot_image_dir(sdir).resolve()
+    target = (img_dir / safe_file).resolve()
+    try:
+        target.relative_to(img_dir)
+    except Exception as exc:
+        raise ValueError("Invalid snapshot thumbnail path.") from exc
+    if not target.is_file():
+        raise FileNotFoundError("Snapshot image not found.")
+    return target
+
+
+def resolve_dataset_items(dataset_kind: str, dataset_id: str) -> dict[str, Any]:
+    """Resolve cropped training images, captions, trigger word, and manifest hash."""
     kind = (dataset_kind or "project").strip().lower()
     did = (dataset_id or "").strip()
     if not did:
@@ -1350,41 +1558,106 @@ def resolve_dataset_images(dataset_kind: str, dataset_id: str) -> tuple[list[Pat
         project = project_store.load_project(did)
         if not project:
             raise ValueError(f"Trainer project '{did}' not found.")
-        pdir = project_store.project_dir(did)
-        imgs = _list_images_in_dir(pdir / "cropped")
-        if not imgs:
-            imgs = _list_images_in_dir(pdir / "raw")
+        cropped_raw = str(project.get("cropped_dir") or "").strip()
+        cdir = Path(cropped_raw) if cropped_raw else None
+        if cdir is None or not cdir.is_dir():
+            raise ValueError("Apply crops in LoRA Trainer Step 2 first.")
+
         trigger = str(project.get("trigger_word") or did).strip()
-        return imgs, trigger, str(project.get("name") or did)
+        label = str(project.get("name") or did).strip()
+
+        items: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+        for entry in (project.get("images") or []):
+            if not isinstance(entry, dict):
+                continue
+            cfname = str(entry.get("cropped_filename") or "").strip()
+            if not cfname or cfname in seen_names:
+                continue
+            fpath = cdir / cfname
+            if not fpath.is_file() or fpath.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
+                continue
+            seen_names.add(cfname)
+            cap = _read_caption_file(fpath, fallback=str(entry.get("caption") or ""))
+            items.append(
+                {
+                    "path": fpath,
+                    "caption": cap,
+                    "image_id": str(entry.get("id") or ""),
+                    "filename": cfname,
+                }
+            )
+
+        items.sort(key=lambda it: (str(it["filename"]).lower(), str(it["image_id"])))
+        if not items:
+            raise ValueError("Apply crops in LoRA Trainer Step 2 first.")
+
+        return {
+            "items": items,
+            "trigger_word": trigger,
+            "label": label,
+            "manifest_hash": compute_dataset_manifest_hash(items),
+        }
 
     if kind == "snapshot":
-        paths = get_paths()
-        snap_root = paths["datasets"].resolve()
-        sdir = (snap_root / did).resolve()
-        try:
-            sdir.relative_to(snap_root)
-        except Exception as exc:
-            raise ValueError("Invalid dataset snapshot id.") from exc
-        if not sdir.is_dir():
-            raise ValueError(f"Saved dataset snapshot '{did}' not found.")
-        imgs = _list_images_in_dir(sdir / "cropped")
-        if not imgs:
-            imgs = _list_images_in_dir(sdir / "images")
-        if not imgs:
-            imgs = _list_images_in_dir(sdir)
-        meta_path = sdir / "meta.json"
+        sdir = _resolve_snapshot_dir(did)
+        img_dir = _resolve_snapshot_image_dir(sdir)
+        img_paths = _list_images_in_dir(img_dir)
+
         trigger = did
         label = did
-        if meta_path.is_file():
+        manifest_caps: dict[str, str] = {}
+
+        manifest_path = sdir / "dataset_manifest.json"
+        if manifest_path.is_file():
             try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                trigger = str(meta.get("trigger_word") or did).strip()
-                label = str(meta.get("name") or did).strip()
-            except Exception:
-                pass
-        return imgs, trigger, label
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                proj_meta = manifest.get("project") if isinstance(manifest.get("project"), dict) else {}
+                trigger = str(proj_meta.get("trigger_word") or manifest.get("trigger_word") or did).strip()
+                label = str(manifest.get("snapshot_name") or proj_meta.get("name") or did).strip()
+                for im in (manifest.get("images") or []):
+                    if isinstance(im, dict):
+                        fn = str(im.get("cropped_filename") or im.get("filename") or "").strip()
+                        if fn:
+                            manifest_caps[fn] = str(im.get("caption_raw") or im.get("caption") or "").strip()
+            except Exception as exc:
+                logger.warning("Failed reading snapshot manifest for %s: %s", did, exc)
+        else:
+            meta_path = sdir / "meta.json"
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    trigger = str(meta.get("trigger_word") or did).strip()
+                    label = str(meta.get("name") or did).strip()
+                except Exception as exc:
+                    logger.warning("Failed reading snapshot meta.json for %s: %s", did, exc)
+
+        items = [
+            {
+                "path": p,
+                "caption": _read_caption_file(p, fallback=manifest_caps.get(p.name, "")),
+                "image_id": p.name,
+                "filename": p.name,
+            }
+            for p in img_paths
+        ]
+        if not items:
+            raise ValueError(f"Saved dataset snapshot '{did}' contains no images.")
+
+        return {
+            "items": items,
+            "trigger_word": trigger,
+            "label": label,
+            "manifest_hash": compute_dataset_manifest_hash(items),
+        }
 
     raise ValueError(f"Unsupported dataset kind: {dataset_kind}")
+
+
+def resolve_dataset_images(dataset_kind: str, dataset_id: str) -> tuple[list[Path], str, str]:
+    """Resolve real training images and trigger word for a project or pod snapshot."""
+    info = resolve_dataset_items(dataset_kind, dataset_id)
+    return [Path(it["path"]) for it in info["items"]], str(info["trigger_word"]), str(info["label"])
 
 
 def validate_dataset_photo_count(count: int) -> Optional[str]:
@@ -1399,108 +1672,302 @@ def validate_dataset_photo_count(count: int) -> Optional[str]:
     return None
 
 
+def _read_recommended_best_epoch(output_dir: Path) -> Optional[int]:
+    """Read SFace Auto Best-Epoch recommendation from <project>/output/epoch_scores.json."""
+    scores_file = output_dir / "epoch_scores.json"
+    if not scores_file.is_file():
+        return None
+    try:
+        sdata = json.loads(scores_file.read_text(encoding="utf-8"))
+        if sdata.get("recommended_best_epoch") is not None:
+            return int(sdata["recommended_best_epoch"])
+        scores = sdata.get("scores")
+        if isinstance(scores, dict) and scores:
+            best_k = max(scores.keys(), key=lambda k: float(scores[k]))
+            return int(best_k)
+    except Exception as exc:
+        logger.warning("Could not parse epoch_scores.json in %s: %s", output_dir, exc)
+    return None
+
+
+def _list_trained_project_loras(seen_paths: set[str]) -> list[dict[str, Any]]:
+    """Discover trained LoRAs saved in Trainer project output folders, with best-match first."""
+    found: list[dict[str, Any]] = []
+    try:
+        projects = project_store.list_projects()
+    except Exception as exc:
+        logger.warning("Failed listing projects for LoRA discovery: %s", exc)
+        return found
+
+    for proj in projects:
+        try:
+            slug = str(proj.get("slug") or "").strip()
+            if not slug:
+                continue
+            proj_name = str(proj.get("name") or slug).strip()
+            out_dir = project_store.project_dir(slug) / "output"
+            if not out_dir.is_dir():
+                continue
+            best_epoch = _read_recommended_best_epoch(out_dir)
+            ep_re = re.compile(rf"^{re.escape(slug)}-(\d{{6}})\.safetensors$")
+            sf_files = sorted(
+                (p for p in out_dir.glob("*.safetensors") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            max_ep = 0
+            for sf in sf_files:
+                m = ep_re.match(sf.name)
+                if m:
+                    max_ep = max(max_ep, int(m.group(1)))
+
+            for sf in sf_files:
+                try:
+                    rp = str(sf.resolve())
+                    if rp in seen_paths:
+                        continue
+                    seen_paths.add(rp)
+                    fam = str(
+                        detect_model_family(path=sf, filename=sf.name).get("family")
+                        or proj.get("model_family")
+                        or "sdxl"
+                    ).lower()
+                    m = ep_re.match(sf.name)
+                    ep_num: Optional[int] = int(m.group(1)) if m else None
+                    if ep_num is None and sf.name == f"{slug}.safetensors" and max_ep > 0:
+                        ep_num = max_ep + 1
+                    is_best = bool(best_epoch is not None and ep_num is not None and ep_num == best_epoch)
+                    if ep_num is not None and m:
+                        base_label = f"{proj_name} · Epoch {ep_num}"
+                    elif "ema" in sf.stem.lower():
+                        base_label = f"{proj_name} · {sf.stem} (EMA)"
+                    else:
+                        base_label = f"{proj_name} · {sf.stem}"
+                    display_label = f"★ {base_label} (Best match)" if is_best else base_label
+                    found.append(
+                        {
+                            "name": display_label,
+                            "filename": sf.name,
+                            "path": rp,
+                            "model_family": fam,
+                            "source": "project",
+                            "project_slug": slug,
+                            "project_name": proj_name,
+                            "epoch": ep_num,
+                            "is_best_match": is_best,
+                            "_mtime": sf.stat().st_mtime,
+                        }
+                    )
+                except Exception as exc:
+                    logger.warning("Skipping unreadable project LoRA %s: %s", sf, exc)
+        except Exception as exc:
+            logger.warning("Skipping project during LoRA discovery: %s", exc)
+
+    found.sort(
+        key=lambda item: (
+            0 if item.get("is_best_match") else 1,
+            -float(item.get("_mtime") or 0.0),
+            str(item.get("filename") or ""),
+        )
+    )
+    for item in found:
+        item.pop("_mtime", None)
+    return found
+
+
 def list_experimental_options() -> dict[str, Any]:
-    """Gather datasets, LoRAs, checkpoints + detected families, VRAM defaults, and ratings count."""
+    """Gather datasets, LoRAs, checkpoints + detected families, VRAM defaults, GPU deps, and ratings."""
     paths = get_paths()
 
     projects_out: list[dict[str, Any]] = []
-    for proj in project_store.list_projects():
-        slug = str(proj.get("slug") or "")
-        if not slug:
-            continue
-        imgs, trigger, label = resolve_dataset_images("project", slug)
-        thumbs = [f"/api/projects/{slug}/images/{p.name}" for p in imgs[:8]]
-        projects_out.append(
-            {
-                "id": slug,
-                "kind": "project",
-                "name": label,
-                "trigger_word": trigger,
-                "image_count": len(imgs),
-                "thumbnails": thumbs,
-            }
-        )
+    try:
+        raw_projects = project_store.list_projects()
+    except Exception as exc:
+        logger.warning("Failed listing projects for Experimental options: %s", exc)
+        raw_projects = []
+
+    for proj in raw_projects:
+        try:
+            slug = str(proj.get("slug") or "").strip()
+            if not slug:
+                continue
+            fallback_label = str(proj.get("name") or slug).strip()
+            fallback_trigger = str(proj.get("trigger_word") or slug).strip()
+            try:
+                ds_info = resolve_dataset_items("project", slug)
+                items = ds_info["items"]
+                trigger = ds_info["trigger_word"]
+                label = ds_info["label"]
+                thumbs = [
+                    f"/api/projects/{slug}/images/{it['image_id']}/cropped"
+                    for it in items[:8]
+                    if it.get("image_id")
+                ]
+                projects_out.append(
+                    {
+                        "id": slug,
+                        "kind": "project",
+                        "name": label,
+                        "trigger_word": trigger,
+                        "image_count": len(items),
+                        "thumbnails": thumbs,
+                        "needs_crops": False,
+                    }
+                )
+            except ValueError as exc:
+                if "Apply crops in LoRA Trainer Step 2 first." in str(exc):
+                    projects_out.append(
+                        {
+                            "id": slug,
+                            "kind": "project",
+                            "name": fallback_label,
+                            "trigger_word": fallback_trigger,
+                            "image_count": 0,
+                            "thumbnails": [],
+                            "needs_crops": True,
+                            "error": str(exc),
+                        }
+                    )
+                else:
+                    logger.warning("Skipping project '%s' in Experimental options: %s", slug, exc)
+        except Exception as exc:
+            logger.warning("Skipping broken project entry in Experimental options: %s", exc)
 
     snapshots_out: list[dict[str, Any]] = []
-    for snap in list_pod_snapshots():
-        sid = str(snap.get("id") or snap.get("slug") or "")
-        if not sid:
-            continue
+    try:
+        raw_snapshots = list_pod_snapshots()
+    except Exception as exc:
+        logger.warning("Failed listing snapshots for Experimental options: %s", exc)
+        raw_snapshots = []
+
+    for snap in raw_snapshots:
         try:
-            imgs, trigger, label = resolve_dataset_images("snapshot", sid)
-        except Exception:
-            imgs, trigger, label = [], sid, str(snap.get("name") or sid)
-        snapshots_out.append(
-            {
-                "id": sid,
-                "kind": "snapshot",
-                "name": label,
-                "trigger_word": trigger,
-                "image_count": len(imgs) if imgs else int(snap.get("image_count") or 0),
-                "thumbnails": [],
-            }
-        )
+            sid = str(snap.get("id") or snap.get("slug") or "").strip()
+            if not sid:
+                continue
+            try:
+                ds_info = resolve_dataset_items("snapshot", sid)
+                items = ds_info["items"]
+                trigger = ds_info["trigger_word"]
+                label = ds_info["label"]
+                thumbs = [
+                    f"/api/experimental/snapshot-thumb/{sid}/{it['filename']}"
+                    for it in items[:8]
+                ]
+            except Exception as exc:
+                logger.warning("Could not inspect snapshot '%s' images: %s", sid, exc)
+                items, trigger, label, thumbs = [], sid, str(snap.get("name") or sid), []
+            snapshots_out.append(
+                {
+                    "id": sid,
+                    "kind": "snapshot",
+                    "name": label,
+                    "trigger_word": trigger,
+                    "image_count": len(items) if items else int(snap.get("image_count") or 0),
+                    "thumbnails": thumbs,
+                }
+            )
+        except Exception as exc:
+            logger.warning("Skipping broken snapshot entry in Experimental options: %s", exc)
 
     checkpoints_out: list[dict[str, Any]] = []
     ckpt_dir = paths["checkpoints"]
     if ckpt_dir.is_dir():
         for p in sorted(ckpt_dir.rglob("*.safetensors")):
-            if not p.is_file():
+            try:
+                if not p.is_file():
+                    continue
+                rel = str(p.relative_to(ckpt_dir))
+                fam = detect_checkpoint_family(p)
+                checkpoints_out.append(
+                    {
+                        "name": rel,
+                        "filename": p.name,
+                        "path": str(p),
+                        "model_family": fam,
+                        "supported": fam in SUPPORTED_EXPERIMENTAL_FAMILIES,
+                    }
+                )
+            except Exception as exc:
+                logger.warning("Skipping unreadable checkpoint %s: %s", p, exc)
+
+    seen_paths: set[str] = set()
+    loras_out: list[dict[str, Any]] = _list_trained_project_loras(seen_paths)
+
+    try:
+        pref_targets = preference_store.list_lora_targets()
+    except Exception as exc:
+        logger.warning("Failed listing preference LoRA targets: %s", exc)
+        pref_targets = []
+
+    for t in pref_targets:
+        try:
+            raw_path = str(t.get("file_path") or t.get("path") or "").strip()
+            if not raw_path:
                 continue
-            rel = str(p.relative_to(ckpt_dir))
-            fam = detect_checkpoint_family(p)
-            checkpoints_out.append(
+            lp = Path(raw_path)
+            if not lp.is_file():
+                continue
+            rp = str(lp.resolve())
+            if rp in seen_paths:
+                continue
+            seen_paths.add(rp)
+            fam = str(detect_model_family(path=lp, filename=lp.name).get("family") or "sdxl").lower()
+            loras_out.append(
                 {
-                    "name": rel,
-                    "filename": p.name,
-                    "path": str(p),
+                    "name": str(t.get("label") or t.get("name") or lp.stem),
+                    "filename": lp.name,
+                    "path": rp,
                     "model_family": fam,
-                    "supported": fam in SUPPORTED_EXPERIMENTAL_FAMILIES,
+                    "source": str(t.get("source") or "loras"),
+                    "is_best_match": False,
                 }
             )
+        except Exception as exc:
+            logger.warning("Skipping broken LoRA target %s: %s", t, exc)
 
-    loras_out: list[dict[str, Any]] = []
-    seen_paths: set[str] = set()
-    for t in preference_store.list_lora_targets():
-        lp = Path(str(t.get("path") or ""))
-        if not lp.is_file() or str(lp.resolve()) in seen_paths:
-            continue
-        seen_paths.add(str(lp.resolve()))
-        fam = str(detect_model_family(path=lp, filename=lp.name).get("family") or "sdxl").lower()
-        loras_out.append(
-            {
-                "name": str(t.get("name") or lp.stem),
-                "filename": lp.name,
-                "path": str(lp),
-                "model_family": fam,
-                "source": str(t.get("source") or "loras"),
-            }
-        )
     lora_dir = paths["loras"]
     if lora_dir.is_dir():
         for p in sorted(lora_dir.rglob("*.safetensors")):
-            if not p.is_file() or str(p.resolve()) in seen_paths:
-                continue
-            seen_paths.add(str(p.resolve()))
-            fam = str(detect_model_family(path=p, filename=p.name).get("family") or "sdxl").lower()
-            loras_out.append(
-                {
-                    "name": p.stem,
-                    "filename": p.name,
-                    "path": str(p),
-                    "model_family": fam,
-                    "source": "loras",
-                }
-            )
+            try:
+                if not p.is_file():
+                    continue
+                rp = str(p.resolve())
+                if rp in seen_paths:
+                    continue
+                seen_paths.add(rp)
+                fam = str(detect_model_family(path=p, filename=p.name).get("family") or "sdxl").lower()
+                loras_out.append(
+                    {
+                        "name": p.stem,
+                        "filename": p.name,
+                        "path": rp,
+                        "model_family": fam,
+                        "source": "loras",
+                        "is_best_match": False,
+                    }
+                )
+            except Exception as exc:
+                logger.warning("Skipping unreadable LoRA %s: %s", p, exc)
 
-    gpu_info = detect_gpu()
+    try:
+        gpu_info = detect_gpu()
+    except Exception as exc:
+        logger.warning("GPU detection failed in Experimental options: %s", exc)
+        gpu_info = {"name": "Unknown", "vram_gb": 0.0}
     vram_gb = float(gpu_info.get("vram_gb") or 0.0)
     defaults = get_vram_tier_defaults(vram_gb)
 
-    pref_summary = preference_store.get_summary()
+    try:
+        pref_summary = preference_store.get_summary()
+    except Exception as exc:
+        logger.warning("Preference summary failed in Experimental options: %s", exc)
+        pref_summary = {}
     liked = int(pref_summary.get("liked_count") or 0)
     disliked = int(pref_summary.get("disliked_count") or 0)
     total_ratings = liked + disliked
+
+    gpu_deps = check_experimental_gpu_deps()
 
     return {
         "ok": True,
@@ -1511,6 +1978,7 @@ def list_experimental_options() -> dict[str, Any]:
         "checkpoints": checkpoints_out,
         "loras": loras_out,
         "gpu": gpu_info,
+        "gpu_deps": gpu_deps,
         "defaults": defaults,
         "ratings": {
             "total": total_ratings,
@@ -1523,30 +1991,596 @@ def list_experimental_options() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Experimental Loop Manager (Orchestrator + Persistence + Safe Stop/Rollback/Use)
+# Shared Loop Core (invoked by experimental_worker.py in GPU subprocess, or
+# in-process by CPU unit tests with an injected FakeExperimentalAdapter)
+# ---------------------------------------------------------------------------
+
+
+def _run_probes_with_adapter(
+    *,
+    adapter: ExperimentalWorkerAdapter,
+    run_dir: Path,
+    round_idx: int,
+    ckpt_path: Path,
+    lora_path: Optional[Path],
+    probe_specs: Sequence[dict[str, Any]],
+    real_centroid: np.ndarray,
+    offload_unet: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    probe_dir = run_dir / f"round_{round_idx:02d}" / "probes"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    out_by_w: dict[float, dict[str, Any]] = {}
+    for weight in (1.0, 0.7):
+        items: list[dict[str, Any]] = []
+        for idx, pspec in enumerate(probe_specs):
+            img = adapter.generate_image(
+                checkpoint_path=ckpt_path,
+                lora_path=lora_path,
+                lora_weight=weight,
+                spec=pspec,
+                offload_unet=offload_unet,
+            )
+            img.save(probe_dir / f"probe_w{int(weight * 10)}_{idx:02d}.png", format="PNG")
+            feat = adapter.analyze_image(img)
+            items.append(feat)
+        out_by_w[weight] = evaluate_probe_metrics(items, real_centroid)
+    return out_by_w[1.0], out_by_w[0.7]
+
+
+def run_experimental_loop_core(
+    *,
+    run_id: str,
+    run_dir: Path,
+    cfg: dict[str, Any],
+    real_items: Sequence[dict[str, Any]],
+    rated_pairs: Sequence[dict[str, Any]],
+    adapter: ExperimentalWorkerAdapter,
+    stop_event: threading.Event,
+    emit_event: Callable[[dict[str, Any]], None],
+) -> None:
+    """Execute the full Experimental Training loop and emit structured events."""
+    rdir = Path(run_dir)
+    rdir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = Path(cfg["checkpoint_path"])
+    family = str(cfg["model_family"])
+    trigger = str(cfg["trigger_word"])
+    offload_unet = bool(cfg["offload_unet"])
+    total_rounds = int(cfg["rounds"])
+    lora_base_name = str(cfg["lora_base_name"])
+
+    real_imgs = [Path(it["path"]) for it in real_items]
+    real_captions = [str(it.get("caption") or "") for it in real_items]
+    dataset_manifest_hash = str(cfg.get("dataset_manifest_hash") or compute_dataset_manifest_hash(real_items))
+
+    def emit_progress(
+        *,
+        round_idx: int,
+        phase: str,
+        phase_label: str,
+        progress: float,
+        progress_text: str,
+        eta_sec: Optional[int] = None,
+    ) -> None:
+        emit_event(
+            {
+                "event": "progress",
+                "current_round": int(round_idx),
+                "phase": phase,
+                "phase_label": phase_label,
+                "progress": round(float(max(0.0, min(1.0, progress))), 4),
+                "progress_text": progress_text,
+                "eta_sec": eta_sec,
+            }
+        )
+
+    adapter.ensure_ready()
+
+    emit_progress(
+        round_idx=0,
+        phase="initializing",
+        phase_label="Checking images",
+        progress=0.05,
+        progress_text=f"Analyzing {len(real_imgs)} real dataset photos…",
+    )
+    real_sface: list[np.ndarray] = []
+    real_mixed: list[np.ndarray] = []
+    real_clip: list[np.ndarray] = []
+    real_sharp: list[float] = []
+    real_sat: list[float] = []
+    for p in real_imgs:
+        with Image.open(p) as im:
+            rgb = ImageOps.exif_transpose(im).convert("RGB")
+        feat = adapter.analyze_image(rgb)
+        real_sharp.append(float(feat["sharpness"]))
+        real_sat.append(float(feat["saturation"]))
+        if feat.get("clip_emb") is not None:
+            real_clip.append(_l2_normalize(feat["clip_emb"]))
+        if feat.get("sface_emb") is not None:
+            sf = _l2_normalize(feat["sface_emb"])
+            real_sface.append(sf)
+            real_mixed.append(
+                build_mixed_embedding(feat["clip_emb"], sf, feat["latent_16x16"])
+            )
+    if not real_sface:
+        raise RuntimeError(
+            "YuNet/SFace could not detect a usable face in the real dataset photos."
+        )
+
+    real_centroid = _l2_normalize(np.mean(np.stack(real_sface, axis=0), axis=0))
+    real_cosines = [cosine_similarity(sf, real_centroid) for sf in real_sface]
+    real_image_stats = {
+        "mean_sharpness": float(np.mean(real_sharp)) if real_sharp else 0.0,
+        "mean_saturation": float(np.mean(real_sat)) if real_sat else 0.0,
+    }
+    buffer_embs: list[np.ndarray] = list(real_mixed)
+    spread_round0 = compute_embedding_spread(real_clip) or 0.5
+
+    current_lora_path: Optional[Path] = (
+        Path(cfg["starting_lora"]) if cfg.get("starting_lora") else None
+    )
+    r0_dir = rdir / "round_00"
+    r0_dir.mkdir(parents=True, exist_ok=True)
+    r0_lora = r0_dir / f"{lora_base_name}_r00.safetensors"
+    if cfg["start_mode"] == "scratch":
+        emit_progress(
+            round_idx=0,
+            phase="training",
+            phase_label="Training",
+            progress=0.1,
+            progress_text="Round 0 · Training initial LoRA from scratch (TE enabled)…",
+        )
+        r0_mhash = hashlib.sha256(f"{run_id}|r0|{dataset_manifest_hash}".encode("utf-8")).hexdigest()[:16]
+        adapter.train_round(
+            run_id=run_id,
+            round_idx=0,
+            checkpoint_path=ckpt_path,
+            starting_lora_path=None,
+            start_mode="scratch",
+            real_images=real_imgs,
+            synthetic_items=[],
+            out_lora_path=r0_lora,
+            out_resume_path=r0_dir / "resume_state.pt",
+            manifest_hash=r0_mhash,
+            rated_pairs=[],
+            offload_unet=offload_unet,
+            real_captions=real_captions,
+            trigger_word=trigger,
+            dataset_manifest_hash=dataset_manifest_hash,
+            stop_event=stop_event,
+        )
+        current_lora_path = r0_lora
+    elif current_lora_path and current_lora_path.is_file():
+        shutil.copy2(current_lora_path, r0_lora)
+        current_lora_path = r0_lora
+
+    probe_specs = build_probe_specs(family, trigger)
+    emit_progress(
+        round_idx=0,
+        phase="checking",
+        phase_label="Checking images",
+        progress=0.15,
+        progress_text="Running baseline held-out probes…",
+    )
+    r0_w10, r0_w07 = _run_probes_with_adapter(
+        adapter=adapter,
+        run_dir=rdir,
+        round_idx=0,
+        ckpt_path=ckpt_path,
+        lora_path=current_lora_path,
+        probe_specs=probe_specs,
+        real_centroid=real_centroid,
+        offload_unet=offload_unet,
+    )
+    round0_metrics = r0_w10
+    prev_metrics = r0_w10
+    spread_round0 = max(1e-6, float(r0_w10.get("diversity") or spread_round0))
+
+    r0_manifest = {
+        "run_id": run_id,
+        "round": 0,
+        "dataset_manifest_hash": dataset_manifest_hash,
+        "lora_path": str(current_lora_path) if current_lora_path else "",
+        "probes_w10": r0_w10,
+        "probes_w07": r0_w07,
+        "rolled_back": False,
+        "created_at": _utc_now_iso(),
+    }
+    (r0_dir / "manifest.json").write_text(json.dumps(r0_manifest, indent=2), encoding="utf-8")
+
+    emit_event(
+        {
+            "event": "snapshot",
+            "round": 0,
+            "identity_mean": r0_w10["identity_mean"],
+            "diversity": r0_w10["diversity"],
+            "rolled_back": False,
+            "snapshot": {
+                "round": 0,
+                "identity_mean": r0_w10["identity_mean"],
+                "identity_pass_rate": r0_w10["identity_pass_rate"],
+                "diversity": r0_w10["diversity"],
+                "probes_w07": r0_w07,
+                "kept": 0,
+                "rejected": 0,
+                "rolled_back": False,
+                "rollback_reasons": [],
+                "is_current": True,
+                "is_best": True,
+                "inactive": False,
+                "lora_path": str(current_lora_path) if current_lora_path else "",
+            },
+        }
+    )
+
+    history_rounds: list[dict[str, Any]] = []
+    accepted_synthetic_pool: list[dict[str, Any]] = []
+    active_round = 0
+
+    for r_idx in range(1, total_rounds + 1):
+        if stop_event.is_set():
+            break
+
+        round_dir = rdir / f"round_{r_idx:02d}"
+        cand_dir = round_dir / "candidates"
+        cand_dir.mkdir(parents=True, exist_ok=True)
+
+        specs = sample_round_prompts(
+            run_id=run_id,
+            round_idx=r_idx,
+            count=int(cfg["candidates_per_round"]),
+            trigger=trigger,
+            family=family,
+            base_resolution=str(cfg["resolution"]),
+        )
+        raw_candidates: list[dict[str, Any]] = []
+        cand_ui_records: list[dict[str, Any]] = []
+        for idx, spec in enumerate(specs):
+            if stop_event.is_set():
+                break
+            emit_progress(
+                round_idx=r_idx,
+                phase="generating",
+                phase_label="Making images",
+                progress=(idx / max(1, len(specs))) * 0.45,
+                progress_text=f"Making images · {idx + 1} of {len(specs)}",
+            )
+            img = adapter.generate_image(
+                checkpoint_path=ckpt_path,
+                lora_path=current_lora_path,
+                lora_weight=float(spec["lora_weight"]),
+                spec=spec,
+                offload_unet=offload_unet,
+            )
+            fname = f"r{r_idx:02d}_c{idx:03d}.png"
+            fpath = cand_dir / fname
+            img.save(fpath, format="PNG")
+            feat = adapter.analyze_image(img)
+            feat["id"] = fname
+            feat["file"] = fname
+            feat["path"] = str(fpath)
+            feat["url"] = f"/api/experimental/candidate/{run_id}/{fname}"
+            feat["prompt"] = spec["prompt"]
+            feat["seed"] = spec["seed"]
+            feat["lora_weight"] = spec["lora_weight"]
+            feat["user_rating"] = None
+            raw_candidates.append(feat)
+
+        if stop_event.is_set() and not raw_candidates:
+            break
+
+        emit_progress(
+            round_idx=r_idx,
+            phase="checking",
+            phase_label="Checking images",
+            progress=0.50,
+            progress_text=f"Checking images · {len(raw_candidates)} candidates",
+        )
+        spread_now = float(prev_metrics.get("diversity") or spread_round0)
+        gate_out = evaluate_candidates_gates(
+            raw_candidates,
+            real_centroid=real_centroid,
+            real_cosines=real_cosines,
+            buffer_embeddings=buffer_embs,
+            pref_strength=str(cfg["pref_strength"]),
+            pref_source=str(cfg["pref_source"]),
+            spread_now=spread_now,
+            spread_round0=spread_round0,
+            accept_max=int(cfg["accept_max"]),
+        )
+
+        by_id = {c["id"]: c for c in raw_candidates}
+        accepted_this_round: list[dict[str, Any]] = []
+        for res in gate_out["results"]:
+            c = by_id[res["id"]]
+            ui_rec = {
+                "id": res["id"],
+                "round": r_idx,
+                "file": c["file"],
+                "url": c["url"],
+                "accepted": bool(res["accepted"]),
+                "reason": res["reason"],
+                "reason_label": res["reason_label"],
+                "identity_cosine": res["identity_cosine"],
+                "surprise": res["surprise"],
+                "final_score": res["final_score"],
+                "loss_weight": res["loss_weight"],
+            }
+            cand_ui_records.append(ui_rec)
+            if res["accepted"]:
+                accepted_this_round.append(
+                    {
+                        "path": c["path"],
+                        "prompt": c["prompt"],
+                        "loss_weight": res["loss_weight"],
+                        "identity_cosine": res["identity_cosine"],
+                    }
+                )
+                buffer_embs.append(
+                    build_mixed_embedding(c["clip_emb"], c["sface_emb"], c["latent_16x16"])
+                )
+
+        emit_event({"event": "candidates", "candidates": cand_ui_records})
+
+        stop_early_pre, pre_reason = check_early_stop(
+            history_rounds, gate_out["passed_gates_count"]
+        )
+        if stop_early_pre and pre_reason == "fewer_than_4_candidates":
+            manifest = {
+                "run_id": run_id,
+                "round": r_idx,
+                "gate_stats": gate_out,
+                "early_stop": True,
+                "early_stop_reason": pre_reason,
+                "created_at": _utc_now_iso(),
+            }
+            (round_dir / "manifest.json").write_text(
+                json.dumps(manifest, indent=2), encoding="utf-8"
+            )
+            emit_event(
+                {
+                    "event": "finished",
+                    "status": "completed",
+                    "banner": (
+                        f"Stopped early in Round {r_idx}: fewer than 4 candidates passed the identity and variety checks."
+                    ),
+                }
+            )
+            return
+
+        if stop_event.is_set():
+            break
+
+        accepted_synthetic_pool.extend(accepted_this_round)
+        max_syn = max_synthetic_count_for_mix(len(real_imgs), int(cfg["synthetic_cap_pct"]))
+        active_synthetic = accepted_synthetic_pool[-max_syn:] if max_syn > 0 else []
+
+        emit_progress(
+            round_idx=r_idx,
+            phase="training",
+            phase_label="Training",
+            progress=0.60,
+            progress_text=f"Training · Round {r_idx} of {total_rounds}",
+        )
+        manifest_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "round": r_idx,
+                    "dataset_manifest_hash": dataset_manifest_hash,
+                    "accepted": [x["path"] for x in active_synthetic],
+                    "cap": cfg["synthetic_cap_pct"],
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+        out_lora = round_dir / f"{lora_base_name}_r{r_idx:02d}.safetensors"
+        out_resume = round_dir / "resume_state.pt"
+        train_meta = adapter.train_round(
+            run_id=run_id,
+            round_idx=r_idx,
+            checkpoint_path=ckpt_path,
+            starting_lora_path=current_lora_path,
+            start_mode=str(cfg["start_mode"]),
+            real_images=real_imgs,
+            synthetic_items=active_synthetic,
+            out_lora_path=out_lora,
+            out_resume_path=out_resume,
+            manifest_hash=manifest_hash,
+            rated_pairs=rated_pairs,
+            offload_unet=offload_unet,
+            real_captions=real_captions,
+            trigger_word=trigger,
+            dataset_manifest_hash=dataset_manifest_hash,
+            on_step=lambda cur, tot: emit_progress(
+                round_idx=r_idx,
+                phase="training",
+                phase_label="Training",
+                progress=0.60 + 0.25 * (cur / max(1, tot)),
+                progress_text=f"Training · Step {cur} of {tot}",
+            ),
+            stop_event=stop_event,
+        )
+
+        emit_progress(
+            round_idx=r_idx,
+            phase="saving",
+            phase_label="Saving round",
+            progress=0.90,
+            progress_text="Saving round · evaluating held-out probes",
+        )
+        curr_w10, curr_w07 = _run_probes_with_adapter(
+            adapter=adapter,
+            run_dir=rdir,
+            round_idx=r_idx,
+            ckpt_path=ckpt_path,
+            lora_path=out_lora,
+            probe_specs=probe_specs,
+            real_centroid=real_centroid,
+            offload_unet=offload_unet,
+        )
+        should_rb, rb_reasons = check_rollback(
+            prev_metrics=prev_metrics,
+            curr_metrics=curr_w10,
+            round0_metrics=round0_metrics,
+            real_image_stats=real_image_stats,
+        )
+
+        id_gain = float(curr_w10["identity_mean"]) - float(prev_metrics["identity_mean"])
+        prev_div = max(1e-6, float(prev_metrics["diversity"]))
+        div_gain_pct = (float(curr_w10["diversity"]) - float(prev_metrics["diversity"])) / prev_div
+
+        round_record = {
+            "round": r_idx,
+            "rolled_back": should_rb,
+            "rollback_reasons": rb_reasons,
+            "identity_gain": round(id_gain, 5),
+            "diversity_gain_pct": round(div_gain_pct, 5),
+        }
+        history_rounds.append(round_record)
+
+        if not should_rb:
+            current_lora_path = out_lora
+            prev_metrics = curr_w10
+            active_round = r_idx
+
+        manifest = {
+            "run_id": run_id,
+            "round": r_idx,
+            "dataset_manifest_hash": dataset_manifest_hash,
+            "manifest_hash": manifest_hash,
+            "train_meta": train_meta,
+            "gate_stats": {
+                "passed_gates_count": gate_out["passed_gates_count"],
+                "accepted_count": gate_out["accepted_count"],
+                "rejected_count": gate_out["rejected_count"],
+                "reason_counts": gate_out["reason_counts"],
+                "rel_threshold": gate_out["rel_threshold"],
+                "surprise_p35": gate_out["surprise_p35"],
+                "surprise_p90": gate_out["surprise_p90"],
+            },
+            "candidates": cand_ui_records,
+            "probes_w10": curr_w10,
+            "probes_w07": curr_w07,
+            "rolled_back": should_rb,
+            "rollback_reasons": rb_reasons,
+            "lora_path": str(out_lora),
+            "created_at": _utc_now_iso(),
+        }
+        (round_dir / "manifest.json").write_text(
+            json.dumps(manifest, indent=2), encoding="utf-8"
+        )
+
+        emit_event(
+            {
+                "event": "snapshot",
+                "round": r_idx,
+                "identity_mean": curr_w10["identity_mean"],
+                "diversity": curr_w10["diversity"],
+                "rolled_back": should_rb,
+                "snapshot": {
+                    "round": r_idx,
+                    "identity_mean": curr_w10["identity_mean"],
+                    "identity_pass_rate": curr_w10["identity_pass_rate"],
+                    "diversity": curr_w10["diversity"],
+                    "probes_w07": curr_w07,
+                    "kept": gate_out["accepted_count"],
+                    "rejected": gate_out["rejected_count"],
+                    "rolled_back": should_rb,
+                    "rollback_reasons": rb_reasons,
+                    "is_current": not should_rb,
+                    "is_best": False,
+                    "inactive": False,
+                    "lora_path": str(out_lora),
+                },
+            }
+        )
+
+        stop_early, stop_reason = check_early_stop(
+            history_rounds, gate_out["passed_gates_count"]
+        )
+        if stop_early:
+            emit_event(
+                {
+                    "event": "finished",
+                    "status": "completed",
+                    "banner": (
+                        f"Stopped early after Round {r_idx} ({stop_reason.replace('_', ' ')}). "
+                        f"Pick a round to use."
+                    ),
+                }
+            )
+            return
+
+    if stop_event.is_set():
+        emit_event(
+            {
+                "event": "finished",
+                "status": "stopped",
+                "banner": f"Stopped after Round {active_round}.",
+            }
+        )
+    else:
+        emit_event(
+            {
+                "event": "finished",
+                "status": "completed",
+                "banner": f"Finished {total_rounds} rounds. Pick a round to use.",
+            }
+        )
+
+
+# ---------------------------------------------------------------------------
+# Experimental Loop Manager (Orchestrator + GPU Subprocess + Persistence)
 # ---------------------------------------------------------------------------
 
 
 class ExperimentalLoopManager:
-    """Manages Experimental Training runs, round snapshots, rollback, and export."""
+    """Manages Experimental Training runs, GPU subprocess, rollback, and export."""
 
     def __init__(self, adapter: Optional[ExperimentalWorkerAdapter] = None) -> None:
         self._lock = threading.RLock()
-        self._adapter: ExperimentalWorkerAdapter = adapter or ExperimentalWorkerAdapter()
+        self._adapter: Optional[ExperimentalWorkerAdapter] = adapter
+        self._worker_python_override: Optional[str] = None
+        self._worker_script_override: Optional[Path] = None
         self._stop_event = threading.Event()
+        self._stop_flag: Optional[Path] = None
+        self._proc: Optional[subprocess.Popen[str]] = None
         self._thread: Optional[threading.Thread] = None
         self._state: Optional[dict[str, Any]] = None
 
-    def set_adapter(self, adapter: ExperimentalWorkerAdapter) -> None:
+    def set_adapter(self, adapter: Optional[ExperimentalWorkerAdapter]) -> None:
         with self._lock:
             self._adapter = adapter
+
+    def set_worker_override(
+        self,
+        *,
+        python_bin: Optional[str] = None,
+        worker_script: Optional[Path] = None,
+    ) -> None:
+        with self._lock:
+            self._worker_python_override = python_bin
+            self._worker_script_override = worker_script
 
     def reset_for_tests(self) -> None:
         with self._lock:
             self._stop_event.set()
+            proc = self._proc
+            stop_flag = self._stop_flag
+            self._proc = None
+            self._stop_flag = None
             self._thread = None
             self._state = None
+            self._adapter = None
+            self._worker_python_override = None
+            self._worker_script_override = None
             self._stop_event.clear()
+        if proc is not None and proc.poll() is None:
+            self._kill_process_group(proc, signal.SIGKILL)
+        if stop_flag is not None:
+            try:
+                stop_flag.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _exp_root(self) -> Path:
         root = get_paths()["experimental"]
@@ -1596,7 +2630,8 @@ class ExperimentalLoopManager:
                 return None
             data = json.loads(sp.read_text(encoding="utf-8"))
             if data.get("status") in ("running", "stopping") and not (
-                self._thread and self._thread.is_alive()
+                (self._thread and self._thread.is_alive())
+                or (self._proc and self._proc.poll() is None)
             ):
                 data["status"] = "stopped"
                 data["banner"] = "Previous run was interrupted by a restart. Completed rounds are preserved."
@@ -1606,6 +2641,8 @@ class ExperimentalLoopManager:
 
     def is_active(self) -> bool:
         with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return True
             if self._thread is not None and self._thread.is_alive():
                 return True
             return bool(self._state and self._state.get("status") in ("running", "stopping"))
@@ -1648,7 +2685,7 @@ class ExperimentalLoopManager:
             return out
 
     def start(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Validate configuration, acquire GPU lock, and start the background loop."""
+        """Validate configuration, acquire GPU lock, and launch the GPU worker subprocess."""
         with self._lock:
             if self.is_active():
                 raise GpuBusyError(
@@ -1659,8 +2696,12 @@ class ExperimentalLoopManager:
 
         ds_kind = str(payload.get("dataset_kind") or "project").strip().lower()
         ds_id = str(payload.get("dataset_id") or "").strip()
-        real_imgs, trigger_default, ds_label = resolve_dataset_images(ds_kind, ds_id)
-        ds_err = validate_dataset_photo_count(len(real_imgs))
+        ds_info = resolve_dataset_items(ds_kind, ds_id)
+        real_items = ds_info["items"]
+        trigger_default = str(ds_info["trigger_word"])
+        ds_label = str(ds_info["label"])
+        dataset_manifest_hash = str(ds_info["manifest_hash"])
+        ds_err = validate_dataset_photo_count(len(real_items))
         if ds_err:
             raise ValueError(ds_err)
 
@@ -1700,6 +2741,16 @@ class ExperimentalLoopManager:
             starting_lora_path = cand_p.resolve()
             lora_base_name = _safe_stem(starting_lora_path.stem)
 
+        # In production subprocess mode, fail fast if GPU Python is missing required deps.
+        if self._adapter is None and self._worker_script_override is None:
+            dep_info = check_experimental_gpu_deps(python_bin=self._worker_python_override)
+            if not dep_info.get("ok"):
+                missing = ", ".join(dep_info.get("missing") or [])
+                raise AuxModelUnavailableError(
+                    f"Missing GPU runtime dependencies ({missing}) in {dep_info.get('python')}. "
+                    "Restart the pod so startup installs them."
+                )
+
         gpu_info = detect_gpu()
         tier_defaults = get_vram_tier_defaults(float(gpu_info.get("vram_gb") or 0.0))
         rounds = max(1, min(MAX_ROUNDS, int(payload.get("rounds") or tier_defaults["rounds"])))
@@ -1719,30 +2770,30 @@ class ExperimentalLoopManager:
             pref_strength = "medium"
 
         if pref_source == "ratings":
-            ps = preference_store.get_summary()
-            liked = int(ps.get("liked_count") or 0)
-            disliked = int(ps.get("disliked_count") or 0)
+            pref_summary = preference_store.get_summary()
+            liked = int(pref_summary.get("liked_count") or 0)
+            disliked = int(pref_summary.get("disliked_count") or 0)
             if liked < 5 or disliked < 5:
                 raise ValueError(
                     f"You have {liked} 👍 and {disliked} 👎. Rate more images in Generate, or use Auto."
                 )
 
-        trigger = str(payload.get("trigger_word") or trigger_default or "subject").strip()
         run_id = f"exp_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-
         gpu_coordinator.acquire_for_heavy_task("experimental", detail=run_id)
 
-        config_record = {
+        trigger = str(payload.get("trigger_word") or trigger_default).strip() or "ohwx"
+        cfg = {
             "dataset_kind": ds_kind,
             "dataset_id": ds_id,
             "dataset_label": ds_label,
-            "dataset_count": len(real_imgs),
+            "dataset_count": len(real_items),
+            "dataset_manifest_hash": dataset_manifest_hash,
             "trigger_word": trigger,
-            "checkpoint": ckpt_path.name,
+            "checkpoint": ckpt_name,
             "checkpoint_path": str(ckpt_path),
             "model_family": family,
             "start_mode": start_mode,
-            "starting_lora": str(starting_lora_path) if starting_lora_path else None,
+            "starting_lora": str(starting_lora_path) if starting_lora_path else "",
             "lora_base_name": lora_base_name,
             "rounds": rounds,
             "candidates_per_round": candidates_per_round,
@@ -1754,6 +2805,12 @@ class ExperimentalLoopManager:
             "offload_unet": bool(tier_defaults["offload_unet"]),
         }
 
+        rated_pairs = list(
+            preference_store.build_dpo_pairs()
+            if hasattr(preference_store, "build_dpo_pairs")
+            else []
+        )
+
         with self._lock:
             self._stop_event.clear()
             self._state = {
@@ -1761,78 +2818,328 @@ class ExperimentalLoopManager:
                 "status": "running",
                 "started_at": _utc_now_iso(),
                 "finished_at": None,
+                "config": cfg,
                 "current_round": 0,
                 "total_rounds": rounds,
                 "active_round": 0,
                 "best_round": None,
                 "phase": "initializing",
-                "phase_label": "Checking models",
+                "phase_label": "Checking images",
                 "progress": 0.0,
-                "progress_text": "Loading identity and vision models…",
+                "progress_text": "Starting Experimental Training…",
                 "eta_sec": None,
                 "banner": "",
                 "error": "",
-                "config": config_record,
                 "candidates": [],
                 "trends": {"rounds": [], "identity": [], "diversity": []},
                 "snapshots": [],
             }
             self._save_state_locked()
-            t = threading.Thread(
-                target=self._run_loop,
-                args=(run_id, config_record, real_imgs),
-                daemon=True,
-                name=f"plinth-exp-{run_id}",
-            )
-            self._thread = t
-            t.start()
+
+            if self._adapter is not None:
+                t = threading.Thread(
+                    target=self._run_inprocess,
+                    args=(run_id, cfg, real_items, rated_pairs),
+                    daemon=True,
+                )
+                self._thread = t
+                t.start()
+            else:
+                try:
+                    self._launch_worker_subprocess_locked(run_id, cfg, real_items, rated_pairs)
+                except Exception as exc:
+                    self._state["status"] = "error"
+                    self._state["finished_at"] = _utc_now_iso()
+                    self._state["error"] = str(exc)
+                    self._state["banner"] = str(exc)
+                    self._save_state_locked()
+                    gpu_coordinator.release_heavy_task("experimental")
+                    raise
 
         return self.get_status()
 
-    def stop(self) -> dict[str, Any]:
-        """Request a graceful stop after the current step/image/save."""
+    def _launch_worker_subprocess_locked(
+        self,
+        run_id: str,
+        cfg: dict[str, Any],
+        real_items: Sequence[dict[str, Any]],
+        rated_pairs: Sequence[dict[str, Any]],
+    ) -> None:
+        rdir = self._run_dir(run_id)
+        rdir.mkdir(parents=True, exist_ok=True)
+        stop_flag = Path(tempfile.gettempdir()) / f"plinth_exp_stop_{run_id}_{os.getpid()}.flag"
+        try:
+            stop_flag.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self._stop_flag = stop_flag
+
+        worker_cfg_path = rdir / "worker_config.json"
+        worker_payload = {
+            "run_id": run_id,
+            "run_dir": str(rdir),
+            "cfg": cfg,
+            "real_items": [
+                {"path": str(it["path"]), "caption": str(it.get("caption") or "")}
+                for it in real_items
+            ],
+            "rated_pairs": rated_pairs,
+            "aux_dir": str(get_paths()["aux_models"]),
+            "stop_flag": str(stop_flag),
+        }
+        worker_cfg_path.write_text(json.dumps(worker_payload, indent=2), encoding="utf-8")
+
+        py_bin = self._worker_python_override or find_native_python()
+        worker_script = (
+            self._worker_script_override
+            or (Path(__file__).resolve().parent / "experimental_worker.py")
+        )
+        cmd = [py_bin, "-u", str(worker_script), "--config", str(worker_cfg_path)]
+        env = _build_worker_env(include_hf_token=True)
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=env,
+            start_new_session=True,
+        )
+        self._proc = proc
+        t = threading.Thread(
+            target=self._monitor_worker_process,
+            args=(run_id, proc, stop_flag),
+            daemon=True,
+        )
+        self._thread = t
+        t.start()
+
+    def _handle_worker_event(self, ev: dict[str, Any]) -> None:
+        etype = str(ev.get("event") or "")
         with self._lock:
             if not self._state:
-                return self.get_status()
-            if self._state.get("status") == "running":
-                self._stop_event.set()
-                self._state["status"] = "stopping"
-                self._state["banner"] = "Stopping after the current step. Your finished rounds are kept."
+                return
+            if etype == "progress":
+                self._state["current_round"] = int(ev.get("current_round") or 0)
+                self._state["phase"] = str(ev.get("phase") or "")
+                self._state["phase_label"] = str(ev.get("phase_label") or "")
+                self._state["progress"] = round(float(max(0.0, min(1.0, float(ev.get("progress") or 0.0)))), 4)
+                self._state["progress_text"] = str(ev.get("progress_text") or "")
+                self._state["eta_sec"] = ev.get("eta_sec")
                 self._save_state_locked()
+            elif etype == "candidates":
+                cands = ev.get("candidates") or []
+                if isinstance(cands, list):
+                    self._state["candidates"].extend(cands)
+                    self._save_state_locked()
+            elif etype == "snapshot":
+                r_idx = int(ev.get("round") or 0)
+                snap_entry = ev.get("snapshot")
+                should_rb = bool(ev.get("rolled_back"))
+                self._state["trends"]["rounds"].append(r_idx)
+                self._state["trends"]["identity"].append(ev.get("identity_mean"))
+                self._state["trends"]["diversity"].append(ev.get("diversity"))
+                if not should_rb:
+                    for s in self._state["snapshots"]:
+                        s["is_current"] = False
+                    self._state["active_round"] = r_idx
+                if isinstance(snap_entry, dict):
+                    self._state["snapshots"].append(snap_entry)
+                valid_snaps = [s for s in self._state["snapshots"] if not s.get("rolled_back")]
+                if valid_snaps:
+                    best = max(valid_snaps, key=lambda s: float(s.get("identity_mean") or 0.0))
+                    for s in self._state["snapshots"]:
+                        s["is_best"] = (s.get("round") == best.get("round"))
+                    self._state["best_round"] = best.get("round")
+                self._save_state_locked()
+            elif etype == "finished":
+                self._state["finished_at"] = _utc_now_iso()
+                self._state["progress"] = 1.0
+                self._state["status"] = str(ev.get("status") or "completed")
+                self._state["banner"] = str(ev.get("banner") or "")
+                self._save_state_locked()
+            elif etype == "error":
+                self._state["finished_at"] = _utc_now_iso()
+                self._state["status"] = "error"
+                msg = str(ev.get("error") or "Experimental Training worker failed.")
+                self._state["error"] = msg
+                self._state["banner"] = msg
+                self._save_state_locked()
+
+    def _monitor_worker_process(
+        self,
+        run_id: str,
+        proc: subprocess.Popen[str],
+        stop_flag: Path,
+    ) -> None:
+        tail_lines: list[str] = []
+        try:
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    if line.startswith("PLINTH_EVENT:"):
+                        try:
+                            ev = json.loads(line[len("PLINTH_EVENT:"):])
+                            self._handle_worker_event(ev)
+                        except Exception as exc:
+                            logger.warning("Malformed experimental worker event: %s", exc)
+                    elif line:
+                        tail_lines.append(line)
+                        if len(tail_lines) > 30:
+                            tail_lines.pop(0)
+            rc = proc.wait()
+            with self._lock:
+                if self._state and self._state.get("run_id") == run_id:
+                    cur_status = self._state.get("status")
+                    if cur_status in ("running", "stopping"):
+                        self._state["finished_at"] = _utc_now_iso()
+                        if self._stop_event.is_set() or cur_status == "stopping":
+                            self._state["status"] = "stopped"
+                            self._state["banner"] = (
+                                f"Stopped after Round {self._state.get('active_round', 0)}."
+                            )
+                        elif rc != 0:
+                            msg = tail_lines[-1] if tail_lines else f"Experimental worker exited with code {rc}."
+                            self._state["status"] = "error"
+                            self._state["error"] = msg
+                            self._state["banner"] = msg
+                        else:
+                            self._state["status"] = "completed"
+                            self._state["progress"] = 1.0
+                        self._save_state_locked()
+        except Exception as exc:
+            with self._lock:
+                if self._state and self._state.get("run_id") == run_id:
+                    self._state["status"] = "error"
+                    self._state["finished_at"] = _utc_now_iso()
+                    self._state["error"] = str(exc)
+                    self._state["banner"] = str(exc)
+                    self._save_state_locked()
+        finally:
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+                if self._stop_flag is stop_flag:
+                    self._stop_flag = None
+            try:
+                stop_flag.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                gpu_coordinator.release_heavy_task("experimental")
+            except Exception:
+                pass
+
+    def _run_inprocess(
+        self,
+        run_id: str,
+        cfg: dict[str, Any],
+        real_items: Sequence[dict[str, Any]],
+        rated_pairs: Sequence[dict[str, Any]],
+    ) -> None:
+        rdir = self._run_dir(run_id)
+        adapter = self._adapter
+        try:
+            if adapter is None:
+                raise RuntimeError("No adapter configured.")
+            run_experimental_loop_core(
+                run_id=run_id,
+                run_dir=rdir,
+                cfg=cfg,
+                real_items=real_items,
+                rated_pairs=rated_pairs,
+                adapter=adapter,
+                stop_event=self._stop_event,
+                emit_event=self._handle_worker_event,
+            )
+        except Exception as exc:
+            self._handle_worker_event({"event": "error", "error": str(exc)})
+        finally:
+            try:
+                gpu_coordinator.release_heavy_task("experimental")
+            except Exception:
+                pass
+
+    @staticmethod
+    def _kill_process_group(proc: subprocess.Popen[str], sig: int) -> None:
+        try:
+            os.killpg(os.getpgid(proc.pid), sig)
+        except Exception:
+            try:
+                proc.send_signal(sig)
+            except Exception:
+                pass
+
+    def _escalate_stop(self, proc: subprocess.Popen[str]) -> None:
+        try:
+            proc.wait(timeout=10)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        if proc.poll() is None:
+            self._kill_process_group(proc, signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            self._kill_process_group(proc, signal.SIGKILL)
+
+    def stop(self) -> dict[str, Any]:
+        proc_to_watch: Optional[subprocess.Popen[str]] = None
+        with self._lock:
+            self._stop_event.set()
+            if self._stop_flag is not None:
+                try:
+                    self._stop_flag.write_text("stop\n", encoding="utf-8")
+                except OSError:
+                    pass
+            if self._proc is not None and self._proc.poll() is None:
+                proc_to_watch = self._proc
+            if self._state and self._state.get("status") == "running":
+                self._state["status"] = "stopping"
+                self._state["progress_text"] = "Stopping after the current step…"
+                self._save_state_locked()
+        if proc_to_watch is not None:
+            threading.Thread(
+                target=self._escalate_stop,
+                args=(proc_to_watch,),
+                daemon=True,
+            ).start()
         return self.get_status()
 
     def rollback(self, round_num: int) -> dict[str, Any]:
-        """Roll back the active pointer to a saved round; later rounds stay saved but inactive."""
+        """Set active LoRA to round_num and mark later rounds inactive (without deleting them)."""
         with self._lock:
             if self.is_active():
-                raise ValueError("Cannot roll back while Experimental Training is running.")
+                raise ValueError("Stop the active run before rolling back.")
             if self._state is None:
                 self._state = self._load_latest_state_locked()
             if not self._state:
-                raise ValueError("No Experimental Training run available to roll back.")
+                raise ValueError("No Experimental Training run to roll back.")
             snaps = self._state.get("snapshots") or []
             target = next((s for s in snaps if int(s.get("round", -1)) == int(round_num)), None)
             if not target:
                 raise ValueError(f"Round {round_num} snapshot not found.")
-
+            self._state["active_round"] = int(round_num)
+            self._state["status"] = "rolled_back"
+            self._state["banner"] = (
+                f"Rolled back to Round {round_num}. Later rounds stay saved on disk."
+            )
             for s in snaps:
                 r = int(s.get("round", 0))
                 s["is_current"] = (r == int(round_num))
                 s["inactive"] = (r > int(round_num))
-            self._state["active_round"] = int(round_num)
-            self._state["status"] = "rolled_back"
-            self._state["banner"] = (
-                f"Rolled back to Round {round_num}. Later rounds are kept but marked inactive."
-            )
             self._save_state_locked()
         return self.get_status()
 
     def use_round(self, round_num: int, target_name: str = "") -> dict[str, Any]:
-        """Copy the chosen round's EMA snapshot into loras/ as <name>_rN.safetensors.
-
-        NEVER overwrites the original LoRA or any existing file.
-        """
+        """Copy the chosen round's LoRA into /workspace/models/loras/ as a new file."""
         with self._lock:
+            if self.is_active():
+                raise ValueError("Wait for the run to stop before saving a round.")
             if self._state is None:
                 self._state = self._load_latest_state_locked()
             if not self._state:
@@ -1843,585 +3150,38 @@ class ExperimentalLoopManager:
                 raise ValueError(f"Round {round_num} snapshot not found.")
             src = Path(str(target.get("lora_path") or ""))
             if not src.is_file():
-                raise ValueError(f"Round {round_num} LoRA file is missing on disk.")
-            base_name = _safe_stem(
-                str((self._state.get("config") or {}).get("lora_base_name") or "experimental")
-            )
-
-        loras_dir = get_paths()["loras"]
-        loras_dir.mkdir(parents=True, exist_ok=True)
-        if target_name.strip():
-            stem = _safe_stem(target_name)
-        else:
-            stem = f"{base_name}_r{int(round_num)}"
-        dest = loras_dir / f"{stem}.safetensors"
-        suffix = 2
-        while dest.exists():
-            dest = loras_dir / f"{stem}_{suffix}.safetensors"
-            suffix += 1
-        shutil.copy2(src, dest)
-        return {
-            "ok": True,
-            "round": int(round_num),
-            "filename": dest.name,
-            "path": str(dest),
-        }
+                raise ValueError(f"Round {round_num} LoRA file not found on disk.")
+            base_name = str((self._state.get("config") or {}).get("lora_base_name") or "experimental")
+            stem = _safe_stem(target_name or f"{base_name}_r{int(round_num)}")
+            loras_dir = get_paths()["loras"]
+            loras_dir.mkdir(parents=True, exist_ok=True)
+            dst = loras_dir / f"{stem}.safetensors"
+            counter = 2
+            while dst.exists():
+                dst = loras_dir / f"{stem}_{counter}.safetensors"
+                counter += 1
+            shutil.copy2(src, dst)
+            return {
+                "ok": True,
+                "round": int(round_num),
+                "filename": dst.name,
+                "path": str(dst),
+            }
 
     def resolve_candidate_file(self, run_id: str, filename: str) -> Path:
-        """Path-traversal-safe resolution for /api/experimental/candidate/{run}/{file}."""
-        if not _RUN_ID_RE.match(run_id or ""):
-            raise ValueError("Invalid run id.")
-        if not _SAFE_FILE_RE.match(filename or "") or "/" in filename or "\\" in filename or ".." in filename:
+        rdir = self._run_dir(run_id)
+        safe = Path(filename).name
+        if not safe or safe != filename or "/" in filename or "\\" in filename or not safe.lower().endswith(".png"):
             raise ValueError("Invalid candidate filename.")
-        rdir = self._run_dir(run_id)
-        for sub in sorted(rdir.glob("round_*")):
-            for folder in ("candidates", "probes"):
-                cand = (sub / folder / filename).resolve()
-                try:
-                    cand.relative_to((sub / folder).resolve())
-                except Exception:
-                    continue
-                if cand.is_file():
-                    return cand
-        raise FileNotFoundError(f"Candidate image '{filename}' not found in run '{run_id}'.")
-
-    def _update_progress(
-        self,
-        *,
-        round_idx: Optional[int] = None,
-        phase: Optional[str] = None,
-        phase_label: Optional[str] = None,
-        progress: Optional[float] = None,
-        progress_text: Optional[str] = None,
-    ) -> None:
-        with self._lock:
-            if not self._state:
-                return
-            if round_idx is not None:
-                self._state["current_round"] = int(round_idx)
-            if phase is not None:
-                self._state["phase"] = phase
-            if phase_label is not None:
-                self._state["phase_label"] = phase_label
-            if progress is not None:
-                self._state["progress"] = round(max(0.0, min(1.0, float(progress))), 4)
-            if progress_text is not None:
-                self._state["progress_text"] = progress_text
-            self._save_state_locked()
-
-    def _run_probes(
-        self,
-        *,
-        run_dir: Path,
-        round_idx: int,
-        ckpt_path: Path,
-        lora_path: Optional[Path],
-        probe_specs: Sequence[dict[str, Any]],
-        real_centroid: np.ndarray,
-        offload_unet: bool,
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        probes_dir = run_dir / f"round_{round_idx:02d}" / "probes"
-        probes_dir.mkdir(parents=True, exist_ok=True)
-        out_by_w: dict[float, dict[str, Any]] = {}
-        for weight in (1.0, 0.7):
-            items: list[dict[str, Any]] = []
-            for pspec in probe_specs:
-                img = self._adapter.generate_image(
-                    checkpoint_path=ckpt_path,
-                    lora_path=lora_path,
-                    lora_weight=weight,
-                    spec=pspec,
-                    offload_unet=offload_unet,
-                )
-                fname = f"r{round_idx:02d}_w{int(round(weight * 10)):02d}_{pspec['id']}.png"
-                img.save(probes_dir / fname, format="PNG")
-                feat = self._adapter.analyze_image(img)
-                items.append(feat)
-            out_by_w[weight] = evaluate_probe_metrics(items, real_centroid)
-        return out_by_w[1.0], out_by_w[0.7]
-
-    def _run_loop(
-        self,
-        run_id: str,
-        cfg: dict[str, Any],
-        real_imgs: Sequence[Path],
-    ) -> None:
-        rdir = self._run_dir(run_id)
-        rdir.mkdir(parents=True, exist_ok=True)
-        ckpt_path = Path(cfg["checkpoint_path"])
-        family = str(cfg["model_family"])
-        trigger = str(cfg["trigger_word"])
-        offload_unet = bool(cfg["offload_unet"])
-        total_rounds = int(cfg["rounds"])
-        lora_base_name = str(cfg["lora_base_name"])
-
-        try:
-            self._adapter.ensure_ready()
-
-            self._update_progress(
-                round_idx=0,
-                phase="initializing",
-                phase_label="Checking images",
-                progress=0.05,
-                progress_text=f"Analyzing {len(real_imgs)} real dataset photos…",
-            )
-            real_sface: list[np.ndarray] = []
-            real_mixed: list[np.ndarray] = []
-            real_clip: list[np.ndarray] = []
-            real_sharp: list[float] = []
-            real_sat: list[float] = []
-            for p in real_imgs:
-                with Image.open(p) as im:
-                    rgb = ImageOps.exif_transpose(im).convert("RGB")
-                feat = self._adapter.analyze_image(rgb)
-                real_sharp.append(float(feat["sharpness"]))
-                real_sat.append(float(feat["saturation"]))
-                if feat.get("clip_emb") is not None:
-                    real_clip.append(_l2_normalize(feat["clip_emb"]))
-                if feat.get("sface_emb") is not None:
-                    sf = _l2_normalize(feat["sface_emb"])
-                    real_sface.append(sf)
-                    real_mixed.append(
-                        build_mixed_embedding(feat["clip_emb"], sf, feat["latent_16x16"])
-                    )
-            if not real_sface:
-                raise RuntimeError(
-                    "YuNet/SFace could not detect a usable face in the real dataset photos."
-                )
-
-            real_centroid = _l2_normalize(np.mean(np.stack(real_sface, axis=0), axis=0))
-            real_cosines = [cosine_similarity(sf, real_centroid) for sf in real_sface]
-            real_image_stats = {
-                "mean_sharpness": float(np.mean(real_sharp)) if real_sharp else 0.0,
-                "mean_saturation": float(np.mean(real_sat)) if real_sat else 0.0,
-            }
-            buffer_embs: list[np.ndarray] = list(real_mixed)
-            spread_round0 = compute_embedding_spread(real_clip) or 0.5
-
-            current_lora_path: Optional[Path] = (
-                Path(cfg["starting_lora"]) if cfg.get("starting_lora") else None
-            )
-            r0_dir = rdir / "round_00"
-            r0_dir.mkdir(parents=True, exist_ok=True)
-            r0_lora = r0_dir / f"{lora_base_name}_r00.safetensors"
-            if cfg["start_mode"] == "scratch":
-                self._update_progress(
-                    round_idx=0,
-                    phase="training",
-                    phase_label="Training",
-                    progress=0.1,
-                    progress_text="Round 0 · Training initial LoRA from scratch (TE enabled)…",
-                )
-                self._adapter.train_round(
-                    run_id=run_id,
-                    round_idx=0,
-                    checkpoint_path=ckpt_path,
-                    starting_lora_path=None,
-                    start_mode="scratch",
-                    real_images=real_imgs,
-                    synthetic_items=[],
-                    out_lora_path=r0_lora,
-                    out_resume_path=r0_dir / "resume_state.pt",
-                    manifest_hash=hashlib.sha256(f"{run_id}|r0".encode("utf-8")).hexdigest()[:16],
-                    rated_pairs=[],
-                    offload_unet=offload_unet,
-                    stop_event=self._stop_event,
-                )
-                current_lora_path = r0_lora
-            elif current_lora_path and current_lora_path.is_file():
-                shutil.copy2(current_lora_path, r0_lora)
-                current_lora_path = r0_lora
-
-            probe_specs = build_probe_specs(family, trigger)
-            self._update_progress(
-                round_idx=0,
-                phase="checking",
-                phase_label="Checking images",
-                progress=0.15,
-                progress_text="Running baseline held-out probes…",
-            )
-            r0_w10, r0_w07 = self._run_probes(
-                run_dir=rdir,
-                round_idx=0,
-                ckpt_path=ckpt_path,
-                lora_path=current_lora_path,
-                probe_specs=probe_specs,
-                real_centroid=real_centroid,
-                offload_unet=offload_unet,
-            )
-            round0_metrics = r0_w10
-            prev_metrics = r0_w10
-            spread_round0 = max(1e-6, float(r0_w10.get("diversity") or spread_round0))
-
-            r0_manifest = {
-                "run_id": run_id,
-                "round": 0,
-                "lora_path": str(current_lora_path) if current_lora_path else "",
-                "probes_w10": r0_w10,
-                "probes_w07": r0_w07,
-                "rolled_back": False,
-                "created_at": _utc_now_iso(),
-            }
-            (r0_dir / "manifest.json").write_text(json.dumps(r0_manifest, indent=2), encoding="utf-8")
-
-            with self._lock:
-                if self._state:
-                    self._state["trends"]["rounds"].append(0)
-                    self._state["trends"]["identity"].append(r0_w10["identity_mean"])
-                    self._state["trends"]["diversity"].append(r0_w10["diversity"])
-                    self._state["snapshots"].append(
-                        {
-                            "round": 0,
-                            "identity_mean": r0_w10["identity_mean"],
-                            "identity_pass_rate": r0_w10["identity_pass_rate"],
-                            "diversity": r0_w10["diversity"],
-                            "probes_w07": r0_w07,
-                            "kept": 0,
-                            "rejected": 0,
-                            "rolled_back": False,
-                            "rollback_reasons": [],
-                            "is_current": True,
-                            "is_best": True,
-                            "inactive": False,
-                            "lora_path": str(current_lora_path) if current_lora_path else "",
-                        }
-                    )
-                    self._state["best_round"] = 0
-                    self._save_state_locked()
-
-            rated_pairs = list(
-                preference_store.build_dpo_pairs()
-                if hasattr(preference_store, "build_dpo_pairs")
-                else []
-            )
-            history_rounds: list[dict[str, Any]] = []
-            accepted_synthetic_pool: list[dict[str, Any]] = []
-
-            for r_idx in range(1, total_rounds + 1):
-                if self._stop_event.is_set():
-                    break
-
-                round_dir = rdir / f"round_{r_idx:02d}"
-                cand_dir = round_dir / "candidates"
-                cand_dir.mkdir(parents=True, exist_ok=True)
-
-                specs = sample_round_prompts(
-                    run_id=run_id,
-                    round_idx=r_idx,
-                    count=int(cfg["candidates_per_round"]),
-                    trigger=trigger,
-                    family=family,
-                    base_resolution=str(cfg["resolution"]),
-                )
-                raw_candidates: list[dict[str, Any]] = []
-                cand_ui_records: list[dict[str, Any]] = []
-                for idx, spec in enumerate(specs):
-                    if self._stop_event.is_set():
-                        break
-                    self._update_progress(
-                        round_idx=r_idx,
-                        phase="generating",
-                        phase_label="Making images",
-                        progress=(idx / max(1, len(specs))) * 0.45,
-                        progress_text=f"Making images · {idx + 1} of {len(specs)}",
-                    )
-                    img = self._adapter.generate_image(
-                        checkpoint_path=ckpt_path,
-                        lora_path=current_lora_path,
-                        lora_weight=float(spec["lora_weight"]),
-                        spec=spec,
-                        offload_unet=offload_unet,
-                    )
-                    fname = f"r{r_idx:02d}_c{idx:03d}.png"
-                    fpath = cand_dir / fname
-                    img.save(fpath, format="PNG")
-                    feat = self._adapter.analyze_image(img)
-                    feat["id"] = fname
-                    feat["file"] = fname
-                    feat["path"] = str(fpath)
-                    feat["url"] = f"/api/experimental/candidate/{run_id}/{fname}"
-                    feat["prompt"] = spec["prompt"]
-                    feat["seed"] = spec["seed"]
-                    feat["lora_weight"] = spec["lora_weight"]
-                    feat["user_rating"] = None
-                    raw_candidates.append(feat)
-
-                if self._stop_event.is_set() and not raw_candidates:
-                    break
-
-                self._update_progress(
-                    round_idx=r_idx,
-                    phase="checking",
-                    phase_label="Checking images",
-                    progress=0.50,
-                    progress_text=f"Checking images · {len(raw_candidates)} candidates",
-                )
-                spread_now = float(prev_metrics.get("diversity") or spread_round0)
-                gate_out = evaluate_candidates_gates(
-                    raw_candidates,
-                    real_centroid=real_centroid,
-                    real_cosines=real_cosines,
-                    buffer_embeddings=buffer_embs,
-                    pref_strength=str(cfg["pref_strength"]),
-                    pref_source=str(cfg["pref_source"]),
-                    spread_now=spread_now,
-                    spread_round0=spread_round0,
-                    accept_max=int(cfg["accept_max"]),
-                )
-
-                by_id = {c["id"]: c for c in raw_candidates}
-                accepted_this_round: list[dict[str, Any]] = []
-                for res in gate_out["results"]:
-                    c = by_id[res["id"]]
-                    ui_rec = {
-                        "id": res["id"],
-                        "round": r_idx,
-                        "file": c["file"],
-                        "url": c["url"],
-                        "accepted": bool(res["accepted"]),
-                        "reason": res["reason"],
-                        "reason_label": res["reason_label"],
-                        "identity_cosine": res["identity_cosine"],
-                        "surprise": res["surprise"],
-                        "final_score": res["final_score"],
-                        "loss_weight": res["loss_weight"],
-                    }
-                    cand_ui_records.append(ui_rec)
-                    if res["accepted"]:
-                        accepted_this_round.append(
-                            {
-                                "path": c["path"],
-                                "prompt": c["prompt"],
-                                "loss_weight": res["loss_weight"],
-                                "identity_cosine": res["identity_cosine"],
-                            }
-                        )
-                        buffer_embs.append(
-                            build_mixed_embedding(c["clip_emb"], c["sface_emb"], c["latent_16x16"])
-                        )
-
-                with self._lock:
-                    if self._state:
-                        self._state["candidates"].extend(cand_ui_records)
-                        self._save_state_locked()
-
-                stop_early_pre, pre_reason = check_early_stop(
-                    history_rounds, gate_out["passed_gates_count"]
-                )
-                if stop_early_pre and pre_reason == "fewer_than_4_candidates":
-                    manifest = {
-                        "run_id": run_id,
-                        "round": r_idx,
-                        "gate_stats": gate_out,
-                        "early_stop": True,
-                        "early_stop_reason": pre_reason,
-                        "created_at": _utc_now_iso(),
-                    }
-                    (round_dir / "manifest.json").write_text(
-                        json.dumps(manifest, indent=2), encoding="utf-8"
-                    )
-                    with self._lock:
-                        if self._state:
-                            self._state["status"] = "completed"
-                            self._state["finished_at"] = _utc_now_iso()
-                            self._state["banner"] = (
-                                f"Stopped early in Round {r_idx}: fewer than 4 candidates passed the identity and variety checks."
-                            )
-                            self._save_state_locked()
-                    return
-
-                if self._stop_event.is_set():
-                    break
-
-                accepted_synthetic_pool.extend(accepted_this_round)
-                max_syn = max_synthetic_count_for_mix(len(real_imgs), int(cfg["synthetic_cap_pct"]))
-                active_synthetic = accepted_synthetic_pool[-max_syn:] if max_syn > 0 else []
-
-                self._update_progress(
-                    round_idx=r_idx,
-                    phase="training",
-                    phase_label="Training",
-                    progress=0.60,
-                    progress_text=f"Training · Round {r_idx} of {total_rounds}",
-                )
-                manifest_hash = hashlib.sha256(
-                    json.dumps(
-                        {
-                            "round": r_idx,
-                            "accepted": [x["path"] for x in active_synthetic],
-                            "cap": cfg["synthetic_cap_pct"],
-                        },
-                        sort_keys=True,
-                    ).encode("utf-8")
-                ).hexdigest()[:16]
-                out_lora = round_dir / f"{lora_base_name}_r{r_idx:02d}.safetensors"
-                out_resume = round_dir / "resume_state.pt"
-                train_meta = self._adapter.train_round(
-                    run_id=run_id,
-                    round_idx=r_idx,
-                    checkpoint_path=ckpt_path,
-                    starting_lora_path=current_lora_path,
-                    start_mode=str(cfg["start_mode"]),
-                    real_images=real_imgs,
-                    synthetic_items=active_synthetic,
-                    out_lora_path=out_lora,
-                    out_resume_path=out_resume,
-                    manifest_hash=manifest_hash,
-                    rated_pairs=rated_pairs,
-                    offload_unet=offload_unet,
-                    on_step=lambda cur, tot: self._update_progress(
-                        round_idx=r_idx,
-                        phase="training",
-                        phase_label="Training",
-                        progress=0.60 + 0.25 * (cur / max(1, tot)),
-                        progress_text=f"Training · Step {cur} of {tot}",
-                    ),
-                    stop_event=self._stop_event,
-                )
-
-                self._update_progress(
-                    round_idx=r_idx,
-                    phase="saving",
-                    phase_label="Saving round",
-                    progress=0.90,
-                    progress_text="Saving round · evaluating held-out probes",
-                )
-                curr_w10, curr_w07 = self._run_probes(
-                    run_dir=rdir,
-                    round_idx=r_idx,
-                    ckpt_path=ckpt_path,
-                    lora_path=out_lora,
-                    probe_specs=probe_specs,
-                    real_centroid=real_centroid,
-                    offload_unet=offload_unet,
-                )
-                should_rb, rb_reasons = check_rollback(
-                    prev_metrics=prev_metrics,
-                    curr_metrics=curr_w10,
-                    round0_metrics=round0_metrics,
-                    real_image_stats=real_image_stats,
-                )
-
-                id_gain = float(curr_w10["identity_mean"]) - float(prev_metrics["identity_mean"])
-                prev_div = max(1e-6, float(prev_metrics["diversity"]))
-                div_gain_pct = (float(curr_w10["diversity"]) - float(prev_metrics["diversity"])) / prev_div
-
-                round_record = {
-                    "round": r_idx,
-                    "rolled_back": should_rb,
-                    "rollback_reasons": rb_reasons,
-                    "identity_gain": round(id_gain, 5),
-                    "diversity_gain_pct": round(div_gain_pct, 5),
-                }
-                history_rounds.append(round_record)
-
-                if not should_rb:
-                    current_lora_path = out_lora
-                    prev_metrics = curr_w10
-
-                manifest = {
-                    "run_id": run_id,
-                    "round": r_idx,
-                    "manifest_hash": manifest_hash,
-                    "train_meta": train_meta,
-                    "gate_stats": {
-                        "passed_gates_count": gate_out["passed_gates_count"],
-                        "accepted_count": gate_out["accepted_count"],
-                        "rejected_count": gate_out["rejected_count"],
-                        "reason_counts": gate_out["reason_counts"],
-                        "rel_threshold": gate_out["rel_threshold"],
-                        "surprise_p35": gate_out["surprise_p35"],
-                        "surprise_p90": gate_out["surprise_p90"],
-                    },
-                    "candidates": cand_ui_records,
-                    "probes_w10": curr_w10,
-                    "probes_w07": curr_w07,
-                    "rolled_back": should_rb,
-                    "rollback_reasons": rb_reasons,
-                    "lora_path": str(out_lora),
-                    "created_at": _utc_now_iso(),
-                }
-                (round_dir / "manifest.json").write_text(
-                    json.dumps(manifest, indent=2), encoding="utf-8"
-                )
-
-                with self._lock:
-                    if self._state:
-                        self._state["trends"]["rounds"].append(r_idx)
-                        self._state["trends"]["identity"].append(curr_w10["identity_mean"])
-                        self._state["trends"]["diversity"].append(curr_w10["diversity"])
-                        if not should_rb:
-                            for s in self._state["snapshots"]:
-                                s["is_current"] = False
-                            self._state["active_round"] = r_idx
-                        snap_entry = {
-                            "round": r_idx,
-                            "identity_mean": curr_w10["identity_mean"],
-                            "identity_pass_rate": curr_w10["identity_pass_rate"],
-                            "diversity": curr_w10["diversity"],
-                            "probes_w07": curr_w07,
-                            "kept": gate_out["accepted_count"],
-                            "rejected": gate_out["rejected_count"],
-                            "rolled_back": should_rb,
-                            "rollback_reasons": rb_reasons,
-                            "is_current": not should_rb,
-                            "is_best": False,
-                            "inactive": False,
-                            "lora_path": str(out_lora),
-                        }
-                        self._state["snapshots"].append(snap_entry)
-                        valid_snaps = [s for s in self._state["snapshots"] if not s["rolled_back"]]
-                        if valid_snaps:
-                            best = max(valid_snaps, key=lambda s: float(s["identity_mean"]))
-                            for s in self._state["snapshots"]:
-                                s["is_best"] = (s["round"] == best["round"])
-                            self._state["best_round"] = best["round"]
-                        self._save_state_locked()
-
-                stop_early, stop_reason = check_early_stop(
-                    history_rounds, gate_out["passed_gates_count"]
-                )
-                if stop_early:
-                    with self._lock:
-                        if self._state:
-                            self._state["status"] = "completed"
-                            self._state["finished_at"] = _utc_now_iso()
-                            self._state["banner"] = (
-                                f"Stopped early after Round {r_idx} ({stop_reason.replace('_', ' ')}). "
-                                f"Pick a round to use."
-                            )
-                            self._save_state_locked()
-                    return
-
-            with self._lock:
-                if self._state:
-                    self._state["finished_at"] = _utc_now_iso()
-                    self._state["progress"] = 1.0
-                    if self._stop_event.is_set():
-                        self._state["status"] = "stopped"
-                        self._state["banner"] = (
-                            f"Stopped after Round {self._state['active_round']}."
-                        )
-                    else:
-                        self._state["status"] = "completed"
-                        self._state["banner"] = (
-                            f"Finished {total_rounds} rounds. Pick a round to use."
-                        )
-                    self._save_state_locked()
-
-        except Exception as exc:
-            with self._lock:
-                if self._state:
-                    self._state["status"] = "error"
-                    self._state["finished_at"] = _utc_now_iso()
-                    self._state["error"] = str(exc)
-                    self._state["banner"] = str(exc)
-                    self._save_state_locked()
-        finally:
+        for p in rdir.glob(f"round_*/candidates/{safe}"):
+            rp = p.resolve()
             try:
-                gpu_coordinator.release_heavy_task("experimental")
+                rp.relative_to(rdir.resolve())
             except Exception:
-                pass
+                continue
+            if rp.is_file():
+                return rp
+        raise FileNotFoundError("Candidate image not found.")
 
 
 experimental_loop_manager = ExperimentalLoopManager()

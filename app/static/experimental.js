@@ -151,6 +151,10 @@
       countEl.textContent = ds.image_count + " photos";
       countEl.classList.remove("hidden");
     }
+    if (msgEl && (ds.needs_crops || ds.error)) {
+      msgEl.textContent = ds.error || "Apply crops in LoRA Trainer Step 2 first.";
+      msgEl.classList.remove("hidden");
+    }
     if (thumbsEl) {
       const thumbs = (ds.thumbnails || []).slice(0, 8);
       if (thumbs.length) {
@@ -202,9 +206,17 @@
   }
 
   function getValidationError() {
+    if (xtState.loadError) {
+      return xtState.loadError;
+    }
     const st = xtState.status;
     if (st && (st.status === "running" || st.status === "stopping")) {
       return "";
+    }
+    const gpuDeps = xtState.options && xtState.options.gpu_deps;
+    if (gpuDeps && gpuDeps.ok === false) {
+      const missing = (gpuDeps.missing && gpuDeps.missing.length) ? gpuDeps.missing.join(", ") : "required ML packages";
+      return "Missing GPU runtime dependencies: " + missing + ". Restart the pod so startup installs them.";
     }
     const gpuCoord = (st && st.gpu) || (xtState.options && xtState.options.gpu_coordinator) || {};
     if (gpuCoord.owner && gpuCoord.owner !== "idle" && gpuCoord.owner !== "experimental") {
@@ -217,6 +229,9 @@
     }
     const ds = getSelectedDatasetObj();
     if (!ds) return "Choose a dataset to continue.";
+    if (ds.needs_crops || ds.error) {
+      return ds.error || "Apply crops in LoRA Trainer Step 2 first.";
+    }
     if (ds.image_count < 10) {
       return "This dataset has " + ds.image_count + " photos. Experimental Training needs at least 10.";
     }
@@ -250,19 +265,28 @@
     const st = xtState.status || { status: "idle" };
     const isRunning = st.status === "running" || st.status === "stopping";
     const err = getValidationError();
-
-    const valEl = el("xtValidationMsg");
-    if (valEl) {
-      valEl.textContent = err;
-      valEl.classList.toggle("hidden", !err);
-    }
+    const isHardErr = Boolean(
+      xtState.loadError ||
+      (xtState.options && xtState.options.gpu_deps && xtState.options.gpu_deps.ok === false)
+    );
 
     const startBtn = el("xtStartBtn");
     const stopBtn = el("xtStopBtn");
     const retryBtn = el("xtRetryBtn");
+    const reloadBtn = el("xtReloadOptionsBtn");
+    const shouldDisableStart = Boolean(err) || isRunning;
+
+    const valEl = el("xtValidationMsg");
+    if (valEl) {
+      const displayMsg = err || (shouldDisableStart && !isRunning ? "Choose a dataset and model to continue." : "");
+      valEl.textContent = displayMsg;
+      valEl.classList.toggle("hidden", !displayMsg);
+      valEl.classList.toggle("is-error", isHardErr);
+    }
+
     if (startBtn) {
       startBtn.classList.toggle("hidden", isRunning || st.status === "error");
-      startBtn.disabled = Boolean(err) || isRunning;
+      startBtn.disabled = shouldDisableStart;
       startBtn.textContent =
         st.status === "stopped" || st.status === "rolled_back"
           ? "Start new run"
@@ -276,6 +300,9 @@
     if (retryBtn) {
       retryBtn.classList.toggle("hidden", st.status !== "error");
       retryBtn.disabled = Boolean(err);
+    }
+    if (reloadBtn) {
+      reloadBtn.classList.toggle("hidden", !xtState.loadError);
     }
 
     const lockIds = [
@@ -597,17 +624,34 @@
     }
 
     const loraSel = el("xtLoraSelect");
+    const loras = opts.loras || [];
     if (loraSel) {
       const prev = loraSel.value;
-      const loras = opts.loras || [];
       loraSel.innerHTML =
         '<option value="">Choose a LoRA…</option>' +
         loras
           .map(function (l) {
-            return '<option value="' + esc(l.path) + '">' + esc(l.name) + " (" + esc(l.filename) + ")</option>";
+            const label = l.name || l.filename || l.path;
+            const suffix = l.filename && label.indexOf(l.filename) === -1 ? " (" + l.filename + ")" : "";
+            return '<option value="' + esc(l.path) + '">' + esc(label + suffix) + "</option>";
           })
           .join("");
-      if (prev) loraSel.value = prev;
+      if (prev) {
+        loraSel.value = prev;
+      } else if (loras.length > 0) {
+        loraSel.value = loras[0].path;
+      }
+    }
+    if (!xtState.userPickedStartMode) {
+      if (loras.length === 0 && xtState.startMode !== "scratch") {
+        xtState.userPickedStartMode = true;
+        xtState.startMode = "scratch";
+        updateStartModeUi();
+      } else if (loras.length > 0 && xtState.startMode !== "continue") {
+        xtState.userPickedStartMode = true;
+        xtState.startMode = "continue";
+        updateStartModeUi();
+      }
     }
 
     const defs = opts.defaults || {};
@@ -640,14 +684,47 @@
   }
 
   async function refreshExperimentalData() {
+    const showLoadErr = function (reason) {
+      const msg = "Couldn't load Experimental Training options: " + reason;
+      xtState.loadError = msg;
+      const banner = el("xtRunBanner");
+      if (banner) {
+        banner.textContent = msg;
+        banner.className = "alert danger";
+      }
+      updateValidationAndControls();
+    };
     try {
       const results = await Promise.all([
         fetch("/api/experimental/options"),
         fetch("/api/experimental/status"),
       ]);
-      if (results[0].ok) populateOptions(await results[0].json());
-      if (results[1].ok) renderStatus(await results[1].json());
-    } catch (_e) {}
+      if (!results[0].ok) {
+        let detail = "HTTP " + results[0].status;
+        try {
+          const body = await results[0].json();
+          if (body && body.detail) detail = String(body.detail);
+        } catch (_ignored) {}
+        showLoadErr(detail);
+        return;
+      }
+      if (!results[1].ok) {
+        let detail = "HTTP " + results[1].status;
+        try {
+          const body = await results[1].json();
+          if (body && body.detail) detail = String(body.detail);
+        } catch (_ignored) {}
+        showLoadErr(detail);
+        return;
+      }
+      const optsData = await results[0].json();
+      const statusData = await results[1].json();
+      xtState.loadError = "";
+      populateOptions(optsData);
+      renderStatus(statusData);
+    } catch (err) {
+      showLoadErr(err && err.message ? err.message : String(err));
+    }
   }
 
   async function startRun() {
@@ -845,6 +922,8 @@
     if (retryBtn) retryBtn.addEventListener("click", startRun);
     const stopBtn = el("xtStopBtn");
     if (stopBtn) stopBtn.addEventListener("click", stopRun);
+    const reloadBtn = el("xtReloadOptionsBtn");
+    if (reloadBtn) reloadBtn.addEventListener("click", refreshExperimentalData);
 
     const filterGroup = el("xtCandidateFilter");
     if (filterGroup) {
@@ -972,9 +1051,16 @@
     getState: function () { return xtState; },
   };
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", bindEvents);
-  } else {
+  function initExperimental() {
     bindEvents();
+    const view = el("view-experimental");
+    if (view && view.classList.contains("active")) {
+      refreshExperimentalData();
+    }
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initExperimental);
+  } else {
+    initExperimental();
   }
 })();

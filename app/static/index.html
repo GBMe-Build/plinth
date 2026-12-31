@@ -843,7 +843,7 @@
               <select id="localCheckpointSelect" title="Choose a downloaded local checkpoint"></select>
             </label>
 
-            <details class="card gen-accordion trainer-accordion" id="step1AdvancedPathDetails" style="margin-top: 8px;">
+            <details class="card gen-accordion is-nested trainer-accordion" id="step1AdvancedPathDetails" style="margin-top: 8px;">
               <summary class="gen-accordion-head">
                 <span class="gen-accordion-title-wrap"><strong>Advanced</strong></span>
                 <span class="gen-accordion-summary">Custom checkpoint path</span>
@@ -857,7 +857,7 @@
               </div>
             </details>
 
-            <details class="card gen-accordion trainer-accordion" id="step1CivitaiDownloadDetails" style="margin-top: 8px;">
+            <details class="card gen-accordion is-nested trainer-accordion" id="step1CivitaiDownloadDetails" style="margin-top: 8px;">
               <summary class="gen-accordion-head">
                 <span class="gen-accordion-title-wrap"><strong>Download Base Model from CivitAI</strong></span>
                 <span class="gen-accordion-summary">By Version ID</span>
@@ -2591,8 +2591,8 @@
             <div id="xtSettingsSummary" class="small" style="margin-bottom:4px;">3 rounds · 24 images per round · up to 35% generated images · Auto scoring · Medium strength</div>
             <div id="xtVramNote" class="muted small" style="margin-bottom:10px;">Checking GPU memory…</div>
 
-            <details id="xtAdvanced" class="card gen-accordion xt-advanced">
-              <summary class="gen-accordion-summary">
+            <details id="xtAdvanced" class="card gen-accordion is-nested xt-advanced">
+              <summary class="gen-accordion-head">
                 <span>Advanced</span>
               </summary>
               <div class="gen-accordion-body stack">
@@ -2644,11 +2644,12 @@
 
           <!-- Sticky Start / Stop / Retry Row -->
           <div class="xt-sticky-actions">
-            <div id="xtValidationMsg" class="muted small">Choose a dataset to continue.</div>
+            <div id="xtValidationMsg" class="xt-validation-msg" role="status" aria-live="polite">Choose a dataset to continue.</div>
             <div class="row-actions">
               <button type="button" id="xtStartBtn" class="btn primary" disabled>Start Experimental Training</button>
               <button type="button" id="xtStopBtn" class="btn danger hidden">Stop</button>
               <button type="button" id="xtRetryBtn" class="btn primary hidden">Try Again</button>
+              <button type="button" id="xtReloadOptionsBtn" class="btn ghost sm hidden">Retry</button>
             </div>
           </div>
         </div>
