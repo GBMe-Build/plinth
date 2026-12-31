@@ -487,7 +487,6 @@ class CaptionJobManager:
 
         try:
             env = dict(os.environ)
-            env.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
             env["PYTHONUNBUFFERED"] = "1"
             self._update(slug, message="Starting JoyCaption worker...")
 

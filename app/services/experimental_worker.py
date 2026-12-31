@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import threading
 import traceback
 from pathlib import Path
@@ -48,6 +49,12 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         emit_event({"event": "error", "error": f"Could not read worker config: {exc}"})
         return 1
+
+    try:
+        from app.services.lora_key_compat import format_runtime_versions
+        print(f"[experimental_worker] Runtime versions: {format_runtime_versions()}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
 
     run_id = str(payload["run_id"])
     run_dir = Path(payload["run_dir"])

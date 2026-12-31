@@ -858,13 +858,35 @@ def _apply_text_encoder_override(pipe: Any, te_path: str, role: str, device: Any
             remapped[k] = v.to(dtype=dtype)
             continue
         stripped = _strip_prefix(k, prefixes)
-        if stripped in target_keys:
-            remapped[stripped] = v.to(dtype=dtype)
-        elif f"text_model.{stripped}" in target_keys:
-            remapped[f"text_model.{stripped}"] = v.to(dtype=dtype)
+        # Try the key as-is, then both text_model wrapper variants: add the prefix for a
+        # wrapped target (transformers 4.x CLIP-L) and strip it for a flattened target
+        # (transformers >= 5.6 CLIP-L, where text_model.* no longer exists).
+        variants = [stripped]
+        if stripped.startswith("text_model."):
+            variants.append(stripped[len("text_model."):])
+        else:
+            variants.append(f"text_model.{stripped}")
+        for cand in variants:
+            if cand in target_keys:
+                remapped[cand] = v.to(dtype=dtype)
+                break
 
     if not remapped:
+        print(
+            f"[native_worker] WARNING: External TE ({role}) override {Path(te_path).name} matched 0 of "
+            f"{len(target_keys)} target weights (file has {len(raw_sd)} tensors); override not applied.",
+            file=sys.stderr,
+            flush=True,
+        )
         return False
+    missing = len(target_keys - set(remapped))
+    if missing:
+        print(
+            f"[native_worker] External TE ({role}) override {Path(te_path).name}: loaded "
+            f"{len(remapped)}/{len(target_keys)} target weights ({missing} left from the checkpoint).",
+            file=sys.stderr,
+            flush=True,
+        )
     target_te.load_state_dict(remapped, strict=False)
     target_te.to(device=device, dtype=dtype)
     return True
@@ -2321,7 +2343,13 @@ class NativeWorker:
 
             for te_path, role in te_overrides:
                 try:
-                    _apply_text_encoder_override(pipe, te_path, role, device, dtype)
+                    if not _apply_text_encoder_override(pipe, te_path, role, device, dtype):
+                        print(
+                            f"[native_worker] WARNING: External TE ({role}) override {Path(te_path).name} "
+                            "was not applied; generation uses the checkpoint text encoder.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                 except Exception as exc:
                     print(f"[native_worker] External TE ({role}) load warning: {exc}", file=sys.stderr)
 
@@ -2726,6 +2754,9 @@ class NativeWorker:
                     idx = max(-len(hidden_states), -cs)
                     z = hidden_states[idx]
                     final_ln = getattr(getattr(text_encoder, "text_model", None), "final_layer_norm", None)
+                    if not callable(final_ln):
+                        # transformers >= 5.6 flattens CLIPTextModel: final_layer_norm is on the model.
+                        final_ln = getattr(text_encoder, "final_layer_norm", None)
                     if callable(final_ln):
                         z = final_ln(z)
             else:
@@ -4106,6 +4137,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Plinth Native inference worker")
     parser.add_argument("--cancel-flag", required=True, help="Path to cancel flag file")
     args = parser.parse_args()
+    try:
+        from app.services.lora_key_compat import format_runtime_versions
+        print(f"[native_worker] Runtime versions: {format_runtime_versions()}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
     worker = NativeWorker(cancel_flag_path=args.cancel_flag)
     worker.serve_forever()
 

@@ -28,6 +28,7 @@ from typing import Any, BinaryIO, Optional
 
 import numpy as np
 
+
 # Ensure repo root is importable when invoked as a script
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -44,6 +45,7 @@ from app.services.safetensors_io import (  # noqa: E402
     detect_module_role_from_header,
     remap_override_keys,
 )
+from app.services.lora_key_compat import canonical_lora_path_for_load  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Cancellation & JSON-Line Event Protocol
@@ -908,6 +910,8 @@ def _compute_lora_delta(
 def run_lora_bake(cfg: dict[str, Any]) -> dict[str, Any]:
     ckpt_path = Path(cfg["checkpoint_path"])
     lora_path = Path(cfg["lora_path"])
+    # Read a canonical-key copy when the LoRA uses flattened transformers-5 CLIP-L keys.
+    lora_path = canonical_lora_path_for_load(lora_path)
     dry_run = bool(cfg.get("dry_run", False))
     output_path = Path(cfg["output_path"]) if cfg.get("output_path") else None
     vae_path = Path(cfg["vae_path"]) if cfg.get("vae_path") else None
@@ -1305,7 +1309,9 @@ def run_lora_merge(cfg: dict[str, Any]) -> dict[str, Any]:
     readers: list[SafeTensorReader] = []
     try:
         for p, _w in sources:
-            readers.append(SafeTensorReader(p))
+            # Read a canonical-key copy when a LoRA uses flattened transformers-5 CLIP-L keys,
+            # so modules from mixed-spelling inputs line up and the output uses canonical names.
+            readers.append(SafeTensorReader(canonical_lora_path_for_load(p)))
         groups = [parse_lora_groups(r.keys()) for r in readers]
         all_prefixes = sorted(set().union(*[set(g.keys()) for g in groups]))
 

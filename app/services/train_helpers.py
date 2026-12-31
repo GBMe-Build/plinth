@@ -966,7 +966,15 @@ def load_kohya_lora_safetensors(path: Path) -> tuple[dict[str, Any], dict[str, s
             else:
                 t = torch.frombuffer(buf, dtype=dt).clone().reshape(shape)
             tensors[k] = t
-    return tensors, metadata
+    # Accept both canonical (lora_te1_text_model_...) and flattened transformers-5
+    # (lora_te1_encoder_...) CLIP-L spellings; expose canonical keys to callers.
+    # When flattened keys are present, also write a canonical-key copy next to the
+    # original (the original is never modified) for continue / resume consumers.
+    from app.services.lora_key_compat import canonical_lora_path_for_load, canonicalize_lora_state
+
+    canonical_lora_path_for_load(p)
+
+    return canonicalize_lora_state(tensors), metadata
 
 
 def save_kohya_lora_safetensors(
@@ -1053,6 +1061,11 @@ def load_starting_lora_into_modules(
     """Load Kohya-key LoRA weights into lora_modules (fp32) and return a frozen bf16 DPO ref snapshot."""
     import torch
 
+    from app.services.lora_key_compat import canonical_lora_key, canonicalize_lora_state
+
+    # Normalize both spellings of CLIP-L keys (canonical text_model-wrapped and
+    # flattened transformers-5) before matching against module names.
+    state = canonicalize_lora_state(state)
     loaded = 0
     snapshot: dict[str, tuple[Any, Any]] = {}
     with torch.no_grad():
@@ -1060,8 +1073,14 @@ def load_starting_lora_into_modules(
             kname = getattr(m, "kohya_name", "")
             ekey = getattr(m, "export_key", "") or kname
             matched_prefix = ""
+            cands: list[str] = []
             for cand in (ekey, kname):
-                if cand and f"{cand}.lora_down.weight" in state and f"{cand}.lora_up.weight" in state:
+                if cand:
+                    for c in (cand, canonical_lora_key(cand)):
+                        if c not in cands:
+                            cands.append(c)
+            for cand in cands:
+                if f"{cand}.lora_down.weight" in state and f"{cand}.lora_up.weight" in state:
                     matched_prefix = cand
                     break
             if not matched_prefix:

@@ -34,6 +34,7 @@ if _EXTRAS and os.path.isdir(_EXTRAS) and _EXTRAS not in sys.path:
 
 from PIL import Image, ImageOps
 
+from app.services.lora_key_compat import canonical_lora_key
 from app.services.train_helpers import (
     DEFAULT_CACHED_CAPTION_VARIANTS,
     FaceSimilarityScorer,
@@ -1295,6 +1296,10 @@ def run_training(cfg: dict[str, Any]) -> int:
             # resume_state.pt keys remain consistent with earlier runs.
             if prefix == "lora_unet":
                 export_key = f"{prefix}_{diffusers_unet_name_to_kohya_sdxl(full_name).replace('.', '_')}"
+            elif prefix == "lora_te1":
+                # Always export canonical Kohya CLIP-L names (lora_te1_text_model_...),
+                # even when transformers 5 flattens CLIPTextModel (lora_te1_encoder_...).
+                export_key = canonical_lora_key(kohya_name)
             else:
                 export_key = kohya_name
             if isinstance(mod, nn.Linear):
@@ -1515,16 +1520,26 @@ def run_training(cfg: dict[str, Any]) -> int:
         log_line(f"Resuming training state from {resume_from}")
         ckpt_state = torch.load(resume_from, map_location=device, weights_only=False)
         mod_map = {m.kohya_name: m for m in lora_modules}  # type: ignore[attr-defined]
+        for m in lora_modules:
+            mod_map.setdefault(canonical_lora_key(m.kohya_name), m)  # type: ignore[attr-defined]
         for kname, wdict in ckpt_state.get("lora_weights", {}).items():
-            if kname in mod_map:
-                mod_map[kname].lora_down.weight.data.copy_(wdict["down"].to(device))
-                mod_map[kname].lora_up.weight.data.copy_(wdict["up"].to(device))
+            mod = mod_map.get(kname) or mod_map.get(canonical_lora_key(kname))
+            if mod is not None:
+                mod.lora_down.weight.data.copy_(wdict["down"].to(device))  # type: ignore[attr-defined]
+                mod.lora_up.weight.data.copy_(wdict["up"].to(device))  # type: ignore[attr-defined]
         if "optimizer" in ckpt_state:
             optimizer.load_state_dict(ckpt_state["optimizer"])
         if "scheduler" in ckpt_state:
             lr_scheduler.load_state_dict(ckpt_state["scheduler"])
         if lora_ema is not None and ckpt_state.get("ema"):
-            lora_ema.load_state_dict(ckpt_state["ema"], device=device)
+            ema_state = dict(ckpt_state["ema"])
+            if isinstance(ema_state.get("shadow"), dict):
+                # Map EMA shadow keys saved under either CLIP-L spelling onto current module names.
+                by_canon = {canonical_lora_key(k): k for k in ema_named_params}
+                ema_state["shadow"] = {
+                    by_canon.get(canonical_lora_key(k), k): v for k, v in ema_state["shadow"].items()
+                }
+            lora_ema.load_state_dict(ema_state, device=device)
         start_epoch = int(ckpt_state.get("next_epoch", 1))
         global_step = int(ckpt_state.get("global_step", 0))
 
@@ -2277,6 +2292,11 @@ def main() -> None:
     args = parser.parse_args()
 
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    try:
+        from app.services.lora_key_compat import format_runtime_versions
+        print(f"[train_worker] Runtime versions: {format_runtime_versions()}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
     try:
         rc = run_training(cfg)
     except Exception as exc:
