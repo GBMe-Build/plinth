@@ -951,3 +951,404 @@ def test_gpu_deps_self_check_and_face_backend_description():
     face_desc = describe_face_detection_backend()
     assert "summary" in face_desc
     assert "ACTIVE" in face_desc["summary"] or "FALLBACK" in face_desc["summary"]
+
+
+# ---------------------------------------------------------------------------
+# Guard Tests: Real train_round Wiring, Fail-Loudly, DPO Pairs, and HF Smoke
+# ---------------------------------------------------------------------------
+
+
+def _write_minimal_safetensors(
+    path: Path,
+    tensor_shapes: dict[str, list[int]],
+    metadata: Optional[dict[str, str]] = None,
+) -> Path:
+    """Write a valid minimal F16 safetensors file using stdlib only."""
+    import struct
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header: dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = dict(metadata)
+    offset = 0
+    for name, shape in tensor_shapes.items():
+        n_elem = 1
+        for d in shape:
+            n_elem *= int(d)
+        n_bytes = n_elem * 2  # F16
+        header[name] = {
+            "dtype": "F16",
+            "shape": list(shape),
+            "data_offsets": [offset, offset + n_bytes],
+        }
+        offset += n_bytes
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    path.write_bytes(struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + (b"\x00" * offset))
+    return path
+
+
+def _unit_vec(v: np.ndarray) -> np.ndarray:
+    n = float(np.linalg.norm(v))
+    return v / max(1e-8, n)
+
+
+def test_end_to_end_dry_run_real_train_round_wiring(temp_workspace: Path, monkeypatch):
+    """Run one real Experimental round exercising real dataset resolution and real train_round."""
+    import math
+    import threading
+    from app.services.preferences import PreferenceStore
+
+    # 1. Create a real project with 12 cropped images and captions
+    proj_slug = "dryrun_person"
+    _create_fake_project(proj_slug, num_photos=12)
+
+    # 2. Create a checkpoint and a real starting LoRA safetensors file
+    ckpt = _write_minimal_safetensors(
+        temp_workspace / "models" / "checkpoints" / "sdxl_dryrun.safetensors",
+        {"conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj_weight": [1]},
+    )
+    start_lora = _write_minimal_safetensors(
+        temp_workspace / "models" / "loras" / "start_v1.safetensors",
+        {
+            "lora_unet_down_blocks_0_attentions_0_transformer_blocks_0_attn1_to_q.lora_down.weight": [32, 320],
+            "lora_unet_down_blocks_0_attentions_0_transformer_blocks_0_attn1_to_q.lora_up.weight": [320, 32],
+        },
+        metadata={"ss_network_dim": "32", "ss_network_alpha": "16"},
+    )
+
+    # 3. Create 4 rated DPO pairs via PreferenceStore and verify build_dpo_pairs()
+    pstore = PreferenceStore(temp_workspace / "preferences")
+    gen_dir = temp_workspace / "outputs"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    for idx in range(4):
+        w_img = gen_dir / f"win_{idx}.png"
+        l_img = gen_dir / f"lose_{idx}.png"
+        Image.new("RGB", (64, 64), (140 + idx * 10, 120, 100)).save(w_img)
+        Image.new("RGB", (64, 64), (40 + idx * 10, 40, 40)).save(l_img)
+        prompt = f"ohwx person portrait prompt {idx}"
+        pstore.rate_image({"image_ref": f"win_{idx}.png", "image_path": str(w_img), "verdict": "up", "params": {"prompt": prompt}})
+        pstore.rate_image({"image_ref": f"lose_{idx}.png", "image_path": str(l_img), "verdict": "down", "params": {"prompt": prompt}})
+    rated_pairs = pstore.build_dpo_pairs()
+    assert len(rated_pairs) == 4
+
+    # 4. Resolve dataset items through the real resolver
+    ds = el.resolve_dataset_items("project", proj_slug)
+    assert len(ds["items"]) == 12
+    assert ds["trigger_word"] == "ohwx person"
+
+    # 5. Subclass ExperimentalWorkerAdapter inheriting REAL train_round, mocking only GPU image gen/analysis
+    class DryRunRealTrainAdapter(el.ExperimentalWorkerAdapter):
+        def __init__(self) -> None:
+            super().__init__(aux=el.AuxModelsAdapter(aux_dir=temp_workspace / "models" / "aux", auto_download=False))
+            self._counter = 0
+
+        def ensure_ready(self) -> None:
+            pass
+
+        def generate_image(self, *, checkpoint_path, lora_path, lora_weight, spec, offload_unet):
+            self._counter += 1
+            return Image.new("RGB", (64, 64), (120, 130, 140))
+
+        def analyze_image(self, img: Image.Image) -> dict[str, Any]:
+            self._counter += 1
+            ang = 0.05 + 0.02 * (self._counter % 7)
+            emb = _unit_vec(np.array([math.cos(ang), math.sin(ang), 0.1 * ((self._counter % 5) - 2), 0.05], dtype=np.float32))
+            return {
+                "face_boxes": [(12, 12, 40, 40)],
+                "image_area": 64.0 * 64.0,
+                "sface_emb": emb,
+                "clip_emb": emb,
+                "clip_aesthetic": 0.4,
+                "latent_16x16": emb,
+                "sharpness": 50.0,
+                "saturation": 0.3,
+            }
+
+    # 6. Mock ONLY subprocess.Popen at the lowest level to capture native_train_worker.py config
+    captured: list[dict[str, Any]] = []
+
+    class FakeTrainPopen:
+        def __init__(self, cmd, **kwargs):
+            cfg_idx = cmd.index("--config") + 1
+            cfg_path = Path(cmd[cfg_idx])
+            cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            pref_data = None
+            if cfg_data.get("preference_manifest_path"):
+                pref_data = json.loads(Path(cfg_data["preference_manifest_path"]).read_text(encoding="utf-8"))
+            captured.append({"cmd": list(cmd), "cfg": cfg_data, "pref": pref_data})
+
+            # Simulate native_train_worker.py producing real outputs
+            out_dir = Path(cfg_data["output_dir"])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_name = cfg_data["output_name"]
+            _write_minimal_safetensors(
+                out_dir / f"{out_name}.safetensors",
+                {"lora_unet_trained.lora_down.weight": [32, 320]},
+                metadata={"ss_network_dim": "32", "ss_network_alpha": "16"},
+            )
+            (out_dir / "resume_state.pt").write_bytes(b"FAKE_RESUME_STATE")
+
+            self.stdout = io.StringIO(
+                "PLINTH_EVENT:" + json.dumps({"event": "step", "step": 75, "total_steps": 150}) + "\n"
+                "PLINTH_EVENT:" + json.dumps({"event": "step", "step": 150, "total_steps": 150}) + "\n"
+                "PLINTH_EVENT:" + json.dumps({"event": "completed", "step": 150, "total_steps": 150}) + "\n"
+            )
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr(el.subprocess, "Popen", FakeTrainPopen)
+    # In the lightweight web venv (no torch/safetensors installed), stub load_kohya_lora_safetensors
+    # only if safetensors is unavailable so dim/alpha inference still runs cleanly.
+    monkeypatch.setattr(
+        el,
+        "load_kohya_lora_safetensors",
+        lambda p: (
+            {"lora_unet_q.lora_down.weight": np.zeros((32, 320), dtype=np.float16)},
+            {"ss_network_dim": "32", "ss_network_alpha": "16"},
+        ),
+    )
+
+    events: list[dict[str, Any]] = []
+    run_dir = temp_workspace / "experimental_runs" / "dryrun_01"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "checkpoint_path": str(ckpt),
+        "model_family": "sdxl",
+        "trigger_word": "ohwx person",
+        "start_mode": "lora",
+        "starting_lora": str(start_lora),
+        "lora_base_name": "ohwx_exp",
+        "rounds": 1,
+        "candidates_per_round": 12,
+        "accept_max": 6,
+        "resolution": "832x1152",
+        "synthetic_cap_pct": 35,
+        "pref_source": "auto",
+        "pref_strength": "medium",
+        "offload_unet": False,
+    }
+
+    el.run_experimental_loop_core(
+        run_id="dryrun_01",
+        run_dir=run_dir,
+        cfg=cfg,
+        real_items=ds["items"],
+        rated_pairs=rated_pairs,
+        adapter=DryRunRealTrainAdapter(),
+        stop_event=threading.Event(),
+        emit_event=events.append,
+    )
+
+    assert len(captured) == 1
+    call = captured[0]
+    assert any("native_train_worker.py" in str(a) for a in call["cmd"])
+    wcfg = call["cfg"]
+    assert wcfg["max_train_steps"] == el.DEFAULT_STEPS_PER_ROUND == 150
+    assert wcfg["unet_lr"] == pytest.approx(el.DEFAULT_UNET_LR)
+    assert wcfg["text_encoder_lr"] == 0.0
+    assert wcfg["ema_decay"] == pytest.approx(el.DEFAULT_EMA_DECAY)
+    assert wcfg["enable_face_loss_mask"] is True
+    assert wcfg["face_loss_weight"] == pytest.approx(el.DEFAULT_FACE_MASK_WEIGHT)
+    assert wcfg["huber_c"] == pytest.approx(el.DEFAULT_HUBER_C)
+    assert wcfg["min_snr_gamma"] == pytest.approx(el.DEFAULT_MIN_SNR_GAMMA)
+    assert wcfg["ip_noise_gamma"] == pytest.approx(el.DEFAULT_IP_NOISE_GAMMA)
+    assert wcfg["base_model_path"] == str(ckpt)
+
+    # Check staged subset has all 12 real crops + captions + accepted synthetics + DPO winners
+    subset_dir = Path(wcfg["subset_dir"])
+    real_files = sorted(subset_dir.glob("real_*.png"))
+    syn_files = sorted(subset_dir.glob("syn_*.png"))
+    dpo_w_files = sorted(subset_dir.glob("dpo_w_*.png"))
+    assert len(real_files) == 12
+    assert len(syn_files) >= 1
+    assert len(dpo_w_files) == 4
+    assert "ohwx person" in (subset_dir / "real_0000.txt").read_text(encoding="utf-8")
+
+    # Check per-sample weights: real == 1.0, synthetic <= 0.5
+    sw = wcfg["sample_weights"]
+    assert sw["real_0000.png"] == pytest.approx(1.0)
+    assert all(0.05 <= sw[f.name] <= 0.5 for f in syn_files)
+
+    # Check preference_manifest.json wired starting_lora_path and 4 DPO pairs
+    pref = call["pref"]
+    assert pref is not None
+    assert pref["mode"] == "continue"
+    assert Path(pref["starting_lora_path"]).is_file()
+    assert len(pref["pairs"]) == 4
+
+    # Check step progress streamed through emit_event and output artifacts exist
+    step_texts = [e.get("progress_text", "") for e in events if e.get("event") == "progress"]
+    assert any("Step 75 of 150" in t for t in step_texts)
+    assert any("Step 150 of 150" in t for t in step_texts)
+    out_lora = run_dir / "round_01" / "ohwx_exp_r01.safetensors"
+    out_resume = run_dir / "round_01" / "resume_state.pt"
+    assert out_lora.is_file()
+    assert out_resume.is_file()
+    assert out_lora.read_bytes() != start_lora.read_bytes()
+
+
+def test_train_round_fails_loudly_never_writes_dummy_lora(temp_workspace: Path, monkeypatch):
+    """If native_train_worker fails or writes no LoRA, train_round must raise and never write a dummy."""
+    ckpt = _write_minimal_safetensors(
+        temp_workspace / "models" / "checkpoints" / "sdxl_fail.safetensors",
+        {"conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj_weight": [1]},
+    )
+    start_lora = _write_minimal_safetensors(
+        temp_workspace / "models" / "loras" / "start_fail.safetensors",
+        {"lora_unet_down_blocks_0_attentions_0_transformer_blocks_0_attn1_to_q.lora_down.weight": [16, 320]},
+    )
+    img_path = temp_workspace / "real_0.png"
+    Image.new("RGB", (64, 64), (100, 100, 100)).save(img_path)
+
+    monkeypatch.setattr(
+        el,
+        "load_kohya_lora_safetensors",
+        lambda p: (
+            {"lora_unet_q.lora_down.weight": np.zeros((16, 320), dtype=np.float16)},
+            {"ss_network_dim": "16", "ss_network_alpha": "8"},
+        ),
+    )
+
+    adapter = el.ExperimentalWorkerAdapter(
+        aux=el.AuxModelsAdapter(aux_dir=temp_workspace / "models" / "aux", auto_download=False)
+    )
+
+    # Case 1: non-zero exit code
+    class FailingPopen:
+        def __init__(self, cmd, **kwargs):
+            self.stdout = io.StringIO(
+                "PLINTH_EVENT:" + json.dumps({"event": "error", "message": "CUDA OOM simulated"}) + "\n"
+            )
+
+        def wait(self) -> int:
+            return 1
+
+    monkeypatch.setattr(el.subprocess, "Popen", FailingPopen)
+    out_lora_1 = temp_workspace / "fail_case_1" / "r01.safetensors"
+    with pytest.raises(RuntimeError, match="CUDA OOM simulated"):
+        adapter.train_round(
+            run_id="fail01",
+            round_idx=1,
+            checkpoint_path=ckpt,
+            starting_lora_path=start_lora,
+            start_mode="lora",
+            real_images=[img_path],
+            synthetic_items=[],
+            out_lora_path=out_lora_1,
+            out_resume_path=temp_workspace / "fail_case_1" / "resume_state.pt",
+            manifest_hash="mhash1",
+            rated_pairs=[],
+            offload_unet=False,
+        )
+    assert not out_lora_1.exists(), "Must never copy starting LoRA or write dummy on failure"
+
+    # Case 2: exit code 0 but no output safetensors produced
+    class EmptyOutputPopen:
+        def __init__(self, cmd, **kwargs):
+            self.stdout = io.StringIO("")
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr(el.subprocess, "Popen", EmptyOutputPopen)
+    out_lora_2 = temp_workspace / "fail_case_2" / "r01.safetensors"
+    with pytest.raises(RuntimeError, match="did not produce"):
+        adapter.train_round(
+            run_id="fail02",
+            round_idx=0,
+            checkpoint_path=ckpt,
+            starting_lora_path=None,
+            start_mode="scratch",
+            real_images=[img_path],
+            synthetic_items=[],
+            out_lora_path=out_lora_2,
+            out_resume_path=temp_workspace / "fail_case_2" / "resume_state.pt",
+            manifest_hash="mhash2",
+            rated_pairs=[],
+            offload_unet=False,
+        )
+    assert not out_lora_2.exists(), "Must never write a dummy zero-tensor LoRA"
+
+
+def test_build_experimental_train_round_config_scratch_round0_enables_te(temp_workspace: Path):
+    """Scratch mode enables TE on round 0 only and freezes TE on round 1+."""
+    ckpt = _write_minimal_safetensors(
+        temp_workspace / "models" / "checkpoints" / "sdxl_scratch.safetensors",
+        {"conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj_weight": [1]},
+    )
+    r0_lora = _write_minimal_safetensors(
+        temp_workspace / "r0.safetensors",
+        {"lora_unet_x.lora_down.weight": [32, 320]},
+    )
+
+    cfg_r0, pref_r0 = el.build_experimental_train_round_config(
+        run_id="scr01",
+        round_idx=0,
+        checkpoint_path=ckpt,
+        starting_lora_path=None,
+        start_mode="scratch",
+        subset_dir=temp_workspace,
+        train_output_dir=temp_workspace,
+        out_lora_stem="scr_r00",
+        sample_weights={"real_0000.png": 1.0},
+        staged_dpo_pairs=[],
+        manifest_hash="h0",
+        dataset_sha="ds0",
+        dim=32,
+        alpha=16,
+        stop_flag_path=temp_workspace / "stop.flag",
+    )
+    assert cfg_r0["text_encoder_lr"] > 0.0
+    assert pref_r0 is None
+
+    cfg_r1, pref_r1 = el.build_experimental_train_round_config(
+        run_id="scr01",
+        round_idx=1,
+        checkpoint_path=ckpt,
+        starting_lora_path=r0_lora,
+        start_mode="scratch",
+        subset_dir=temp_workspace,
+        train_output_dir=temp_workspace,
+        out_lora_stem="scr_r01",
+        sample_weights={"real_0000.png": 1.0},
+        staged_dpo_pairs=[],
+        manifest_hash="h1",
+        dataset_sha="ds0",
+        dim=32,
+        alpha=16,
+        stop_flag_path=temp_workspace / "stop.flag",
+        pref_manifest_path=temp_workspace / "preference_manifest.json",
+    )
+    assert cfg_r1["text_encoder_lr"] == 0.0
+    assert pref_r1 is not None and pref_r1["mode"] == "continue"
+    assert pref_r1["starting_lora_path"] == str(r0_lora)
+
+
+@pytest.mark.skipif(
+    __import__("os").environ.get("PLINTH_RUN_HF_SMOKE") != "1",
+    reason="Opt-in HF transformers>=5 + diffusers CPU smoke test (set PLINTH_RUN_HF_SMOKE=1)",
+)
+def test_cpu_hf_tiny_clip_and_diffusers_smoke():
+    """Verify CLIP projection helpers and diffusers imports against real transformers>=5 and diffusers."""
+    import torch
+    from diffusers import DPMSolverMultistepScheduler, StableDiffusionXLPipeline
+    from transformers import CLIPModel, CLIPProcessor
+
+    model_id = "hf-internal-testing/tiny-random-CLIPModel"
+    proc = CLIPProcessor.from_pretrained(model_id)
+    model = CLIPModel.from_pretrained(model_id)
+    model.eval()
+
+    img = Image.new("RGB", (64, 64), (120, 140, 160))
+    with torch.no_grad():
+        t_in = proc(text=["a portrait photo", "a blurry image"], return_tensors="pt", padding=True)
+        t_emb = el._clip_text_embeds(model, t_in).float()
+        i_in = proc(images=img, return_tensors="pt")
+        i_emb = el._clip_image_embeds(model, i_in).float()
+
+    assert t_emb.ndim == 2 and t_emb.shape[0] == 2
+    assert i_emb.ndim == 2 and i_emb.shape[0] == 1
+    assert t_emb.shape[1] == i_emb.shape[1]
+    assert hasattr(StableDiffusionXLPipeline, "from_single_file")
+    assert hasattr(DPMSolverMultistepScheduler, "from_config")

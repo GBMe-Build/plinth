@@ -654,6 +654,12 @@ def run_training(cfg: dict[str, Any]) -> int:
     bucket_no_upscale = bool(cfg.get("bucket_no_upscale", True))
     repeats = max(1, int(cfg.get("repeats", 10)))
     epochs = max(1, int(cfg.get("epochs", 10)))
+    max_train_steps = max(0, int(cfg.get("max_train_steps") or 0))
+    raw_sample_weights = cfg.get("sample_weights") or {}
+    sample_weights: dict[str, float] = {
+        str(k): max(0.01, float(v))
+        for k, v in raw_sample_weights.items()
+    } if isinstance(raw_sample_weights, dict) else {}
     batch_size = max(1, int(cfg.get("batch_size") or tier_profile.get("train_batch_size", 1)))
     grad_accum_steps = max(1, int(cfg.get("grad_accum_steps") or tier_profile.get("grad_accum_steps", 1)))
     save_every = max(1, int(cfg.get("save_every_n_epochs", 1)))
@@ -746,6 +752,7 @@ def run_training(cfg: dict[str, Any]) -> int:
                 "bucket_w": bw,
                 "bucket_h": bh,
                 "caption": caption,
+                "loss_weight": float(sample_weights.get(img_path.name, 1.0)),
             }
         )
 
@@ -1450,7 +1457,11 @@ def run_training(cfg: dict[str, Any]) -> int:
 
     micro_batches_per_epoch = len(build_epoch_batches(0))
     steps_per_epoch = max(1, math.ceil(micro_batches_per_epoch / grad_accum_steps))
-    total_steps = max(1, steps_per_epoch * epochs)
+    if max_train_steps > 0:
+        epochs = max(1, math.ceil(max_train_steps / steps_per_epoch))
+        total_steps = max_train_steps
+    else:
+        total_steps = max(1, steps_per_epoch * epochs)
     warmup_steps = int(round(total_steps * (warmup_pct / 100.0)))
 
     stage_state: dict[str, Any] = {
@@ -1794,6 +1805,7 @@ def run_training(cfg: dict[str, Any]) -> int:
     )
 
     stopped_early = False
+    reached_max_steps = False
     last_stage_name = ""
     te_currently_frozen = not (train_te and bool(te_params))
     te_offloaded = text_encoder is None and text_encoder_2 is None
@@ -2053,6 +2065,14 @@ def run_training(cfg: dict[str, Any]) -> int:
                     snr_weight = torch.minimum(snr, gamma_t) / snr.clamp(min=1e-8)
                 per_sample = per_sample * snr_weight
 
+            if sample_weights:
+                item_weights = torch.tensor(
+                    [float(raw_items[i].get("loss_weight", 1.0)) for i in batch_idxs],
+                    device=device,
+                    dtype=per_sample.dtype,
+                )
+                per_sample = per_sample * item_weights
+
             # Diffusion-DPO + SFT Anchor for paired (winner, loser) preference items
             if pref_dpo_pairs and any(raw_items[i].get("dpo_role") == "winner" for i in batch_idxs):
                 dpo_losses = []
@@ -2187,12 +2207,17 @@ def run_training(cfg: dict[str, Any]) -> int:
                 )
                 t_last_emit = now
 
+            if max_train_steps > 0 and global_step >= max_train_steps:
+                reached_max_steps = True
+                break
+
         if stopped_early:
             break
 
         # End of epoch: save Kohya-compatible LoRA (< 1s, LoRA tensors only!)
-        if (epoch % save_every == 0) or (epoch == epochs):
-            fname = f"{output_slug}-{epoch:06d}.safetensors" if epoch < epochs else f"{output_slug}.safetensors"
+        is_final_save = reached_max_steps or (epoch == epochs)
+        if is_final_save or (epoch % save_every == 0):
+            fname = f"{output_slug}.safetensors" if is_final_save else f"{output_slug}-{epoch:06d}.safetensors"
             epoch_saved_filenames[epoch] = fname
             saved_path = export_kohya_lora(fname, epoch, global_step)
             size_mb = round(saved_path.stat().st_size / (1024 * 1024), 1)
@@ -2206,8 +2231,11 @@ def run_training(cfg: dict[str, Any]) -> int:
                 }
             )
 
-        if do_samples and (epoch % sample_every == 0 or epoch == epochs):
+        if do_samples and (is_final_save or epoch % sample_every == 0):
             render_epoch_samples(epoch)
+
+        if reached_max_steps:
+            break
 
     if stopped_early:
         partial_name = f"{output_slug}-step{global_step:05d}.safetensors"

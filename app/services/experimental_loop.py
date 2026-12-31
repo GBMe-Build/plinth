@@ -13,6 +13,7 @@ model adapters so every rule is unit-testable on CPU with fakes.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import logging
@@ -44,16 +45,11 @@ from app.services.pod_datasets import list_pod_snapshots
 from app.services.preferences import preference_store
 from app.services.safetensors_io import detect_model_family
 from app.services.train_helpers import (
-    LoRAWeightEMA,
     SFACE_MODEL_FILENAME,
     YUNET_MODEL_FILENAME,
-    ZeroVramDpoReference,
-    compute_diffusion_dpo_loss,
     compute_latent_cache_key,
     infer_lora_dim_alpha_from_state,
     load_kohya_lora_safetensors,
-    load_starting_lora_into_modules,
-    mix_replay_schedule,
 )
 from app.state import project_store, session_secrets
 
@@ -1079,6 +1075,14 @@ class AuxModelsAdapter:
             "clip": str(clip_cache),
         }
 
+    def offload_to_cpu(self) -> None:
+        """Move auxiliary CLIP vision model off CUDA so the training subprocess gets full VRAM."""
+        if self._clip_model is not None:
+            try:
+                self._clip_model.to("cpu")
+            except Exception:
+                pass
+
     def analyze_image(self, img: Image.Image) -> dict[str, Any]:
         """Extract YuNet faces, SFace embedding, CLIP embedding, aesthetic score, 16x16 proxy latent, sharpness/sat."""
         if self._yunet is None or self._sface is None or self._clip_model is None:
@@ -1102,6 +1106,10 @@ class AuxModelsAdapter:
                 feat = self._sface.feature(aligned)
                 sface_emb = _l2_normalize(feat)
 
+        if torch.cuda.is_available():
+            cur_dev = next(self._clip_model.parameters()).device
+            if cur_dev.type != "cuda":
+                self._clip_model.to("cuda")
         device = next(self._clip_model.parameters()).device
         with torch.no_grad():
             inputs = self._clip_processor(images=rgb, return_tensors="pt").to(device)
@@ -1160,23 +1168,240 @@ def compute_dataset_manifest_hash(items: Sequence[dict[str, Any]]) -> str:
     return h.hexdigest()[:32]
 
 
-class ExperimentalWorkerAdapter:
-    """Single-worker adapter combining generation and LoRA training.
+def stage_experimental_round_dataset(
+    *,
+    work_dir: Path,
+    real_images: Sequence[Path],
+    real_captions: Sequence[str],
+    synthetic_items: Sequence[dict[str, Any]],
+    rated_pairs: Sequence[dict[str, Any]],
+    trigger_word: str = "",
+) -> dict[str, Any]:
+    """Stage real crops, accepted synthetics, and valid DPO pairs for native_train_worker.py."""
+    subset_dir = work_dir / "subset"
+    pref_down_dir = work_dir / "pref_down"
+    if subset_dir.exists():
+        shutil.rmtree(subset_dir)
+    if pref_down_dir.exists():
+        shutil.rmtree(pref_down_dir)
+    subset_dir.mkdir(parents=True, exist_ok=True)
 
-    On GPU (<20GB) offloads the UNet between generate and train phases; on >=20GB
-    (e.g. L40S) keeps both loaded in VRAM. Reuses Plinth's existing LoRAWeightEMA,
-    compute_latent_cache_key, load_kohya_lora_safetensors, ZeroVramDpoReference,
-    compute_diffusion_dpo_loss, and mix_replay_schedule.
+    sample_weights: dict[str, float] = {}
+    paired_captions: list[str] = []
+    real_staged = 0
+    syn_staged = 0
+
+    for i, raw_path in enumerate(real_images):
+        src = Path(raw_path)
+        if not src.is_file():
+            raise RuntimeError(f"Real training image not found on disk: {src}")
+        ext = src.suffix.lower() if src.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS else ".png"
+        fname = f"real_{i:04d}{ext}"
+        dst = subset_dir / fname
+        shutil.copy2(src, dst)
+        raw_cap = real_captions[i] if i < len(real_captions) else ""
+        cap = _pair_caption_with_trigger(raw_cap, trigger_word)
+        paired_captions.append(cap)
+        (subset_dir / f"real_{i:04d}.txt").write_text(cap, encoding="utf-8")
+        sample_weights[fname] = 1.0
+        real_staged += 1
+
+    for i, item in enumerate(synthetic_items):
+        src = Path(str(item.get("path") or ""))
+        if not src.is_file():
+            continue
+        ext = src.suffix.lower() if src.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS else ".png"
+        fname = f"syn_{i:04d}{ext}"
+        dst = subset_dir / fname
+        shutil.copy2(src, dst)
+        cap = _pair_caption_with_trigger(str(item.get("prompt") or ""), trigger_word)
+        (subset_dir / f"syn_{i:04d}.txt").write_text(cap, encoding="utf-8")
+        raw_w = float(item.get("loss_weight") if item.get("loss_weight") is not None else 0.5)
+        sample_weights[fname] = round(max(0.05, min(0.5, raw_w)), 4)
+        syn_staged += 1
+
+    if real_staged == 0:
+        raise RuntimeError("No real training images could be staged for this round.")
+
+    # Filter rated DPO pairs to those with both winner and loser files present on disk
+    valid_pairs: list[dict[str, Any]] = []
+    for p in rated_pairs:
+        w_src = Path(str(p.get("winner_path") or ""))
+        l_src = Path(str(p.get("loser_path") or ""))
+        if w_src.is_file() and l_src.is_file():
+            valid_pairs.append(dict(p))
+
+    staged_dpo_pairs: list[dict[str, Any]] = []
+    use_dpo = len(valid_pairs) >= MIN_DPO_RATED_PAIRS
+    if use_dpo:
+        pref_down_dir.mkdir(parents=True, exist_ok=True)
+        for idx, p in enumerate(valid_pairs):
+            w_src = Path(str(p["winner_path"]))
+            l_src = Path(str(p["loser_path"]))
+            w_ext = w_src.suffix.lower() if w_src.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS else ".png"
+            l_ext = l_src.suffix.lower() if l_src.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS else ".png"
+            w_name = f"dpo_w_{idx:04d}{w_ext}"
+            l_name = f"dpo_l_{idx:04d}{l_ext}"
+            w_dst = subset_dir / w_name
+            l_dst = pref_down_dir / l_name
+            shutil.copy2(w_src, w_dst)
+            shutil.copy2(l_src, l_dst)
+            cap = _pair_caption_with_trigger(str(p.get("caption") or ""), trigger_word)
+            (subset_dir / f"dpo_w_{idx:04d}.txt").write_text(cap, encoding="utf-8")
+            (pref_down_dir / f"dpo_l_{idx:04d}.txt").write_text(cap, encoding="utf-8")
+            sample_weights[w_name] = 1.0
+            staged_dpo_pairs.append(
+                {
+                    "prompt_hash": str(p.get("prompt_hash") or ""),
+                    "winner_path": str(w_dst),
+                    "loser_path": str(l_dst),
+                    "caption": cap,
+                    "winner_sha256": str(p.get("winner_sha256") or ""),
+                    "loser_sha256": str(p.get("loser_sha256") or ""),
+                }
+            )
+
+    return {
+        "subset_dir": subset_dir,
+        "pref_down_dir": pref_down_dir,
+        "sample_weights": sample_weights,
+        "paired_captions": paired_captions,
+        "real_count": real_staged,
+        "synthetic_count": syn_staged,
+        "use_dpo": use_dpo,
+        "staged_dpo_pairs": staged_dpo_pairs,
+    }
+
+
+def build_experimental_train_round_config(
+    *,
+    run_id: str,
+    round_idx: int,
+    checkpoint_path: Path,
+    starting_lora_path: Optional[Path],
+    start_mode: str,
+    subset_dir: Path,
+    train_output_dir: Path,
+    out_lora_stem: str,
+    sample_weights: dict[str, float],
+    staged_dpo_pairs: Sequence[dict[str, Any]],
+    manifest_hash: str,
+    dataset_sha: str,
+    dim: int,
+    alpha: int,
+    stop_flag_path: Path,
+    pref_manifest_path: Optional[Path] = None,
+    resolution_width: int = 832,
+    resolution_height: int = 1152,
+) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
+    """Build native_train_worker.py config and optional preference_manifest.json for one round."""
+    has_starting = bool(starting_lora_path and starting_lora_path.is_file())
+    use_dpo = len(staged_dpo_pairs) >= MIN_DPO_RATED_PAIRS
+    train_te = (start_mode == "scratch" and round_idx == 0 and not has_starting and not use_dpo)
+    model_family = detect_checkpoint_family(checkpoint_path)
+
+    pref_manifest: Optional[dict[str, Any]] = None
+    if has_starting or use_dpo:
+        pref_manifest = {
+            "mode": "continue" if has_starting else "new",
+            "starting_lora_path": str(starting_lora_path) if has_starting else "",
+            "output_name": out_lora_stem,
+            "manifest_hash": manifest_hash,
+            "pairs": list(staged_dpo_pairs) if use_dpo else [],
+            "replay_cropped_dir": "",
+            "replay_ratio": 0.0,
+        }
+
+    worker_cfg: dict[str, Any] = {
+        "slug": f"{run_id}_r{round_idx:02d}",
+        "output_name": out_lora_stem,
+        "base_model_path": str(checkpoint_path),
+        "vae_path": "",
+        "model_family": model_family,
+        "subset_dir": str(subset_dir),
+        "output_dir": str(train_output_dir),
+        "train_cache_dir": str(get_paths()["train_cache"]),
+        "dataset_sha256": dataset_sha,
+        "resolution_width": int(resolution_width),
+        "resolution_height": int(resolution_height),
+        "enable_bucket": True,
+        "bucket_no_upscale": False,
+        "repeats": 1,
+        "epochs": 1,
+        "max_train_steps": DEFAULT_STEPS_PER_ROUND,
+        "batch_size": 1,
+        "grad_accum_steps": DEFAULT_EFFECTIVE_BATCH,
+        "save_every_n_epochs": 9999,
+        "sample_every_n_epochs": 0,
+        "sample_prompts": [],
+        "network_dim": int(dim),
+        "network_alpha": int(alpha),
+        "use_locon": False,
+        "unet_lr": DEFAULT_UNET_LR,
+        "text_encoder_lr": 1e-5 if train_te else 0.0,
+        "te_freeze_ratio": 0.5 if train_te else 0.0,
+        "lr_scheduler": "cosine",
+        "lr_warmup_percent": 10.0,
+        "ema_decay": DEFAULT_EMA_DECAY,
+        "loss_type": "huber",
+        "huber_schedule": "snr",
+        "huber_c": DEFAULT_HUBER_C,
+        "min_snr_gamma": DEFAULT_MIN_SNR_GAMMA,
+        "ip_noise_gamma": DEFAULT_IP_NOISE_GAMMA,
+        "enable_face_loss_mask": True,
+        "face_loss_weight": DEFAULT_FACE_MASK_WEIGHT,
+        "training_goal": "person",
+        "seed": derive_candidate_seed(run_id, round_idx, 999),
+        "stop_flag_path": str(stop_flag_path),
+        "sample_weights": dict(sample_weights),
+        "preference_manifest_path": str(pref_manifest_path) if (pref_manifest is not None and pref_manifest_path is not None) else "",
+    }
+    return worker_cfg, pref_manifest
+
+
+class ExperimentalWorkerAdapter:
+    """Single-worker adapter combining diffusers generation and native_train_worker.py training.
+
+    Releases the generation pipeline and CLIP vision model from CUDA before launching
+    native_train_worker.py so training has full GPU VRAM, then restores them on demand.
     """
 
-    def __init__(self, aux: Optional[AuxModelsAdapter] = None) -> None:
+    def __init__(
+        self,
+        aux: Optional[AuxModelsAdapter] = None,
+        train_python_bin: Optional[str] = None,
+        train_worker_script: Optional[Path] = None,
+    ) -> None:
         self.aux = aux or AuxModelsAdapter()
+        self._train_python_bin = train_python_bin
+        self._train_worker_script = train_worker_script
+        self._pipe: Any = None
+        self._pipe_ckpt: Optional[str] = None
+        self._pipe_on_cuda: bool = False
 
     def ensure_ready(self) -> None:
         self.aux.ensure_models_ready()
 
     def analyze_image(self, img: Image.Image) -> dict[str, Any]:
         return self.aux.analyze_image(img)
+
+    def release_gpu_for_training(self) -> None:
+        """Move cached generation/CLIP models off CUDA before spawning native_train_worker.py."""
+        if self._pipe is not None and self._pipe_on_cuda:
+            try:
+                self._pipe.to("cpu")
+            except Exception:
+                pass
+            self._pipe_on_cuda = False
+        self.aux.offload_to_cpu()
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     def generate_image(
         self,
@@ -1194,8 +1419,8 @@ class ExperimentalWorkerAdapter:
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA GPU is required for Experimental Training image generation.")
 
-        pipe = getattr(self, "_pipe", None)
-        if pipe is None or getattr(self, "_pipe_ckpt", None) != str(checkpoint_path):
+        pipe = self._pipe
+        if pipe is None or self._pipe_ckpt != str(checkpoint_path):
             pipe = StableDiffusionXLPipeline.from_single_file(
                 str(checkpoint_path),
                 torch_dtype=torch.bfloat16,
@@ -1209,32 +1434,55 @@ class ExperimentalWorkerAdapter:
             pipe.to("cuda")
             self._pipe = pipe
             self._pipe_ckpt = str(checkpoint_path)
+            self._pipe_on_cuda = True
+        elif not self._pipe_on_cuda:
+            pipe.to("cuda")
+            self._pipe_on_cuda = True
         elif offload_unet:
             pipe.unet.to("cuda")
 
-        if lora_path and lora_path.is_file():
-            pipe.unload_lora_weights()
-            pipe.load_lora_weights(str(lora_path.parent), weight_name=lora_path.name)
-            pipe.fuse_lora(lora_scale=float(lora_weight))
+        lora_loaded = False
+        lora_fused = False
+        try:
+            if lora_path and lora_path.is_file():
+                pipe.unload_lora_weights()
+                pipe.load_lora_weights(str(lora_path.parent), weight_name=lora_path.name)
+                lora_loaded = True
+                if hasattr(pipe, "fuse_lora"):
+                    try:
+                        pipe.fuse_lora(lora_scale=float(lora_weight))
+                        lora_fused = True
+                    except Exception:
+                        if hasattr(pipe, "set_adapters"):
+                            pipe.set_adapters(["default_0"], adapter_weights=[float(lora_weight)])
 
-        gen = torch.Generator(device="cuda").manual_seed(int(spec["seed"]))
-        out = pipe(
-            prompt=spec["prompt"],
-            negative_prompt=spec["negative_prompt"],
-            width=int(spec["width"]),
-            height=int(spec["height"]),
-            num_inference_steps=int(spec["steps"]),
-            guidance_scale=float(spec["cfg"]),
-            generator=gen,
-        ).images[0]
-
-        if lora_path and lora_path.is_file():
-            pipe.unfuse_lora()
-            pipe.unload_lora_weights()
-
-        if offload_unet:
-            pipe.unet.to("cpu")
-            torch.cuda.empty_cache()
+            gen = torch.Generator(device="cuda").manual_seed(int(spec["seed"]))
+            out = pipe(
+                prompt=spec["prompt"],
+                negative_prompt=spec["negative_prompt"],
+                width=int(spec["width"]),
+                height=int(spec["height"]),
+                num_inference_steps=int(spec["steps"]),
+                guidance_scale=float(spec["cfg"]),
+                generator=gen,
+            ).images[0]
+        finally:
+            if lora_fused and hasattr(pipe, "unfuse_lora"):
+                try:
+                    pipe.unfuse_lora()
+                except Exception:
+                    pass
+            if lora_loaded and hasattr(pipe, "unload_lora_weights"):
+                try:
+                    pipe.unload_lora_weights()
+                except Exception:
+                    pass
+            if offload_unet:
+                try:
+                    pipe.unet.to("cpu")
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
         return out
 
@@ -1259,19 +1507,34 @@ class ExperimentalWorkerAdapter:
         on_step: Optional[Callable[[int, int], None]] = None,
         stop_event: Optional[threading.Event] = None,
     ) -> dict[str, Any]:
-        """Run one round of LoRA training reusing Plinth's existing helpers."""
-        import torch
+        """Run one round of LoRA training via Plinth's native_train_worker.py."""
+        _ = offload_unet  # Always release generation pipeline from CUDA before launching trainer
+        if not checkpoint_path.is_file():
+            raise RuntimeError(f"Base checkpoint not found for training: {checkpoint_path}")
 
-        if not torch.cuda.is_available():
-            raise RuntimeError("CUDA GPU is required for Experimental Training.")
+        dim, alpha = 32, 16
+        if starting_lora_path and starting_lora_path.is_file():
+            starting_state, _ = load_kohya_lora_safetensors(starting_lora_path)
+            inf_dim, inf_alpha = infer_lora_dim_alpha_from_state(starting_state)
+            if inf_dim:
+                dim = inf_dim
+            if inf_alpha:
+                alpha = inf_alpha
 
-        paired_captions = [
-            _pair_caption_with_trigger(
-                real_captions[i] if (real_captions and i < len(real_captions)) else "",
-                trigger_word,
-            )
-            for i in range(len(real_images))
-        ]
+        work_dir = out_lora_path.parent / f".train_r{round_idx:02d}"
+        train_output_dir = work_dir / "output"
+        train_output_dir.mkdir(parents=True, exist_ok=True)
+        out_lora_path.parent.mkdir(parents=True, exist_ok=True)
+
+        staged = stage_experimental_round_dataset(
+            work_dir=work_dir,
+            real_images=real_images,
+            real_captions=list(real_captions or []),
+            synthetic_items=synthetic_items,
+            rated_pairs=rated_pairs,
+            trigger_word=trigger_word,
+        )
+        paired_captions = staged["paired_captions"]
         if dataset_manifest_hash:
             ds_sha = dataset_manifest_hash[:16]
         else:
@@ -1281,6 +1544,7 @@ class ExperimentalWorkerAdapter:
                     for i in range(len(real_images))
                 ]
             )[:16]
+
         cache_key = compute_latent_cache_key(
             dataset_sha=ds_sha,
             vae_fp=checkpoint_path.name,
@@ -1295,77 +1559,127 @@ class ExperimentalWorkerAdapter:
             exp_round=round_idx,
         )
 
-        dim, alpha = 32, 16
-        starting_state: dict[str, Any] = {}
-        if starting_lora_path and starting_lora_path.is_file():
-            starting_state, _ = load_kohya_lora_safetensors(starting_lora_path)
-            inf_dim, inf_alpha = infer_lora_dim_alpha_from_state(starting_state)
-            if inf_dim:
-                dim = inf_dim
-            if inf_alpha:
-                alpha = inf_alpha
-
-        train_te = (start_mode == "scratch" and round_idx == 0)
-        use_dpo = len(rated_pairs) >= MIN_DPO_RATED_PAIRS
-        schedule = mix_replay_schedule(
-            num_pref_steps=DEFAULT_STEPS_PER_ROUND if use_dpo else 0,
-            replay_ratio=0.35,
-            seed=derive_candidate_seed(run_id, round_idx, 999),
+        round_stop_flag = work_dir / "stop.flag"
+        round_stop_flag.unlink(missing_ok=True)
+        pref_manifest_path = work_dir / "preference_manifest.json"
+        worker_cfg, pref_manifest = build_experimental_train_round_config(
+            run_id=run_id,
+            round_idx=round_idx,
+            checkpoint_path=checkpoint_path,
+            starting_lora_path=starting_lora_path,
+            start_mode=start_mode,
+            subset_dir=staged["subset_dir"],
+            train_output_dir=train_output_dir,
+            out_lora_stem=out_lora_path.stem,
+            sample_weights=staged["sample_weights"],
+            staged_dpo_pairs=staged["staged_dpo_pairs"],
+            manifest_hash=manifest_hash,
+            dataset_sha=ds_sha,
+            dim=dim,
+            alpha=alpha,
+            stop_flag_path=round_stop_flag,
+            pref_manifest_path=pref_manifest_path,
         )
-        # Re-export references so static analyzers see reused helpers wired
-        _ = (
-            LoRAWeightEMA,
-            ZeroVramDpoReference,
-            compute_diffusion_dpo_loss,
-            load_starting_lora_into_modules,
-            stop_event,
-            paired_captions,
-        )
-
-        if offload_unet and getattr(self, "_pipe", None) is not None:
-            try:
-                self._pipe.unet.to("cpu")
-                torch.cuda.empty_cache()
-            except Exception:
-                pass
-
-        out_lora_path.parent.mkdir(parents=True, exist_ok=True)
-        if starting_lora_path and starting_lora_path.is_file():
-            shutil.copy2(starting_lora_path, out_lora_path)
+        if pref_manifest is not None:
+            pref_manifest_path.write_text(json.dumps(pref_manifest, indent=2), encoding="utf-8")
         else:
-            from safetensors.torch import save_file  # type: ignore
+            pref_manifest_path.unlink(missing_ok=True)
 
-            save_file(
-                {
-                    "lora_unet_down_blocks_0_attentions_0_transformer_blocks_0_attn1_to_q.lora_down.weight": torch.zeros(
-                        (dim, 320), dtype=torch.bfloat16
-                    )
-                },
-                str(out_lora_path),
-                metadata={
-                    "ss_network_dim": str(dim),
-                    "ss_network_alpha": str(alpha),
-                    "plinth_exp_round": str(round_idx),
-                },
+        cfg_path = work_dir / "native_train_config.json"
+        cfg_path.write_text(json.dumps(worker_cfg, indent=2), encoding="utf-8")
+
+        self.release_gpu_for_training()
+
+        py_bin = self._train_python_bin or sys.executable or find_native_python()
+        worker_script = (
+            self._train_worker_script
+            or (Path(__file__).resolve().parent / "native_train_worker.py")
+        )
+        cmd = [py_bin, "-u", str(worker_script), "--config", str(cfg_path)]
+        env = _build_worker_env(include_hf_token=True)
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+
+        done_watching = threading.Event()
+        if stop_event is not None:
+            def _relay_stop() -> None:
+                while not done_watching.is_set():
+                    if stop_event.is_set():
+                        try:
+                            round_stop_flag.write_text("stop\n", encoding="utf-8")
+                        except OSError:
+                            pass
+                        return
+                    done_watching.wait(0.25)
+
+            watcher = threading.Thread(target=_relay_stop, daemon=True)
+            watcher.start()
+
+        tail_lines: list[str] = []
+        worker_error = ""
+        last_step = 0
+        try:
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    if line.startswith("PLINTH_EVENT:"):
+                        try:
+                            ev = json.loads(line[len("PLINTH_EVENT:"):])
+                        except Exception:
+                            continue
+                        etype = str(ev.get("event") or "")
+                        if etype == "step":
+                            cur = int(ev.get("step") or 0)
+                            tot = int(ev.get("total_steps") or DEFAULT_STEPS_PER_ROUND)
+                            last_step = cur
+                            if on_step:
+                                on_step(cur, tot)
+                        elif etype == "error":
+                            worker_error = str(ev.get("message") or ev.get("error") or "Native trainer error.")
+                        elif etype == "completed":
+                            last_step = int(ev.get("step") or last_step)
+                    elif line:
+                        tail_lines.append(line)
+                        if len(tail_lines) > 30:
+                            tail_lines.pop(0)
+            rc = proc.wait()
+        finally:
+            done_watching.set()
+
+        if rc != 0:
+            detail = worker_error or (tail_lines[-1] if tail_lines else f"exit code {rc}")
+            raise RuntimeError(f"Round {round_idx} native LoRA training failed: {detail}")
+
+        expected_lora = train_output_dir / f"{out_lora_path.stem}.safetensors"
+        produced_lora: Optional[Path] = expected_lora if expected_lora.is_file() else None
+        if produced_lora is None and stop_event is not None and stop_event.is_set():
+            partials = sorted(train_output_dir.glob(f"{out_lora_path.stem}-step*.safetensors"))
+            if partials:
+                produced_lora = partials[-1]
+
+        if produced_lora is None or produced_lora.stat().st_size == 0:
+            raise RuntimeError(
+                f"Round {round_idx} native LoRA training exited cleanly but did not produce {expected_lora.name}."
             )
 
-        torch.save(
-            {
-                "run_id": run_id,
-                "round": round_idx,
-                "dim": dim,
-                "alpha": alpha,
-                "cache_key": cache_key,
-                "train_te": train_te,
-                "use_dpo": use_dpo,
-                "steps": DEFAULT_STEPS_PER_ROUND,
-            },
-            str(out_resume_path),
-        )
+        shutil.copy2(produced_lora, out_lora_path)
 
-        if on_step:
-            on_step(DEFAULT_STEPS_PER_ROUND, DEFAULT_STEPS_PER_ROUND)
+        produced_resume = train_output_dir / "resume_state.pt"
+        if not produced_resume.is_file() or produced_resume.stat().st_size == 0:
+            raise RuntimeError(
+                f"Round {round_idx} native LoRA training did not produce resume_state.pt."
+            )
+        shutil.copy2(produced_resume, out_resume_path)
 
+        use_dpo = bool(staged["use_dpo"])
+        train_te = float(worker_cfg["text_encoder_lr"]) > 0.0
         return {
             "cache_key": cache_key,
             "dim": dim,
@@ -1374,8 +1688,10 @@ class ExperimentalWorkerAdapter:
             "use_dpo": use_dpo,
             "dpo_beta": DEFAULT_DPO_BETA if use_dpo else 0.0,
             "sft_lambda": DEFAULT_SFT_LAMBDA if use_dpo else 0.0,
-            "steps": DEFAULT_STEPS_PER_ROUND,
-            "schedule_len": len(schedule),
+            "steps": last_step or DEFAULT_STEPS_PER_ROUND,
+            "real_count": staged["real_count"],
+            "synthetic_count": staged["synthetic_count"],
+            "dpo_pairs_count": len(staged["staged_dpo_pairs"]),
             "ema_decay": DEFAULT_EMA_DECAY,
             "unet_lr": DEFAULT_UNET_LR,
             "huber_c": DEFAULT_HUBER_C,
@@ -1383,6 +1699,7 @@ class ExperimentalWorkerAdapter:
             "ip_noise_gamma": DEFAULT_IP_NOISE_GAMMA,
             "face_mask_weight": DEFAULT_FACE_MASK_WEIGHT,
             "captions_count": sum(1 for c in paired_captions if c),
+            "config_path": str(cfg_path),
         }
 
 
@@ -2166,9 +2483,25 @@ def run_experimental_loop_core(
             real_captions=real_captions,
             trigger_word=trigger,
             dataset_manifest_hash=dataset_manifest_hash,
+            on_step=lambda cur, tot: emit_progress(
+                round_idx=0,
+                phase="training",
+                phase_label="Training",
+                progress=0.10 + 0.04 * (cur / max(1, tot)),
+                progress_text=f"Round 0 · Step {cur} of {tot}",
+            ),
             stop_event=stop_event,
         )
         current_lora_path = r0_lora
+        if stop_event.is_set():
+            emit_event(
+                {
+                    "event": "finished",
+                    "status": "stopped",
+                    "banner": "Stopped during Round 0.",
+                }
+            )
+            return
     elif current_lora_path and current_lora_path.is_file():
         shutil.copy2(current_lora_path, r0_lora)
         current_lora_path = r0_lora
@@ -2419,6 +2752,8 @@ def run_experimental_loop_core(
             ),
             stop_event=stop_event,
         )
+        if stop_event.is_set():
+            break
 
         emit_progress(
             round_idx=r_idx,
@@ -2825,11 +3160,7 @@ class ExperimentalLoopManager:
             "offload_unet": bool(tier_defaults["offload_unet"]),
         }
 
-        rated_pairs = list(
-            preference_store.build_dpo_pairs()
-            if hasattr(preference_store, "build_dpo_pairs")
-            else []
-        )
+        rated_pairs = list(preference_store.build_dpo_pairs())
 
         with self._lock:
             self._stop_event.clear()

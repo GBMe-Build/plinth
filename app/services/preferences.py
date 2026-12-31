@@ -206,6 +206,52 @@ class PreferenceStore:
             tmp.write_text(("\n".join(lines) + ("\n" if lines else "")), encoding="utf-8")
             os.replace(tmp, p)
 
+    def build_dpo_pairs(self) -> list[dict[str, Any]]:
+        """Build resolved (winner, loser) DPO pairs from rated images sharing a prompt_hash."""
+        records = self.load_ratings()
+        if not records:
+            return []
+        dedup_by_key: dict[str, dict[str, Any]] = {}
+        for r in records:
+            key = str(r.get("image_sha256") or "") or str(r.get("image_ref") or "")
+            if not key:
+                continue
+            prev = dedup_by_key.get(key)
+            if prev is None or _parse_iso_ts(str(r.get("timestamp") or "")) >= _parse_iso_ts(str(prev.get("timestamp") or "")):
+                dedup_by_key[key] = r
+
+        ups_by_ph: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        downs_by_ph: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for r in dedup_by_key.values():
+            ph = str(r.get("prompt_hash") or "") or compute_prompt_hash(str((r.get("params") or {}).get("prompt") or ""))
+            if r.get("verdict") == "up":
+                ups_by_ph[ph].append(r)
+            elif r.get("verdict") == "down":
+                downs_by_ph[ph].append(r)
+
+        pairs: list[dict[str, Any]] = []
+        for ph in sorted(set(ups_by_ph.keys()) & set(downs_by_ph.keys())):
+            u_list = sorted(ups_by_ph[ph], key=lambda x: _parse_iso_ts(str(x.get("timestamp") or "")), reverse=True)
+            d_list = sorted(downs_by_ph[ph], key=lambda x: _parse_iso_ts(str(x.get("timestamp") or "")), reverse=True)
+            for i in range(min(len(u_list), len(d_list))):
+                u_rec, d_rec = u_list[i], d_list[i]
+                w_src = self.resolve_image_path(str(u_rec.get("image_ref") or ""), u_rec.get("image_path"))
+                l_src = self.resolve_image_path(str(d_rec.get("image_ref") or ""), d_rec.get("image_path"))
+                if w_src is None or not w_src.is_file() or l_src is None or not l_src.is_file():
+                    continue
+                raw_prompt = str((u_rec.get("params") or {}).get("prompt") or (d_rec.get("params") or {}).get("prompt") or "")
+                pairs.append(
+                    {
+                        "prompt_hash": ph,
+                        "winner_path": str(w_src),
+                        "loser_path": str(l_src),
+                        "caption": strip_lora_tags(raw_prompt),
+                        "winner_sha256": str(u_rec.get("image_sha256") or ""),
+                        "loser_sha256": str(d_rec.get("image_sha256") or ""),
+                    }
+                )
+        return pairs
+
     def _count_pairs(self, records: list[dict[str, Any]]) -> int:
         ups_by_ph: Counter[str] = Counter()
         downs_by_ph: Counter[str] = Counter()
