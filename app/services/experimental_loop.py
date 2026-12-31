@@ -1030,8 +1030,12 @@ class AuxModelsAdapter:
         hf_token = os.environ.get("HF_TOKEN") or session_secrets.get_hf_token() or None
         try:
             if clip_cache.is_dir() and any(clip_cache.iterdir()):
-                self._clip_processor = CLIPProcessor.from_pretrained(str(clip_cache))
-                self._clip_model = CLIPModel.from_pretrained(str(clip_cache))
+                self._clip_processor = CLIPProcessor.from_pretrained(
+                    CLIP_VISION_MODEL_ID, cache_dir=str(clip_cache), token=hf_token
+                )
+                self._clip_model = CLIPModel.from_pretrained(
+                    CLIP_VISION_MODEL_ID, cache_dir=str(clip_cache), token=hf_token
+                )
             elif self.auto_download:
                 self._clip_processor = CLIPProcessor.from_pretrained(
                     CLIP_VISION_MODEL_ID,
@@ -1059,7 +1063,7 @@ class AuxModelsAdapter:
                     return_tensors="pt",
                     padding=True,
                 ).to(device)
-                t_feats = self._clip_model.get_text_features(**inputs).float().cpu().numpy()
+                t_feats = _clip_text_embeds(self._clip_model, inputs).float().cpu().numpy()
                 self._clip_pos_emb = _l2_normalize(t_feats[0])
                 self._clip_neg_emb = _l2_normalize(t_feats[1])
         except AuxModelUnavailableError:
@@ -1101,7 +1105,7 @@ class AuxModelsAdapter:
         device = next(self._clip_model.parameters()).device
         with torch.no_grad():
             inputs = self._clip_processor(images=rgb, return_tensors="pt").to(device)
-            c_feat = self._clip_model.get_image_features(**inputs).float().cpu().numpy()[0]
+            c_feat = _clip_image_embeds(self._clip_model, inputs).float().cpu().numpy()[0]
         clip_emb = _l2_normalize(c_feat)
         aesthetic = 0.0
         if self._clip_pos_emb is not None and self._clip_neg_emb is not None:
@@ -1653,6 +1657,22 @@ def resolve_dataset_items(dataset_kind: str, dataset_id: str) -> dict[str, Any]:
 
     raise ValueError(f"Unsupported dataset kind: {dataset_kind}")
 
+
+
+def _clip_image_embeds(model: Any, inputs: Any) -> Any:
+    """Projected CLIP image embeddings; independent of the transformers return type."""
+    out = model.vision_model(pixel_values=inputs["pixel_values"])
+    pooled = out.pooler_output if hasattr(out, "pooler_output") else out[1]
+    return model.visual_projection(pooled)
+
+
+def _clip_text_embeds(model: Any, inputs: Any) -> Any:
+    """Projected CLIP text embeddings; independent of the transformers return type."""
+    out = model.text_model(
+        input_ids=inputs["input_ids"], attention_mask=inputs.get("attention_mask")
+    )
+    pooled = out.pooler_output if hasattr(out, "pooler_output") else out[1]
+    return model.text_projection(pooled)
 
 def resolve_dataset_images(dataset_kind: str, dataset_id: str) -> tuple[list[Path], str, str]:
     """Resolve real training images and trigger word for a project or pod snapshot."""
