@@ -1029,6 +1029,7 @@
 
           <!-- Resolution & Upload Controls -->
           <div class="card step-card res-bar">
+            <h2 class="card-title"><span class="step-card-num">1 ·</span> Resolution &amp; Upload</h2>
             <div class="res-controls">
               <div class="res-inputs">
                 <label class="field compact">
@@ -1041,16 +1042,16 @@
                   <input type="number" id="targetHeight" value="1152" step="64" min="256" max="2048" />
                 </label>
               </div>
-              <div class="preset-chips">
-                <button type="button" class="chip" data-w="832" data-h="1152">832 × 1152 Portrait</button>
-                <button type="button" class="chip" data-w="1024" data-h="1024">1024 × 1024 Square</button>
-                <button type="button" class="chip" data-w="1152" data-h="832">1152 × 832 Landscape</button>
-              </div>
               <button type="button" class="btn secondary sm" id="autoMatchOrientationsBtn" title="Match each photo's crop to its natural landscape (1152×832) or portrait (832×1152) orientation">Auto-Match</button>
               <label class="checkbox-label" title="Saves full-resolution cropped images &amp; Dataset ZIP; Plinth handles bucket resizing during training.">
                 <input type="checkbox" id="keepFullResToggle" />
                 <span>Keep full res</span>
               </label>
+              <div class="preset-chips">
+                <button type="button" class="chip" data-w="832" data-h="1152">832 × 1152 Portrait</button>
+                <button type="button" class="chip" data-w="1024" data-h="1024">1024 × 1024 Square</button>
+                <button type="button" class="chip" data-w="1152" data-h="832">1152 × 832 Landscape</button>
+              </div>
               <span id="snapNotice" class="badge amber hidden">Snapped to multiple of 64</span>
             </div>
 
@@ -1089,7 +1090,7 @@
 
           <div class="card step-card gallery-pane">
             <div class="card-head-row">
-              <h2 class="card-title">Uploaded Photos (<span id="galleryCount">0</span>)</h2>
+              <h2 class="card-title"><span class="step-card-num">2 ·</span> Uploaded Photos (<span id="galleryCount">0</span>)</h2>
               <span class="muted small">Click any photo to adjust its crop</span>
             </div>
             <div id="photoGallery" class="photo-grid">

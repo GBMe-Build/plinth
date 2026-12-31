@@ -4895,3 +4895,37 @@ a.btn:focus-visible {
   background: #fef2f2;
   border-color: #fca5a5;
 }
+
+/* Trainer Step 2: compact guide, resolution controls, and upload */
+#view-trainer #step-2 .guide-top { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; }
+#view-trainer #step-2 .guide-label-row, #view-trainer #step-2 .guide-strip-right, #view-trainer #step-2 .meter-meta { display: contents; }
+#view-trainer #step-2 #readinessHeadline { grid-column: 1 / -1; grid-row: 1; font-size: 13.5px; line-height: 20px; overflow-wrap: anywhere; }
+#view-trainer #step-2 #guideGoalBadge { grid-column: 1; grid-row: 2; justify-self: start; white-space: nowrap; }
+#view-trainer #step-2 .guide-strip .meter-box { grid-column: 2; grid-row: 2; min-width: 0; display: grid; grid-template-columns: auto minmax(32px, 1fr) auto; align-items: center; gap: 8px; font-size: 12px; line-height: 18px; }
+#view-trainer #step-2 .meter-meta > span:first-child { grid-column: 1; grid-row: 1; }
+#view-trainer #step-2 .guide-strip .progress-track { grid-column: 2; grid-row: 1; }
+#view-trainer #step-2 #photoCountStat { grid-column: 3; grid-row: 1; white-space: nowrap; }
+#view-trainer #step-2 #datasetGuideCard { position: relative; }
+#view-trainer #step-2 .guide-tips-details { position: static; grid-column: 3; grid-row: 2; }
+#view-trainer #step-2 .guide-tips-details > summary { height: 28px; padding: 0 10px; line-height: 18px; }
+#view-trainer #step-2 .guide-tips-body { position: absolute; z-index: 5; top: calc(100% + 4px); left: 0; right: 0; width: auto; margin: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); box-shadow: 0 6px 20px rgba(15, 23, 42, 0.12); }
+#view-trainer #step-2 .guide-tips-body p { margin: 0; font-size: 12.5px; line-height: 18px; }
+#view-trainer #step-2 .guide-tradeoffs { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+#view-trainer #step-2 .res-bar { gap: 10px; }
+#view-trainer #step-2 .res-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 8px; }
+#view-trainer #step-2 .res-inputs { flex: 1 1 236px; min-width: 0; align-items: flex-end; gap: 8px; }
+#view-trainer #step-2 .res-inputs > .field { flex: 1 1 0; min-width: 0; gap: 4px; }
+#view-trainer #step-2 .res-inputs > .field > span { font-size: 12.5px; line-height: 18px; }
+#view-trainer #step-2 .res-inputs input { width: 100%; height: 32px; padding: 0 8px; }
+#view-trainer #step-2 #globalFlipBtn { flex: 0 0 32px; width: 32px; height: 32px; font-size: 15px; }
+#view-trainer #step-2 #autoMatchOrientationsBtn { flex: 0 0 auto; height: 28px; padding: 0 10px; margin: 0 2px 2px; }
+#view-trainer #step-2 .res-controls > .checkbox-label { flex: 0 0 auto; height: 32px; margin: 0; white-space: nowrap; }
+#view-trainer #step-2 .preset-chips { flex: 1 1 100%; gap: 6px; flex-wrap: wrap; }
+#view-trainer #step-2 .preset-chips .chip { flex: 1 1 auto; height: 32px; min-width: 0; display: inline-flex; align-items: center; justify-content: center; padding: 0 6px; white-space: nowrap; }
+#view-trainer #step-2 .res-bar > .progress-wrap, #view-trainer #step-2 #cropErrorBanner { margin: 0; }
+#view-trainer #step-2 #dropZone { padding: 8px 10px; border-radius: var(--radius-sm); }
+#view-trainer #step-2 #dropZone .dropzone-inner { flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; font-size: 12.5px; line-height: 18px; text-align: left; }
+#view-trainer #step-2 #dropZone .muted { font-size: 12px; line-height: 18px; }
+#view-trainer #step-2 #browsePhotosBtn { font: inherit; font-weight: 600; padding: 0; }
+#view-trainer #step-2 .gallery-pane > .card-head-row { align-items: baseline; margin-bottom: 10px; }
+#view-trainer #step-2 .gallery-pane > .card-head-row > span { font-size: 12px; line-height: 18px; }
