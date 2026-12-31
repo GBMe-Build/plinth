@@ -4929,3 +4929,69 @@ a.btn:focus-visible {
 #view-trainer #step-2 #browsePhotosBtn { font: inherit; font-weight: 600; padding: 0; }
 #view-trainer #step-2 .gallery-pane > .card-head-row { align-items: baseline; margin-bottom: 10px; }
 #view-trainer #step-2 .gallery-pane > .card-head-row > span { font-size: 12px; line-height: 18px; }
+
+/* Experimental Training: aligned Advanced settings */
+#view-experimental #xtAdvanced > .gen-accordion-body { display: flex; flex-direction: column; gap: 10px; }
+#view-experimental #xtAdvanced .form-row-2 {
+  align-items: start;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: auto auto auto;
+  column-gap: 8px;
+  row-gap: 0;
+}
+#view-experimental #xtAdvanced .field,
+#view-experimental #xtAdvanced .form-row-2 > .field {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+}
+#view-experimental #xtAdvanced .form-row-2 > .field {
+  display: grid;
+  grid-template-rows: subgrid;
+  grid-row: span 3;
+  gap: 4px;
+  align-content: start;
+}
+#view-experimental #xtAdvanced .field > span:first-child {
+  display: block;
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+#view-experimental #xtAdvanced .field > input[type="number"],
+#view-experimental #xtAdvanced .field > select {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  margin: 0;
+  padding: 0 8px;
+}
+#view-experimental #xtAdvanced .field > select { padding-right: 28px; }
+#view-experimental #xtAdvanced .field > .segmented {
+  display: flex;
+  flex-wrap: wrap;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  gap: 4px;
+}
+#view-experimental #xtAdvanced .field > .segmented > .seg-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+#view-experimental #xtAdvanced .field > input[type="range"] { width: 100%; margin: 0; }
+#view-experimental #xtAdvanced .field > .hint {
+  display: block;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
