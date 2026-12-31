@@ -77,6 +77,7 @@
         <span class="step-sep">›</span>
         <button class="step-btn" data-step="4"><span class="step-num">4</span><span>Train &amp; Test</span></button>
       </nav>
+      <button type="button" id="trainerRestartBtn" class="btn ghost sm trainer-restart-btn" title="Start over with a fresh setup. Saved projects are kept.">↺ Restart</button>
     </div>
   </div>
 
@@ -763,17 +764,18 @@
     <!-- STEP 1: SETUP & MODEL                                            -->
     <!-- ================================================================ -->
     <section id="step-1" class="step-panel active">
-      <div class="page-head">
-        <div>
-          <h1 title="Configure what you are training and pick your SDXL or Pony base checkpoint.">Project Setup &amp; Base Model</h1>
+      <div class="flow-head">
+        <div class="flow-head-text">
+          <h1 class="flow-title" title="Configure what you are training and pick your SDXL, Pony, or Illustrious base checkpoint.">LoRA Trainer · Step 1 of 4</h1>
+          <p class="flow-sub">Configure what you are training and pick your base checkpoint.</p>
         </div>
       </div>
 
-      <div class="grid-2-wide">
-        <!-- Left: Project & Training Goal -->
-        <div class="stack">
-          <div class="card">
-            <h2 class="card-title">Project Identity</h2>
+      <div class="trainer-layout trainer-layout-s1">
+        <!-- Left: Project Identity, Goal, Base Model, VAE & Save Setup -->
+        <div class="trainer-left-col">
+          <div class="card step-card">
+            <h2 class="card-title"><span class="step-card-num">1 ·</span> Project Identity</h2>
             <div class="form-row-2">
               <label class="field">
                 <span>Project Name</span>
@@ -784,8 +786,9 @@
                 <input type="text" id="triggerWord" placeholder="e.g. ohwx woman" value="ohwx woman" />
               </label>
             </div>
+            <small class="hint">Use a new project name for a separate run; reusing an existing name updates that project.</small>
 
-            <div class="field" style="margin-top: 14px;">
+            <div class="field" style="margin-top: 12px;">
               <div class="family-label-row">
                 <span>Model Family</span>
                 <span id="modelFamilyDetected" class="badge slate hidden" title="Detected from selected checkpoint">Detected: Standard SDXL</span>
@@ -800,8 +803,8 @@
             </div>
           </div>
 
-          <div class="card">
-            <h2 class="card-title" title="Your Training Goal automatically tailors caption tag stripping, recommended photo counts, and Plinth learning rates.">Training Goal</h2>
+          <div class="card step-card">
+            <h2 class="card-title" title="Your Training Goal automatically tailors caption tag stripping, recommended photo counts, and Plinth learning rates."><span class="step-card-num">2 ·</span> Training Goal</h2>
 
             <div class="goal-grid goal-chips-row" id="goalGrid" style="margin-top: 8px;">
               <button type="button" class="goal-card active" data-goal="person">
@@ -828,14 +831,10 @@
               <input type="text" id="focusNote" placeholder="e.g. realistic skin pores and natural window lighting" />
             </label>
           </div>
-        </div>
 
-        <!-- Right: Base Model & VAE -->
-        <div class="stack">
-
-          <div class="card">
+          <div class="card step-card">
             <div class="card-head-row">
-              <h2 class="card-title">Base Model Checkpoint</h2>
+              <h2 class="card-title"><span class="step-card-num">3 ·</span> Base Model Checkpoint</h2>
               <button type="button" class="btn ghost sm" id="refreshModelsBtn">Refresh Local</button>
             </div>
 
@@ -844,26 +843,28 @@
               <select id="localCheckpointSelect" title="Choose a downloaded local checkpoint"></select>
             </label>
 
-            <details class="collapsible-overrides" id="step1AdvancedPathDetails" style="margin-top: 8px;">
-              <summary>
-                <span>Advanced</span>
-                <span class="muted small">Custom checkpoint path</span>
+            <details class="card gen-accordion trainer-accordion" id="step1AdvancedPathDetails" style="margin-top: 8px;">
+              <summary class="gen-accordion-head">
+                <span class="gen-accordion-title-wrap"><strong>Advanced</strong></span>
+                <span class="gen-accordion-summary">Custom checkpoint path</span>
+                <span class="gen-accordion-chevron" aria-hidden="true">▾</span>
               </summary>
-              <div class="collapsible-overrides-body">
-                <label class="field compact">
+              <div class="gen-accordion-body">
+                <label class="field compact" style="margin-top: 10px;">
                   <span>Checkpoint Path</span>
                   <input type="text" id="baseModelPath" placeholder="/workspace/models/checkpoints/model.safetensors" title="Full path to a local .safetensors checkpoint file" />
                 </label>
               </div>
             </details>
 
-            <details class="collapsible-overrides" id="step1CivitaiDownloadDetails" style="margin-top: 10px;">
-              <summary>
-                <span>Download Base Model from CivitAI</span>
-                <span class="muted small">By Version ID</span>
+            <details class="card gen-accordion trainer-accordion" id="step1CivitaiDownloadDetails" style="margin-top: 8px;">
+              <summary class="gen-accordion-head">
+                <span class="gen-accordion-title-wrap"><strong>Download Base Model from CivitAI</strong></span>
+                <span class="gen-accordion-summary">By Version ID</span>
+                <span class="gen-accordion-chevron" aria-hidden="true">▾</span>
               </summary>
-              <div class="collapsible-overrides-body">
-                <div class="form-row-2">
+              <div class="gen-accordion-body">
+                <div class="form-row-2" style="margin-top: 10px;">
                   <label class="field compact">
                     <span>CivitAI Version ID</span>
                     <input type="text" id="civitaiVersionId" value="" placeholder="e.g. 128078" />
@@ -889,8 +890,8 @@
             </div>
           </div>
 
-          <div class="card">
-            <h2 class="card-title">Optional External VAE</h2>
+          <div class="card step-card">
+            <h2 class="card-title"><span class="step-card-num">4 ·</span> Optional External VAE</h2>
             <div class="segmented" id="vaeModeGroup" style="margin-top: 8px;">
               <button type="button" class="seg-btn active" data-value="baked">Baked-in VAE</button>
               <button type="button" class="seg-btn" data-value="sdxl_fp16_fix">SDXL FP16-Fix</button>
@@ -918,8 +919,51 @@
             </div>
           </div>
 
-          <div class="step-footer-actions">
-            <button type="button" class="btn primary lg" id="saveSetupBtn">Save Setup &amp; Continue to Upload →</button>
+          <div class="action-row-sticky trainer-step1-actions">
+            <button type="button" class="btn primary" id="saveSetupBtn">Save Setup &amp; Continue to Upload →</button>
+          </div>
+        </div>
+
+        <!-- Right: Read-only Setup Summary -->
+        <div class="trainer-right-col">
+          <div class="card trainer-summary-card" id="trainerSetupSummaryCard">
+            <div class="card-head-row">
+              <div>
+                <h2 class="card-title">Setup summary</h2>
+                <p class="muted small">Live overview of your current LoRA Trainer configuration.</p>
+              </div>
+              <span id="trainerSumFamilyBadge" class="badge slate">Standard SDXL</span>
+            </div>
+            <dl class="trainer-summary-list">
+              <div class="trainer-summary-row">
+                <dt>Project Name</dt>
+                <dd id="trainerSumName">my_sdxl_lora</dd>
+              </div>
+              <div class="trainer-summary-row">
+                <dt>Trigger Word</dt>
+                <dd id="trainerSumTrigger">ohwx woman</dd>
+              </div>
+              <div class="trainer-summary-row">
+                <dt>Training Goal</dt>
+                <dd id="trainerSumGoal">Person / Character</dd>
+              </div>
+              <div class="trainer-summary-row">
+                <dt>Base Checkpoint</dt>
+                <dd id="trainerSumCheckpoint" class="trainer-summary-path">Not selected</dd>
+              </div>
+              <div class="trainer-summary-row">
+                <dt>VAE</dt>
+                <dd id="trainerSumVae">Baked-in VAE</dd>
+              </div>
+              <div class="trainer-summary-row">
+                <dt>Resolution</dt>
+                <dd id="trainerSumResolution">832 × 1152</dd>
+              </div>
+              <div class="trainer-summary-row" id="trainerSumDatasetRow">
+                <dt>Dataset &amp; Captions</dt>
+                <dd id="trainerSumDataset">Not saved yet</dd>
+              </div>
+            </dl>
           </div>
         </div>
       </div>
@@ -929,14 +973,15 @@
     <!-- STEP 2: UPLOAD & CROP                                            -->
     <!-- ================================================================ -->
     <section id="step-2" class="step-panel">
-      <div class="page-head">
-        <div>
-          <h1 title="Crop photos to exact SDXL dimensions before JoyCaption runs, so captions only describe what's inside the frame.">Upload &amp; Crop Dataset</h1>
+      <div class="flow-head">
+        <div class="flow-head-text">
+          <h1 class="flow-title" title="Crop photos to exact SDXL dimensions before JoyCaption runs, so captions only describe what's inside the frame.">LoRA Trainer · Step 2 of 4</h1>
+          <p class="flow-sub">Upload and crop photos to exact dimensions before JoyCaption runs.</p>
         </div>
         <div class="row-actions">
-          <button type="button" class="btn secondary" id="openPodDatasetsBtn" title="Clone or import a locally saved dataset snapshot">Load Snapshot</button>
-          <button type="button" class="btn secondary" id="saveToPodStep2Btn" title="Save this cropped dataset &amp; captions locally for instant A/B runs">Save Snapshot</button>
-          <label class="btn secondary file-btn">
+          <button type="button" class="btn secondary sm" id="openPodDatasetsBtn" title="Clone or import a locally saved dataset snapshot">Load Snapshot</button>
+          <button type="button" class="btn secondary sm" id="saveToPodStep2Btn" title="Save this cropped dataset &amp; captions locally for instant A/B runs">Save Snapshot</button>
+          <label class="btn secondary sm file-btn">
             Import Dataset ZIP
             <input type="file" id="zipImportInput" accept=".zip" hidden />
           </label>
@@ -944,151 +989,156 @@
         </div>
       </div>
 
-      <!-- Tailored Dataset Guide & Live Readiness Meter -->
-      <div class="card guide-card guide-strip" id="datasetGuideCard">
-        <div class="guide-top">
-          <div class="guide-label-row">
-            <span class="badge cobalt" id="guideGoalBadge">Person / Character</span>
-            <strong id="readinessHeadline">Upload 20–40 photos for the sweet spot</strong>
-          </div>
-          <div class="guide-strip-right">
-            <div class="meter-box">
-              <div class="meter-meta">
-                <span>Readiness</span>
-                <strong id="photoCountStat">0 photos</strong>
+      <div class="trainer-layout trainer-layout-s2">
+        <!-- Left: Guide, Resolution/Upload Bar, Gallery -->
+        <div class="trainer-left-col">
+          <!-- Tailored Dataset Guide & Live Readiness Meter -->
+          <div class="card step-card guide-strip" id="datasetGuideCard">
+            <div class="guide-top">
+              <div class="guide-label-row">
+                <span class="badge cobalt" id="guideGoalBadge">Person / Character</span>
+                <strong id="readinessHeadline">Upload 20–40 photos for the sweet spot</strong>
               </div>
-              <div class="progress-track"><div class="progress-fill emerald" id="readinessMeterBar"></div></div>
-            </div>
-            <details class="guide-tips-details">
-              <summary class="btn ghost sm">Guide ▾</summary>
-              <div class="guide-tips-body">
-                <p class="muted small" id="readinessAdjustment">Add photos below to calculate repeats, steps, and learning rates automatically.</p>
-                <div class="guide-tradeoffs" style="margin-top: 6px;">
-                  <div class="tradeoff">
-                    <span class="tradeoff-tag amber">Fewer photos</span>
-                    <span id="guideFewerNote"></span>
+              <div class="guide-strip-right">
+                <div class="meter-box">
+                  <div class="meter-meta">
+                    <span>Readiness</span>
+                    <strong id="photoCountStat">0 photos</strong>
                   </div>
-                  <div class="tradeoff">
-                    <span class="tradeoff-tag emerald">More photos</span>
-                    <span id="guideMoreNote"></span>
-                  </div>
+                  <div class="progress-track"><div class="progress-fill emerald" id="readinessMeterBar"></div></div>
                 </div>
+                <details class="guide-tips-details">
+                  <summary class="btn ghost sm">Guide ▾</summary>
+                  <div class="guide-tips-body">
+                    <p class="muted small" id="readinessAdjustment">Add photos below to calculate repeats, steps, and learning rates automatically.</p>
+                    <div class="guide-tradeoffs" style="margin-top: 6px;">
+                      <div class="tradeoff">
+                        <span class="tradeoff-tag amber">Fewer photos</span>
+                        <span id="guideFewerNote"></span>
+                      </div>
+                      <div class="tradeoff">
+                        <span class="tradeoff-tag emerald">More photos</span>
+                        <span id="guideMoreNote"></span>
+                      </div>
+                    </div>
+                  </div>
+                </details>
               </div>
-            </details>
-          </div>
-        </div>
-      </div>
-
-      <!-- Resolution & Upload Controls -->
-      <div class="card res-bar">
-        <div class="res-controls">
-          <div class="res-inputs">
-            <label class="field compact">
-              <span>Width (px)</span>
-              <input type="number" id="targetWidth" value="832" step="64" min="256" max="2048" />
-            </label>
-            <button type="button" class="btn icon-btn flip-btn" id="globalFlipBtn" title="Flip Portrait / Landscape">⇄</button>
-            <label class="field compact">
-              <span>Height (px)</span>
-              <input type="number" id="targetHeight" value="1152" step="64" min="256" max="2048" />
-            </label>
-          </div>
-          <div class="preset-chips">
-            <button type="button" class="chip" data-w="832" data-h="1152">832 × 1152 Portrait</button>
-            <button type="button" class="chip" data-w="1024" data-h="1024">1024 × 1024 Square</button>
-            <button type="button" class="chip" data-w="1152" data-h="832">1152 × 832 Landscape</button>
-          </div>
-          <button type="button" class="btn secondary sm" id="autoMatchOrientationsBtn" title="Match each photo's crop to its natural landscape (1152×832) or portrait (832×1152) orientation">Auto-Match</button>
-          <label class="checkbox-label" title="Saves full-resolution cropped images &amp; Dataset ZIP; Plinth handles bucket resizing during training.">
-            <input type="checkbox" id="keepFullResToggle" />
-            <span>Keep full res</span>
-          </label>
-          <span id="snapNotice" class="badge amber hidden">Snapped to multiple of 64</span>
-        </div>
-
-        <div id="applyCropsProgressWrap" class="progress-wrap hidden">
-          <div class="progress-meta">
-            <span id="applyCropsProgressText">Cropping 0 / 0…</span>
-            <span id="applyCropsProgressPct">0%</span>
-          </div>
-          <div class="progress-track lg"><div class="progress-fill" id="applyCropsProgressBar"></div></div>
-        </div>
-
-        <div id="dropZone" class="dropzone slim">
-          <input type="file" id="photoUploadInput" multiple accept="image/*" hidden />
-          <div class="dropzone-inner slim-row">
-            <span><strong>Drop photos here</strong> or <button type="button" class="link-btn" id="browsePhotosBtn">browse files</button></span>
-            <span class="muted small">Auto blur, low-res &amp; duplicate checks run on upload</span>
-          </div>
-        </div>
-        <div id="photoUploadProgressWrap" class="progress-wrap upload-progress hidden" role="status" aria-live="polite">
-          <div class="progress-meta">
-            <span id="photoUploadProgressText">Uploading…</span>
-            <span id="photoUploadProgressPct">0%</span>
-          </div>
-          <div class="progress-track"><div class="progress-fill" id="photoUploadProgressBar"></div></div>
-        </div>
-        <div id="zipImportProgressWrap" class="progress-wrap upload-progress hidden" role="status" aria-live="polite">
-          <div class="progress-meta">
-            <span id="zipImportProgressText">Uploading…</span>
-            <span id="zipImportProgressPct">0%</span>
-          </div>
-          <div class="progress-track"><div class="progress-fill" id="zipImportProgressBar"></div></div>
-        </div>
-      </div>
-
-      <div id="cropErrorBanner" class="alert red hidden" role="alert"></div>
-
-      <!-- Gallery + Interactive Cropper -->
-      <div class="workspace-split">
-        <div class="card gallery-pane">
-          <div class="card-head-row">
-            <h2 class="card-title">Uploaded Photos (<span id="galleryCount">0</span>)</h2>
-            <span class="muted small">Click any photo to adjust its crop</span>
-          </div>
-          <div id="photoGallery" class="photo-grid">
-            <div class="empty-state">No photos uploaded yet. Drop images above or import a saved Dataset ZIP.</div>
-          </div>
-        </div>
-
-        <div class="card cropper-pane">
-          <div class="card-head-row">
-            <div>
-              <h2 class="card-title">Interactive Cropper</h2>
-              <p class="muted small" id="cropperMeta">Select a photo on the left to adjust framing</p>
-            </div>
-            <div class="row-actions">
-              <button type="button" class="btn secondary sm" id="perImageFlipBtn" disabled>⇄ Flip This Photo</button>
-              <button type="button" class="btn ghost sm" id="resetCropBtn" disabled>Auto-Center</button>
-              <button type="button" class="btn danger sm" id="cropDeleteBtn" disabled title="Delete this photo and jump to the next one">Delete Photo</button>
             </div>
           </div>
 
-          <div id="trainerUpscaleWarningBanner" class="alert amber hidden">
-            <strong>Upscale Warning:</strong> <span id="upscaleWarningText"></span>
+          <!-- Resolution & Upload Controls -->
+          <div class="card step-card res-bar">
+            <div class="res-controls">
+              <div class="res-inputs">
+                <label class="field compact">
+                  <span>Width (px)</span>
+                  <input type="number" id="targetWidth" value="832" step="64" min="256" max="2048" />
+                </label>
+                <button type="button" class="btn icon-btn flip-btn" id="globalFlipBtn" title="Flip Portrait / Landscape">⇄</button>
+                <label class="field compact">
+                  <span>Height (px)</span>
+                  <input type="number" id="targetHeight" value="1152" step="64" min="256" max="2048" />
+                </label>
+              </div>
+              <div class="preset-chips">
+                <button type="button" class="chip" data-w="832" data-h="1152">832 × 1152 Portrait</button>
+                <button type="button" class="chip" data-w="1024" data-h="1024">1024 × 1024 Square</button>
+                <button type="button" class="chip" data-w="1152" data-h="832">1152 × 832 Landscape</button>
+              </div>
+              <button type="button" class="btn secondary sm" id="autoMatchOrientationsBtn" title="Match each photo's crop to its natural landscape (1152×832) or portrait (832×1152) orientation">Auto-Match</button>
+              <label class="checkbox-label" title="Saves full-resolution cropped images &amp; Dataset ZIP; Plinth handles bucket resizing during training.">
+                <input type="checkbox" id="keepFullResToggle" />
+                <span>Keep full res</span>
+              </label>
+              <span id="snapNotice" class="badge amber hidden">Snapped to multiple of 64</span>
+            </div>
+
+            <div id="applyCropsProgressWrap" class="progress-wrap hidden">
+              <div class="progress-meta">
+                <span id="applyCropsProgressText">Cropping 0 / 0…</span>
+                <span id="applyCropsProgressPct">0%</span>
+              </div>
+              <div class="progress-track lg"><div class="progress-fill" id="applyCropsProgressBar"></div></div>
+            </div>
+
+            <div id="dropZone" class="dropzone slim">
+              <input type="file" id="photoUploadInput" multiple accept="image/*" hidden />
+              <div class="dropzone-inner slim-row">
+                <span><strong>Drop photos here</strong> or <button type="button" class="link-btn" id="browsePhotosBtn">browse files</button></span>
+                <span class="muted small">Auto blur, low-res &amp; duplicate checks run on upload</span>
+              </div>
+            </div>
+            <div id="photoUploadProgressWrap" class="progress-wrap upload-progress hidden" role="status" aria-live="polite">
+              <div class="progress-meta">
+                <span id="photoUploadProgressText">Uploading…</span>
+                <span id="photoUploadProgressPct">0%</span>
+              </div>
+              <div class="progress-track"><div class="progress-fill" id="photoUploadProgressBar"></div></div>
+            </div>
+            <div id="zipImportProgressWrap" class="progress-wrap upload-progress hidden" role="status" aria-live="polite">
+              <div class="progress-meta">
+                <span id="zipImportProgressText">Uploading…</span>
+                <span id="zipImportProgressPct">0%</span>
+              </div>
+              <div class="progress-track"><div class="progress-fill" id="zipImportProgressBar"></div></div>
+            </div>
           </div>
 
-          <div id="imageWarningsList" class="warning-pills"></div>
+          <div id="cropErrorBanner" class="alert red hidden" role="alert"></div>
 
-          <div class="cropper-stage" id="cropperStage">
-            <canvas id="cropCanvas" width="600" height="520"></canvas>
-            <div id="cropperEmpty" class="empty-state">Select a photo to preview and drag its locked aspect-ratio crop box.</div>
+          <div class="card step-card gallery-pane">
+            <div class="card-head-row">
+              <h2 class="card-title">Uploaded Photos (<span id="galleryCount">0</span>)</h2>
+              <span class="muted small">Click any photo to adjust its crop</span>
+            </div>
+            <div id="photoGallery" class="photo-grid">
+              <div class="empty-state">No photos uploaded yet. Drop images above or import a saved Dataset ZIP.</div>
+            </div>
           </div>
+        </div>
 
-          <div class="cropper-controls">
-            <label class="zoom-row">
-              <span>Crop Zoom</span>
-              <input type="range" id="cropZoomSlider" min="25" max="100" value="100" disabled />
-              <span id="cropSizeReadout" class="muted small">—</span>
-            </label>
-          </div>
+        <!-- Right: Interactive Cropper -->
+        <div class="trainer-right-col">
+          <div class="card cropper-pane">
+            <div class="card-head-row">
+              <div>
+                <h2 class="card-title">Interactive Cropper</h2>
+                <p class="muted small" id="cropperMeta">Select a photo on the left to adjust framing</p>
+              </div>
+              <div class="row-actions">
+                <button type="button" class="btn secondary sm" id="perImageFlipBtn" disabled>⇄ Flip This Photo</button>
+                <button type="button" class="btn ghost sm" id="resetCropBtn" disabled>Auto-Center</button>
+                <button type="button" class="btn danger sm" id="cropDeleteBtn" disabled title="Delete this photo and jump to the next one">Delete Photo</button>
+              </div>
+            </div>
 
-          <div class="cropper-nav" id="cropperNav">
-            <button type="button" class="btn secondary sm" id="cropPrevBtn" disabled title="Save this crop and go to the previous photo (Left Arrow)">← Previous</button>
-            <span id="cropperCounter" class="badge slate" aria-live="polite">—</span>
-            <button type="button" class="btn secondary sm" id="cropNextBtn" disabled title="Save this crop and go to the next photo (Right Arrow)">Next →</button>
+            <div id="trainerUpscaleWarningBanner" class="alert amber hidden">
+              <strong>Upscale Warning:</strong> <span id="upscaleWarningText"></span>
+            </div>
+
+            <div id="imageWarningsList" class="warning-pills"></div>
+
+            <div class="cropper-stage" id="cropperStage">
+              <canvas id="cropCanvas" width="600" height="520"></canvas>
+              <div id="cropperEmpty" class="empty-state">Select a photo to preview and drag its locked aspect-ratio crop box.</div>
+            </div>
+
+            <div class="cropper-controls">
+              <label class="zoom-row">
+                <span>Crop Zoom</span>
+                <input type="range" id="cropZoomSlider" min="25" max="100" value="100" disabled />
+                <span id="cropSizeReadout" class="muted small">—</span>
+              </label>
+            </div>
+
+            <div class="cropper-nav" id="cropperNav">
+              <button type="button" class="btn secondary sm" id="cropPrevBtn" disabled title="Save this crop and go to the previous photo (Left Arrow)">← Previous</button>
+              <span id="cropperCounter" class="badge slate" aria-live="polite">—</span>
+              <button type="button" class="btn secondary sm" id="cropNextBtn" disabled title="Save this crop and go to the next photo (Right Arrow)">Next →</button>
+            </div>
+            <p class="muted small cropper-nav-hint" id="cropperNavHint">Tip: use ← / → arrow keys to move between photos. Each move saves the current crop.</p>
           </div>
-          <p class="muted small cropper-nav-hint" id="cropperNavHint">Tip: use ← / → arrow keys to move between photos. Each move saves the current crop.</p>
         </div>
       </div>
     </section>
@@ -1097,107 +1147,113 @@
     <!-- STEP 3: LOCAL JOYCAPTION & CAPTION REVIEW                        -->
     <!-- ================================================================ -->
     <section id="step-3" class="step-panel">
-      <div class="page-head">
-        <div>
-          <h1 title="Runs JoyCaption Beta One locally on your GPU — VRAM is freed automatically before Plinth trains.">Local JoyCaption &amp; Caption Review</h1>
+      <div class="flow-head">
+        <div class="flow-head-text">
+          <h1 class="flow-title" title="Runs JoyCaption Beta One locally on your GPU — VRAM is freed automatically before Plinth trains.">LoRA Trainer · Step 3 of 4</h1>
+          <p class="flow-sub">Run JoyCaption locally on your GPU and review or bulk-edit captions.</p>
         </div>
         <div class="row-actions">
           <button type="button" class="btn secondary" id="continueToTrainBtn">Continue to Train &amp; Test →</button>
         </div>
       </div>
 
-      <!-- JoyCaption & Bulk Caption Controls -->
-      <div class="card">
-        <div class="caption-bulk-combined">
-          <div class="caption-toolbar">
-            <div class="row-actions">
-              <button type="button" class="btn primary" id="runJoyCaptionBtn">Run Local JoyCaption</button>
-              <label class="checkbox-label">
-                <input type="checkbox" id="stripGoalTagsToggle" checked />
-                <span>Strip goal tags</span>
-              </label>
-              <label class="checkbox-label" id="tagsOnlyToggleWrap" title="When checked, captions use only the trigger, Pony tags, and booru tags — the plain-English JoyCaption description is left out.">
-                <input type="checkbox" id="tagsOnlyCaptionsToggle" />
-                <span>Tags only</span>
-              </label>
-              <label class="checkbox-label" id="ponyScoreToggleWrap" title="Add Pony score tags (off by default)">
-                <input type="checkbox" id="ponyScoreTagsToggle" />
-                <span>Pony score tags</span>
-              </label>
-            </div>
-            <span id="captionStatusText" class="muted small">Ready to caption cropped images</span>
-          </div>
+      <div class="trainer-layout trainer-layout-s3">
+        <!-- Left: JoyCaption Toolbar & Cropped Dataset Grid -->
+        <div class="trainer-left-col">
+          <div class="card step-card">
+            <h2 class="card-title"><span class="step-card-num">1 ·</span> JoyCaption &amp; Bulk Tools</h2>
+            <div class="caption-bulk-combined" style="margin-top: 8px;">
+              <div class="caption-toolbar">
+                <div class="row-actions">
+                  <button type="button" class="btn primary" id="runJoyCaptionBtn">Run Local JoyCaption</button>
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="stripGoalTagsToggle" checked />
+                    <span>Strip goal tags</span>
+                  </label>
+                  <label class="checkbox-label" id="tagsOnlyToggleWrap" title="When checked, captions use only the trigger, Pony tags, and booru tags — the plain-English JoyCaption description is left out.">
+                    <input type="checkbox" id="tagsOnlyCaptionsToggle" />
+                    <span>Tags only</span>
+                  </label>
+                  <label class="checkbox-label" id="ponyScoreToggleWrap" title="Add Pony score tags (off by default)">
+                    <input type="checkbox" id="ponyScoreTagsToggle" />
+                    <span>Pony score tags</span>
+                  </label>
+                </div>
+                <span id="captionStatusText" class="muted small">Ready to caption cropped images</span>
+              </div>
 
-          <div class="bulk-bar">
-            <select id="bulkActionSelect">
-              <option value="remove_tag">Remove tag everywhere</option>
-              <option value="prepend_tag">Prepend tag to all</option>
-              <option value="append_tag">Append tag to all</option>
-              <option value="find_replace">Find &amp; replace text</option>
-            </select>
-            <input type="text" id="bulkValueInput" placeholder="Tag or text (e.g. blurry)" />
-            <input type="text" id="bulkReplaceInput" class="hidden" placeholder="Replace with…" />
-            <button type="button" class="btn secondary sm" id="applyBulkCaptionBtn">Apply to All</button>
-          </div>
-        </div>
-
-        <div id="captionProgressWrap" class="progress-wrap hidden" style="margin-top: 8px;">
-          <div class="progress-meta">
-            <span id="captionProgressMsg">Loading JoyCaption…</span>
-            <span id="captionProgressPct">0%</span>
-          </div>
-          <div class="progress-track"><div class="progress-fill" id="captionProgressBar"></div></div>
-        </div>
-      </div>
-
-      <!-- Gallery + Caption Inspector -->
-      <div class="workspace-split">
-        <div class="card gallery-pane">
-          <h2 class="card-title">Cropped Dataset (<span id="captionGalleryCount">0</span>)</h2>
-          <div id="captionGallery" class="photo-grid">
-            <div class="empty-state">Apply crops in Step 2 first to review and edit captions here.</div>
-          </div>
-        </div>
-
-        <div class="card inspector-pane">
-          <div class="card-head-row">
-            <h2 class="card-title">Caption Inspector</h2>
-            <div class="row-actions inspector-nav">
-              <button type="button" class="btn secondary sm" id="captionPrevBtn" title="Previous photo (←) — unsaved edits are saved first" disabled>← Previous</button>
-              <span id="captionNavCounter" class="muted small inspector-nav-counter">0 / 0</span>
-              <button type="button" class="btn secondary sm" id="captionNextBtn" title="Next photo (→) — unsaved edits are saved first" disabled>Next →</button>
-              <button type="button" class="btn primary sm" id="saveCaptionBtn" disabled>Save Caption</button>
-            </div>
-          </div>
-
-          <div id="captionInspectorBody" class="hidden">
-            <div class="inspector-preview-row">
-              <img id="inspectorImg" alt="Selected cropped photo" />
-              <div class="inspector-meta">
-                <strong id="inspectorFilename"></strong>
-                <span id="inspectorDims" class="muted small"></span>
-                <div id="strippedTagsNote" class="muted small" style="margin-top: 8px;"></div>
+              <div class="bulk-bar">
+                <select id="bulkActionSelect">
+                  <option value="remove_tag">Remove tag everywhere</option>
+                  <option value="prepend_tag">Prepend tag to all</option>
+                  <option value="append_tag">Append tag to all</option>
+                  <option value="find_replace">Find &amp; replace text</option>
+                </select>
+                <input type="text" id="bulkValueInput" placeholder="Tag or text (e.g. blurry)" />
+                <input type="text" id="bulkReplaceInput" class="hidden" placeholder="Replace with…" />
+                <button type="button" class="btn secondary sm" id="applyBulkCaptionBtn">Apply to All</button>
               </div>
             </div>
 
-            <label class="field" style="margin-top: 12px;">
-              <span>Short Descriptive Sentence</span>
-              <textarea id="captionSentenceInput" rows="2" placeholder="Objective plain-English description…"></textarea>
-            </label>
-
-            <div class="field" style="margin-top: 12px;">
-              <span>Booru Tags <span class="muted">(click × to remove, Enter to add)</span></span>
-              <div id="tagChipsContainer" class="tag-chips"></div>
-              <input type="text" id="newTagInput" placeholder="Add a tag and press Enter…" />
+            <div id="captionProgressWrap" class="progress-wrap hidden" style="margin-top: 8px;">
+              <div class="progress-meta">
+                <span id="captionProgressMsg">Loading JoyCaption…</span>
+                <span id="captionProgressPct">0%</span>
+              </div>
+              <div class="progress-track"><div class="progress-fill" id="captionProgressBar"></div></div>
             </div>
-
-            <label class="field" style="margin-top: 12px;">
-              <span>Final .txt Caption Written for Plinth</span>
-              <textarea id="captionRawInput" rows="4"></textarea>
-            </label>
           </div>
 
-          <div id="captionInspectorEmpty" class="empty-state">Select a cropped photo on the left to inspect or edit its caption.</div>
+          <div class="card step-card gallery-pane">
+            <h2 class="card-title"><span class="step-card-num">2 ·</span> Cropped Dataset (<span id="captionGalleryCount">0</span>)</h2>
+            <div id="captionGallery" class="photo-grid" style="margin-top: 8px;">
+              <div class="empty-state">Apply crops in Step 2 first to review and edit captions here.</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Caption Inspector -->
+        <div class="trainer-right-col">
+          <div class="card inspector-pane">
+            <div class="card-head-row">
+              <h2 class="card-title">Caption Inspector</h2>
+              <div class="row-actions inspector-nav">
+                <button type="button" class="btn secondary sm" id="captionPrevBtn" title="Previous photo (←) — unsaved edits are saved first" disabled>← Previous</button>
+                <span id="captionNavCounter" class="muted small inspector-nav-counter">0 / 0</span>
+                <button type="button" class="btn secondary sm" id="captionNextBtn" title="Next photo (→) — unsaved edits are saved first" disabled>Next →</button>
+                <button type="button" class="btn primary sm" id="saveCaptionBtn" disabled>Save Caption</button>
+              </div>
+            </div>
+
+            <div id="captionInspectorBody" class="hidden">
+              <div class="inspector-preview-row">
+                <img id="inspectorImg" alt="Selected cropped photo" />
+                <div class="inspector-meta">
+                  <strong id="inspectorFilename"></strong>
+                  <span id="inspectorDims" class="muted small"></span>
+                  <div id="strippedTagsNote" class="muted small" style="margin-top: 8px;"></div>
+                </div>
+              </div>
+
+              <label class="field" style="margin-top: 12px;">
+                <span>Short Descriptive Sentence</span>
+                <textarea id="captionSentenceInput" rows="2" placeholder="Objective plain-English description…"></textarea>
+              </label>
+
+              <div class="field" style="margin-top: 12px;">
+                <span>Booru Tags <span class="muted">(click × to remove, Enter to add)</span></span>
+                <div id="tagChipsContainer" class="tag-chips"></div>
+                <input type="text" id="newTagInput" placeholder="Add a tag and press Enter…" />
+              </div>
+
+              <label class="field" style="margin-top: 12px;">
+                <span>Final .txt Caption Written for Plinth</span>
+                <textarea id="captionRawInput" rows="4"></textarea>
+              </label>
+            </div>
+
+            <div id="captionInspectorEmpty" class="empty-state">Select a cropped photo on the left to inspect or edit its caption.</div>
+          </div>
         </div>
       </div>
     </section>
@@ -1206,9 +1262,10 @@
     <!-- STEP 4: TRAIN, TEST & DOWNLOAD                                   -->
     <!-- ================================================================ -->
     <section id="step-4" class="step-panel">
-      <div class="page-head step4-head">
-        <div>
-          <h1 title="Every saved epoch drops straight into Plinth Native's LoRA library—compare epochs in Generate and stop early once it's nailed.">Train, Evaluate &amp; Download</h1>
+      <div class="flow-head step4-head">
+        <div class="flow-head-text">
+          <h1 class="flow-title" title="Every saved epoch drops straight into Plinth Native's LoRA library—compare epochs in Generate and stop early once it's nailed.">LoRA Trainer · Step 4 of 4</h1>
+          <p class="flow-sub">Review your training plan, launch training, compare epochs, and download.</p>
         </div>
         <div class="row-actions">
           <button type="button" class="btn secondary sm hidden" id="trainFromRatingsStep4Btn">Train from Ratings…</button>
@@ -1220,206 +1277,223 @@
         </div>
       </div>
 
-      <!-- Top Row: Training Plan + Live Progress side-by-side -->
-      <div class="step4-top-grid">
-      <!-- Auto-Scaled Training Plan -->
-      <div class="card">
-        <div class="card-head-row">
-          <div>
-            <h2 class="card-title" id="trainPlanTitle">Auto-Scaled Training Plan</h2>
-            <p class="summary-highlight" id="planSummaryText">Configure project and upload photos to calculate training math.</p>
+      <div class="trainer-layout trainer-layout-s4">
+        <!-- Left: Plan, Settings, Advanced & Per-Epoch Preview Prompts -->
+        <div class="trainer-left-col">
+          <!-- Auto-Scaled Training Plan -->
+          <div class="card step-card">
+            <div class="card-head-row">
+              <div>
+                <h2 class="card-title" id="trainPlanTitle"><span class="step-card-num">1 ·</span> Auto-Scaled Training Plan</h2>
+                <p class="summary-highlight" id="planSummaryText">Configure project and upload photos to calculate training math.</p>
+              </div>
+            </div>
+
+            <div class="stat-pills" id="planStatPills"></div>
+            <p class="muted small" id="gpuProfileNote" style="margin-top: 10px;"></p>
+
+            <button type="button" class="trainer-adv-toggle" id="toggleAdvancedBtn" aria-expanded="false">
+              <span class="gen-accordion-title-wrap"><strong>Advanced Settings</strong></span>
+              <span class="gen-accordion-summary">Learning rates, LoRA capacity, optimizer, caption handling</span>
+              <span class="gen-accordion-chevron" aria-hidden="true">▾</span>
+            </button>
+
+            <!-- Collapsible Advanced Overrides -->
+            <div id="advancedDrawer" class="advanced-drawer hidden">
+              <div class="adv-section">
+                <div class="adv-section-head">
+                  <span class="adv-section-title">Training length</span>
+                  <span class="adv-section-hint">Controls total optimizer steps and how images are batched.</span>
+                </div>
+                <div class="form-row-3">
+                  <label class="field compact"><span>Repeats</span><input type="number" id="advRepeats" min="1" max="50" /></label>
+                  <label class="field compact"><span>Epochs</span><input type="number" id="advEpochs" min="1" max="40" /></label>
+                  <label class="field compact"><span>Batch Size</span><input type="number" id="advBatchSize" min="1" max="8" /></label>
+                </div>
+                <div class="row-actions" style="margin-top: 8px;">
+                  <label class="checkbox-label"><input type="checkbox" id="advBucket" /><span>Enable Aspect-Ratio Bucketing</span></label>
+                </div>
+              </div>
+
+              <div class="adv-section" id="nativeAdvancedRow">
+                <div class="adv-section-head">
+                  <span class="adv-section-title">Learning</span>
+                  <span class="adv-section-hint">Learning rates, LoRA capacity, optimizer, and VRAM trade-offs.</span>
+                </div>
+                <div class="form-row-4">
+                  <label class="field compact"><span>UNet LR</span><input type="number" id="advUnetLr" step="0.00001" /></label>
+                  <label class="field compact"><span>Text Encoder LR</span><input type="number" id="advTeLr" step="0.00001" /></label>
+                  <label class="field compact"><span>Network Dim</span><input type="number" id="advDim" step="4" min="4" max="256" /></label>
+                  <label class="field compact"><span>Network Alpha</span><input type="number" id="advAlpha" step="4" min="1" max="256" /></label>
+                  <label class="field compact">
+                    <span>Training Routine</span>
+                    <select id="advTrainingRoutine" title="Auto matches your project's Training Goal preset">
+                      <option value="auto">Auto (by goal)</option>
+                      <option value="person">Person / Character</option>
+                      <option value="standard">Standard</option>
+                      <option value="detail">Detail / Texture</option>
+                      <option value="pose">Pose / Composition</option>
+                      <option value="style">Style / Lighting</option>
+                    </select>
+                  </label>
+                  <label class="field compact">
+                    <span>Optimizer</span>
+                    <select id="advOptimizer" title="Auto picks Fused AdamW on ≥40GB GPUs, AdamW 8-bit on 16–39GB, Adafactor on 12GB">
+                      <option value="">Auto (by VRAM)</option>
+                      <option value="adamw_fused">AdamW (Fused)</option>
+                      <option value="adamw8bit">AdamW 8-bit</option>
+                      <option value="adafactor">Adafactor</option>
+                      <option value="prodigy">Prodigy</option>
+                    </select>
+                  </label>
+                  <label class="field compact">
+                    <span>LR Scheduler</span>
+                    <select id="advLrScheduler">
+                      <option value="cosine">Cosine</option>
+                      <option value="cosine_with_restarts">Cosine w/ Restarts</option>
+                      <option value="constant_with_warmup">Constant + Warmup</option>
+                    </select>
+                  </label>
+                  <label class="field compact">
+                    <span>Loss Function</span>
+                    <select id="advLossType">
+                      <option value="mse">MSE</option>
+                      <option value="huber">Huber (Smooth)</option>
+                    </select>
+                  </label>
+                  <label class="field compact">
+                    <span>Grad Checkpointing</span>
+                    <select id="advGradCkpt" title="Auto turns gradient checkpointing off on ≥40GB GPUs and on below 40GB">
+                      <option value="auto">Auto (by VRAM)</option>
+                      <option value="off">Off (Fastest)</option>
+                      <option value="on">On (Lowest VRAM)</option>
+                    </select>
+                  </label>
+                  <label class="field compact">
+                    <span>Noise Offset</span>
+                    <input type="number" id="advNoiseOffset" min="0" max="0.5" step="0.01" value="0" />
+                  </label>
+                </div>
+                <p id="trainingRoutineHint" class="routine-hint"></p>
+                <div class="row-actions" style="margin-top: 8px;">
+                  <label class="checkbox-label"><input type="checkbox" id="advLocon" /><span>Enable LoCon Conv Layers</span></label>
+                </div>
+              </div>
+
+              <div class="adv-section">
+                <div class="adv-section-head">
+                  <span class="adv-section-title">Caption handling</span>
+                  <span class="adv-section-hint">Controls trigger token pinning, tag shuffling, and tag dropout.</span>
+                </div>
+                <div class="form-row-3">
+                  <label class="field compact"><span>Keep Tokens</span><input type="number" id="advKeepTokens" min="0" max="10" /></label>
+                  <label class="field compact">
+                    <span>Tag Dropout (0–0.9)</span>
+                    <input type="number" id="advTagDropout" min="0" max="0.9" step="0.05" value="0" />
+                  </label>
+                  <label class="checkbox-label" style="align-self: end; padding-bottom: 6px;">
+                    <input type="checkbox" id="advShuffleTags" />
+                    <span>Shuffle Tags</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="row-actions" style="margin-top: 12px;">
+                <button type="button" class="btn secondary sm" id="applyOverridesBtn">Recalculate Plan</button>
+              </div>
+            </div>
           </div>
-          <button type="button" class="btn ghost sm" id="toggleAdvancedBtn">Advanced Settings ▾</button>
+
+          <!-- Editable Sample Prompts -->
+          <details class="card step-card gen-accordion step4-prompts-details" id="samplePromptsDetails">
+            <summary class="gen-accordion-head step4-prompts-summary">
+              <div class="row-actions">
+                <h2 class="card-title" style="margin: 0;" title="Plinth Native renders one preview image per prompt after every epoch (Euler a) so you can watch likeness &amp; detail evolve live."><span class="step-card-num">2 ·</span> Per-Epoch Preview Prompts</h2>
+                <span class="muted small" id="samplePromptCount"></span>
+              </div>
+              <div class="row-actions">
+                <button type="button" class="btn ghost sm" id="resetSuggestedPromptsBtn" title="Reload Plinth's suggested preview prompts for this project's goal and model">Reset Suggested</button>
+                <button type="button" class="btn ghost sm" id="savePromptsBtn">Save Prompts</button>
+                <button type="button" class="btn secondary sm" id="addSamplePromptBtn">+ Add Prompt</button>
+                <span class="gen-accordion-chevron" aria-hidden="true">▾</span>
+              </div>
+            </summary>
+            <div class="gen-accordion-body">
+              <div id="samplePromptCards" class="sample-prompt-cards" aria-live="polite" style="margin-top: 10px;"></div>
+            </div>
+          </details>
         </div>
 
-        <div class="stat-pills" id="planStatPills"></div>
-        <p class="muted small" id="gpuProfileNote" style="margin-top: 10px;"></p>
+        <!-- Right: Progress, Loss Sparkline, Epochs, Previews, Log Drawer -->
+        <div class="trainer-right-col trainer-step4-right">
+          <!-- Live Training Progress -->
+          <div class="card step4-progress-card">
+            <div class="card-head-row">
+              <h2 class="card-title">Live Progress</h2>
+              <div class="train-metrics">
+                <span class="badge emerald" id="trainEngineBadge">Plinth Native</span>
+                <span class="badge cobalt hidden" id="trainStageBadge"></span>
+                <span class="badge slate" id="trainStatusBadge">Idle</span>
+              </div>
+            </div>
+            <div class="muted small" id="trainMetricsText" style="margin-bottom: 6px;">Step 0 / 0 · Epoch 0 / 0</div>
 
-        <!-- Collapsible Advanced Overrides -->
-        <div id="advancedDrawer" class="advanced-drawer hidden">
-          <div class="adv-section">
-            <div class="adv-section-head">
-              <span class="adv-section-title">Training length</span>
-              <span class="adv-section-hint">Controls total optimizer steps and how images are batched.</span>
+            <div class="progress-wrap">
+              <div class="progress-track lg"><div class="progress-fill" id="trainProgressBar"></div></div>
             </div>
-            <div class="form-row-3">
-              <label class="field compact"><span>Repeats</span><input type="number" id="advRepeats" min="1" max="50" /></label>
-              <label class="field compact"><span>Epochs</span><input type="number" id="advEpochs" min="1" max="40" /></label>
-              <label class="field compact"><span>Batch Size</span><input type="number" id="advBatchSize" min="1" max="8" /></label>
+            <div id="trainSparklineWrap" class="train-sparkline-wrap hidden">
+              <div class="train-sparkline-head">
+                <span class="muted small"><strong>Live Loss Curve</strong> (EMA smoothed)</span>
+                <span class="muted small" id="trainSparklineMeta"></span>
+              </div>
+              <svg id="trainLossSparkline" class="train-loss-sparkline" viewBox="0 0 360 64" preserveAspectRatio="none" aria-label="Training loss sparkline"></svg>
             </div>
-            <div class="row-actions" style="margin-top: 8px;">
-              <label class="checkbox-label"><input type="checkbox" id="advBucket" /><span>Enable Aspect-Ratio Bucketing</span></label>
+            <div id="trainErrorAlert" class="alert amber hidden" style="margin-top: 10px;"></div>
+          </div>
+
+          <!-- Internally scrolling Epochs & Previews -->
+          <div class="trainer-step4-scroll">
+            <div class="card">
+              <div class="card-head-row">
+                <h2 class="card-title">Saved LoRA Epochs</h2>
+                <div class="row-actions">
+                  <button type="button" class="btn secondary sm hidden" id="openEvalLabFromEpochsBtn">Open Epoch × Weight Grid →</button>
+                  <span class="badge emerald">Ready in Plinth Native</span>
+                </div>
+              </div>
+              <div id="epochsList" class="epochs-list">
+                <div class="empty-state">Finished epoch .safetensors files will appear here as soon as Epoch 1 completes.</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2 class="card-title">Live Epoch Sample Previews</h2>
+              <div id="samplesGrid" class="samples-grid">
+                <div class="empty-state">Preview renders appear automatically after each epoch.</div>
+              </div>
             </div>
           </div>
 
-          <div class="adv-section" id="nativeAdvancedRow">
-            <div class="adv-section-head">
-              <span class="adv-section-title">Learning</span>
-              <span class="adv-section-hint">Learning rates, LoRA capacity, optimizer, and VRAM trade-offs.</span>
+          <!-- Collapsed Raw Training Log Drawer -->
+          <details class="card gen-accordion log-drawer" id="logDrawer">
+            <summary class="gen-accordion-head log-drawer-summary">
+              <span class="gen-accordion-title-wrap"><strong>Raw Training Log</strong></span>
+              <span class="gen-accordion-summary">Expand to inspect worker output</span>
+              <span class="gen-accordion-chevron" aria-hidden="true">▾</span>
+            </summary>
+            <div class="gen-accordion-body">
+              <div class="log-toolbar">
+                <span id="logAutoFollowStatus" class="badge emerald">Auto-following</span>
+                <div class="row-actions">
+                  <button type="button" class="btn secondary sm" id="jumpToLatestLogBtn">Jump to Latest ↓</button>
+                  <button type="button" class="btn secondary sm" id="copyLogBtn">Copy Log</button>
+                </div>
+              </div>
+              <pre id="rawLogOutput" class="log-pre">No training output yet.</pre>
             </div>
-            <div class="form-row-4">
-              <label class="field compact"><span>UNet LR</span><input type="number" id="advUnetLr" step="0.00001" /></label>
-              <label class="field compact"><span>Text Encoder LR</span><input type="number" id="advTeLr" step="0.00001" /></label>
-              <label class="field compact"><span>Network Dim</span><input type="number" id="advDim" step="4" min="4" max="256" /></label>
-              <label class="field compact"><span>Network Alpha</span><input type="number" id="advAlpha" step="4" min="1" max="256" /></label>
-              <label class="field compact">
-                <span>Training Routine</span>
-                <select id="advTrainingRoutine" title="Auto matches your project's Training Goal preset">
-                  <option value="auto">Auto (by goal)</option>
-                  <option value="person">Person / Likeness</option>
-                  <option value="detail">Skin &amp; Eye Details</option>
-                  <option value="pose">Pose &amp; Action</option>
-                  <option value="style">Style &amp; Lighting</option>
-                  <option value="standard">Standard (Uniform)</option>
-                </select>
-              </label>
-              <label class="field compact">
-                <span>Optimizer</span>
-                <select id="advOptimizer" title="Auto picks Fused AdamW on ≥40GB GPUs, AdamW 8-bit on 16–39GB, Adafactor on 12GB">
-                  <option value="">Auto (by VRAM)</option>
-                  <option value="adamw_fused">AdamW (Fused)</option>
-                  <option value="adamw8bit">AdamW 8-bit</option>
-                  <option value="adafactor">Adafactor</option>
-                  <option value="prodigy">Prodigy</option>
-                </select>
-              </label>
-              <label class="field compact">
-                <span>LR Scheduler</span>
-                <select id="advLrScheduler">
-                  <option value="cosine">Cosine</option>
-                  <option value="cosine_with_restarts">Cosine w/ Restarts</option>
-                  <option value="constant_with_warmup">Constant + Warmup</option>
-                </select>
-              </label>
-              <label class="field compact">
-                <span>Loss Function</span>
-                <select id="advLossType">
-                  <option value="mse">MSE</option>
-                  <option value="huber">Huber (Smooth)</option>
-                </select>
-              </label>
-              <label class="field compact">
-                <span>Grad Checkpointing</span>
-                <select id="advGradCkpt" title="Auto turns gradient checkpointing off on ≥40GB GPUs and on below 40GB">
-                  <option value="auto">Auto (by VRAM)</option>
-                  <option value="off">Off (Fastest)</option>
-                  <option value="on">On (Lowest VRAM)</option>
-                </select>
-              </label>
-              <label class="field compact">
-                <span>Noise Offset</span>
-                <input type="number" id="advNoiseOffset" min="0" max="0.5" step="0.01" value="0" />
-              </label>
-            </div>
-            <p id="trainingRoutineHint" class="routine-hint"></p>
-            <div class="row-actions" style="margin-top: 8px;">
-              <label class="checkbox-label"><input type="checkbox" id="advLocon" /><span>Enable LoCon Conv Layers</span></label>
-            </div>
-          </div>
-
-          <div class="adv-section">
-            <div class="adv-section-head">
-              <span class="adv-section-title">Caption handling</span>
-              <span class="adv-section-hint">Controls trigger token pinning, tag shuffling, and tag dropout.</span>
-            </div>
-            <div class="form-row-3">
-              <label class="field compact"><span>Keep Tokens</span><input type="number" id="advKeepTokens" min="0" max="10" /></label>
-              <label class="field compact">
-                <span>Tag Dropout (0–0.9)</span>
-                <input type="number" id="advTagDropout" min="0" max="0.9" step="0.05" value="0" />
-              </label>
-              <label class="checkbox-label" style="align-self: end; padding-bottom: 6px;">
-                <input type="checkbox" id="advShuffleTags" />
-                <span>Shuffle Tags</span>
-              </label>
-            </div>
-          </div>
-
-          <div class="row-actions" style="margin-top: 12px;">
-            <button type="button" class="btn secondary sm" id="applyOverridesBtn">Recalculate Plan</button>
-          </div>
+          </details>
         </div>
       </div>
-
-      <!-- Live Training Progress -->
-      <div class="card step4-progress-card">
-        <div class="card-head-row">
-          <h2 class="card-title">Live Progress</h2>
-          <div class="train-metrics">
-            <span class="badge emerald" id="trainEngineBadge">Plinth Native</span>
-            <span class="badge cobalt hidden" id="trainStageBadge"></span>
-            <span class="badge slate" id="trainStatusBadge">Idle</span>
-          </div>
-        </div>
-        <div class="muted small" id="trainMetricsText" style="margin-bottom: 6px;">Step 0 / 0 · Epoch 0 / 0</div>
-
-        <div class="progress-wrap">
-          <div class="progress-track lg"><div class="progress-fill" id="trainProgressBar"></div></div>
-        </div>
-        <div id="trainSparklineWrap" class="train-sparkline-wrap hidden">
-          <div class="train-sparkline-head">
-            <span class="muted small"><strong>Live Loss Curve</strong> (EMA smoothed)</span>
-            <span class="muted small" id="trainSparklineMeta"></span>
-          </div>
-          <svg id="trainLossSparkline" class="train-loss-sparkline" viewBox="0 0 360 64" preserveAspectRatio="none" aria-label="Training loss sparkline"></svg>
-        </div>
-        <div id="trainErrorAlert" class="alert amber hidden" style="margin-top: 10px;"></div>
-      </div>
-      </div>
-
-      <!-- Editable Sample Prompts (Collapsible 2–3 Column Grid) -->
-      <details class="card step4-prompts-details" id="samplePromptsDetails" style="margin-top: 12px;">
-        <summary class="step4-prompts-summary">
-          <div class="row-actions">
-            <h2 class="card-title" style="margin: 0;" title="Plinth Native renders one preview image per prompt after every epoch (Euler a) so you can watch likeness &amp; detail evolve live.">Per-Epoch Preview Prompts</h2>
-            <span class="muted small" id="samplePromptCount"></span>
-          </div>
-          <div class="row-actions">
-            <button type="button" class="btn ghost sm" id="resetSuggestedPromptsBtn" title="Reload Plinth's suggested preview prompts for this project's goal and model">Reset Suggested</button>
-            <button type="button" class="btn ghost sm" id="savePromptsBtn">Save Prompts</button>
-            <button type="button" class="btn secondary sm" id="addSamplePromptBtn">+ Add Prompt</button>
-          </div>
-        </summary>
-        <div id="samplePromptCards" class="sample-prompt-cards" aria-live="polite" style="margin-top: 10px;"></div>
-      </details>
-
-      <!-- Saved Epochs & Live Sample Previews -->
-      <div class="grid-2-equal" style="margin-top: 16px;">
-        <div class="card">
-          <div class="card-head-row">
-            <h2 class="card-title">Saved LoRA Epochs</h2>
-            <div class="row-actions">
-              <button type="button" class="btn secondary sm hidden" id="openEvalLabFromEpochsBtn">Open Epoch × Weight Grid →</button>
-              <span class="badge emerald">Ready in Plinth Native</span>
-            </div>
-          </div>
-          <div id="epochsList" class="epochs-list">
-            <div class="empty-state">Finished epoch .safetensors files will appear here as soon as Epoch 1 completes.</div>
-          </div>
-        </div>
-
-        <div class="card">
-          <h2 class="card-title">Live Epoch Sample Previews</h2>
-          <div id="samplesGrid" class="samples-grid">
-            <div class="empty-state">Preview renders appear automatically after each epoch.</div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Collapsed Raw Training Log Drawer -->
-      <details class="card log-drawer" id="logDrawer" style="margin-top: 16px;">
-        <summary class="log-drawer-summary">
-          <span>Raw Training Log</span>
-        </summary>
-        <div class="log-toolbar">
-          <span id="logAutoFollowStatus" class="badge emerald">Auto-following</span>
-          <div class="row-actions">
-            <button type="button" class="btn secondary sm" id="jumpToLatestLogBtn">Jump to Latest ↓</button>
-            <button type="button" class="btn secondary sm" id="copyLogBtn">Copy Log</button>
-          </div>
-        </div>
-        <pre id="rawLogOutput" class="log-pre">No training output yet.</pre>
-      </details>
     </section>
 
     </section>
@@ -2757,6 +2831,22 @@
     </div>
   </div>
   <script src="/static/experimental.js"></script>
+
+  <!-- LoRA Trainer Restart Confirm Modal -->
+  <div id="trainerRestartModal" class="models-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="trainerRestartTitle">
+    <div class="models-modal-sheet models-modal-sm">
+      <div class="models-modal-head">
+        <h3 id="trainerRestartTitle" class="models-modal-title">Restart LoRA Trainer?</h3>
+      </div>
+      <div class="models-modal-body">
+        <p id="trainerRestartBody" class="small">This clears the setup on screen and returns to Step 1. Your saved projects, photos, captions, LoRAs and ratings stay on disk, and you can reopen a project from the project menu.</p>
+      </div>
+      <div class="models-modal-foot">
+        <button type="button" id="trainerRestartCancelBtn" class="btn ghost sm">Cancel</button>
+        <button type="button" id="trainerRestartOkBtn" class="btn primary sm">Restart</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Pod Dataset Snapshots Modal -->
   <div id="podDatasetsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Saved Dataset Snapshots">

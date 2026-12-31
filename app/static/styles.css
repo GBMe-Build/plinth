@@ -4464,3 +4464,356 @@ a.btn:focus-visible {
     align-items: flex-start;
   }
 }
+
+
+/* ========================================================================
+   SHARED FLOW / STEP-CARD CLASSES & LORA TRAINER RESTYLE + VIEWPORT LOCK
+   ======================================================================== */
+
+.flow-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+.flow-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.flow-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+.flow-sub {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.step-card {
+  margin-bottom: 10px;
+}
+.step-card-num {
+  color: var(--muted);
+  font-weight: 600;
+  margin-right: 4px;
+}
+.action-row-sticky {
+  position: sticky;
+  bottom: 0;
+  background: var(--bg);
+  padding: 10px 0 4px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  z-index: 4;
+}
+
+/* Restart button in #trainerSubbar */
+.trainer-restart-btn {
+  color: var(--muted);
+  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+}
+.trainer-restart-btn:hover:not(:disabled) {
+  color: var(--danger, #dc2626);
+  background: rgba(239, 68, 68, 0.08);
+  border-color: rgba(239, 68, 68, 0.28);
+}
+.trainer-restart-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Trainer accordions & Advanced toggle */
+#view-trainer .trainer-accordion {
+  box-shadow: none;
+  background: var(--bg);
+}
+#view-trainer .trainer-accordion > summary.gen-accordion-head {
+  padding: 9px 12px;
+  font-size: 13px;
+}
+#view-trainer .trainer-accordion > .gen-accordion-body {
+  padding: 0 12px 12px;
+}
+#view-trainer .trainer-adv-toggle {
+  margin-top: 12px;
+  width: 100%;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+#view-trainer .trainer-adv-toggle:hover {
+  border-color: var(--border-strong);
+}
+#view-trainer .trainer-adv-toggle[aria-expanded="true"] .gen-accordion-chevron {
+  transform: rotate(180deg);
+}
+#view-trainer .step4-prompts-details > summary.gen-accordion-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+#view-trainer .step4-prompts-details > summary .card-title::before {
+  content: none;
+}
+
+/* Step 1 Setup Summary card */
+.trainer-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.trainer-summary-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  border-top: 1px solid var(--border);
+}
+.trainer-summary-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+.trainer-summary-row:last-child {
+  border-bottom: none;
+}
+.trainer-summary-row dt {
+  color: var(--muted);
+  font-weight: 600;
+  flex: 0 0 auto;
+}
+.trainer-summary-row dd {
+  margin: 0;
+  color: var(--text);
+  font-weight: 500;
+  text-align: right;
+  min-width: 0;
+  word-break: break-word;
+}
+.trainer-summary-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+}
+
+/* Default Trainer layout */
+#view-trainer .trainer-layout {
+  display: grid;
+  gap: 12px;
+  align-items: start;
+}
+#view-trainer .trainer-layout-s1,
+#view-trainer .trainer-layout-s2,
+#view-trainer .trainer-layout-s3 {
+  grid-template-columns: minmax(440px, 560px) minmax(0, 1fr);
+}
+#view-trainer .trainer-layout-s4 {
+  grid-template-columns: minmax(460px, 600px) minmax(0, 1fr);
+}
+#view-trainer .trainer-left-col,
+#view-trainer .trainer-right-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+#view-trainer .trainer-left-col > .step-card,
+#view-trainer .trainer-right-col > .step-card {
+  margin-bottom: 0;
+}
+#view-trainer .trainer-step4-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Desktop viewport lock (>=1081px) scoped strictly to #view-trainer */
+@media (min-width: 1081px) {
+  html:has(#view-trainer.active),
+  body:has(#view-trainer.active) {
+    height: 100%;
+    overflow: hidden;
+  }
+  body:has(#view-trainer.active) {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+  }
+  body:has(#view-trainer.active) > .topbar,
+  body:has(#view-trainer.active) > #trainerSubbar {
+    flex: 0 0 auto;
+  }
+  body:has(#view-trainer.active) > main.container {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 12px;
+    overflow: hidden;
+  }
+  #view-trainer.active {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  #view-trainer > .step-panel.active {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  #view-trainer .step-panel > .flow-head {
+    flex: 0 0 auto;
+  }
+  #view-trainer .trainer-layout {
+    flex: 1 1 0;
+    min-height: 0;
+    align-items: stretch;
+    grid-template-rows: minmax(0, 1fr);
+    overflow: hidden;
+  }
+  #view-trainer .trainer-left-col {
+    height: 100%;
+    max-height: 100%;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+  #view-trainer .trainer-left-col > * {
+    flex-shrink: 0;
+  }
+  #view-trainer .trainer-left-col .photo-grid {
+    max-height: none;
+    overflow: visible;
+  }
+  #view-trainer .trainer-right-col {
+    height: 100%;
+    max-height: 100%;
+    min-height: 0;
+    overflow: hidden;
+  }
+  /* Step 1 right: Setup summary scrolls internally if needed */
+  #view-trainer .trainer-summary-card {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  /* Step 2 right: Cropper fits viewport cleanly without clipping zoom/nav */
+  #view-trainer .cropper-pane {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  #view-trainer .cropper-pane .cropper-stage {
+    flex: 1 1 0;
+    min-height: 160px;
+    overflow: hidden;
+  }
+  #view-trainer .cropper-pane #cropCanvas {
+    max-width: 100%;
+    max-height: 100%;
+    width: auto;
+    height: auto;
+  }
+  #view-trainer .cropper-pane .cropper-controls,
+  #view-trainer .cropper-pane .cropper-nav,
+  #view-trainer .cropper-pane .cropper-nav-hint {
+    flex: 0 0 auto;
+  }
+  #view-trainer .cropper-pane .cropper-nav-hint {
+    margin-top: 4px;
+    margin-bottom: 0;
+  }
+  /* Step 3 right: Caption inspector scrolls internally below header */
+  #view-trainer .inspector-pane {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  #view-trainer .inspector-pane > .card-head-row {
+    flex: 0 0 auto;
+  }
+  #view-trainer #captionInspectorBody {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+  /* Step 4 right: Progress pinned top, epochs+previews scroll middle, log drawer bottom */
+  #view-trainer .trainer-step4-right > .step4-progress-card {
+    flex: 0 0 auto;
+  }
+  #view-trainer .trainer-step4-scroll {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+  #view-trainer .trainer-step4-scroll > * {
+    flex-shrink: 0;
+  }
+  #view-trainer .trainer-step4-right > #logDrawer {
+    flex: 0 0 auto;
+  }
+  #view-trainer .trainer-step4-right > #logDrawer .log-pre {
+    max-height: 180px;
+  }
+}
+
+/* Short desktop height (e.g. 1280x720) */
+@media (min-width: 1081px) and (max-height: 760px) {
+  #view-trainer .trainer-step4-right > #logDrawer .log-pre {
+    max-height: 130px;
+  }
+  #view-trainer .cropper-pane .cropper-controls {
+    margin-top: 8px;
+  }
+}
+
+/* Narrow viewports (<=1080px): single column with normal page scroll */
+@media (max-width: 1080px) {
+  #view-trainer .trainer-layout,
+  #view-trainer .trainer-layout-s1,
+  #view-trainer .trainer-layout-s2,
+  #view-trainer .trainer-layout-s3,
+  #view-trainer .trainer-layout-s4 {
+    grid-template-columns: 1fr;
+  }
+  #view-trainer .trainer-left-col,
+  #view-trainer .trainer-right-col {
+    height: auto;
+    max-height: none;
+    overflow: visible;
+  }
+}

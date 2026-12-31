@@ -403,6 +403,7 @@ async function loadProject(slug) {
   renderCropper();
   renderCaptionGallery();
   renderCaptionInspector();
+  updateTrainerSetupSummary();
   rememberUiLocation();
 }
 
@@ -436,8 +437,19 @@ function rememberUiLocation() {
   }
 }
 
+function syncTrainerRestartButton() {
+  const btn = $("trainerRestartBtn");
+  if (!btn) return;
+  const busy = Array.isArray(state.activeTraining) && state.activeTraining.length > 0;
+  btn.disabled = busy;
+  btn.title = busy
+    ? "Stop training before restarting."
+    : "Start over with a fresh setup. Saved projects are kept.";
+}
+
 function setTrainingIndicator(active) {
   state.activeTraining = Array.isArray(active) ? active : [];
+  syncTrainerRestartButton();
   const pill = $("trainingIndicatorPill");
   if (!pill) return;
   const first = state.activeTraining[0];
@@ -607,6 +619,7 @@ function updateStep1FamilyDetected(ckptPathOrName) {
   if (state.modelFamily === "auto" && $("ponyScoreToggleWrap")) {
     $("ponyScoreToggleWrap").classList.toggle("hidden", fam !== "pony");
   }
+  updateTrainerSetupSummary();
 }
 
 function resolvedStep1ModelFamily() {
@@ -631,6 +644,7 @@ function setModelFamily(val) {
   if ($("modelFamilyHint")) $("modelFamilyHint").textContent = hints[normalized] || "";
   const effFam = resolvedStep1ModelFamily();
   if ($("ponyScoreToggleWrap")) $("ponyScoreToggleWrap").classList.toggle("hidden", effFam !== "pony");
+  updateTrainerSetupSummary();
 }
 
 const GOAL_HINTS = {
@@ -647,6 +661,70 @@ function setTrainingGoal(val) {
   });
   const hint = $("goalSelectedHint");
   if (hint) hint.textContent = GOAL_HINTS[val] || GOAL_HINTS.person;
+  updateTrainerSetupSummary();
+}
+
+const GOAL_SUMMARY_LABELS = {
+  person: "Person / Character",
+  detail: "Detail / Feature",
+  style: "Style / Lighting",
+  pose: "Pose / Concept",
+};
+
+const VAE_SUMMARY_LABELS = {
+  baked: "Baked-in VAE",
+  sdxl_fp16_fix: "SDXL FP16-Fix",
+  custom: "Custom Path",
+};
+
+function updateTrainerSetupSummary() {
+  if (!$("trainerSetupSummaryCard")) return;
+  const name = ($("projectName") && $("projectName").value.trim()) || "—";
+  const trigger = ($("triggerWord") && $("triggerWord").value.trim()) || "—";
+  const goal = GOAL_SUMMARY_LABELS[state.trainingGoal] || state.trainingGoal || "Person / Character";
+  const effFam = resolvedStep1ModelFamily();
+  const famLabel = FAMILY_LABELS[effFam] || "Standard SDXL";
+
+  const ckptRaw = ($("baseModelPath") && $("baseModelPath").value.trim()) || ($("localCheckpointSelect") && $("localCheckpointSelect").value) || "";
+  const ckptShort = ckptRaw ? ckptRaw.split(/[\\/]/).pop() : "Not selected";
+
+  let vaeText = VAE_SUMMARY_LABELS[state.vaeMode] || "Baked-in VAE";
+  if (state.vaeMode === "custom") {
+    const vp = ($("customVaePath") && $("customVaePath").value.trim()) || "";
+    vaeText = vp ? vp.split(/[\\/]/).pop() : "Custom Path (not set)";
+  }
+
+  const w = ($("targetWidth") && $("targetWidth").value) || 832;
+  const h = ($("targetHeight") && $("targetHeight").value) || 1152;
+
+  if ($("trainerSumName")) $("trainerSumName").textContent = name;
+  if ($("trainerSumTrigger")) $("trainerSumTrigger").textContent = trigger;
+  if ($("trainerSumGoal")) $("trainerSumGoal").textContent = goal;
+  if ($("trainerSumCheckpoint")) {
+    $("trainerSumCheckpoint").textContent = ckptShort;
+    $("trainerSumCheckpoint").title = ckptRaw || "";
+  }
+  if ($("trainerSumVae")) $("trainerSumVae").textContent = vaeText;
+  if ($("trainerSumResolution")) $("trainerSumResolution").textContent = w + " × " + h;
+
+  const badge = $("trainerSumFamilyBadge");
+  if (badge) {
+    badge.textContent = famLabel;
+    badge.classList.remove("slate", "cobalt", "emerald", "amber");
+    badge.classList.add(effFam === "pony" ? "cobalt" : effFam === "illustrious" ? "emerald" : "slate");
+  }
+
+  const dsEl = $("trainerSumDataset");
+  if (dsEl) {
+    if (state.project && Array.isArray(state.project.images)) {
+      const imgs = state.project.images;
+      const cropped = imgs.filter((i) => i.cropped).length;
+      const captioned = imgs.filter((i) => i.caption_raw && String(i.caption_raw).trim()).length;
+      dsEl.textContent = imgs.length + " photos (" + cropped + " cropped) · " + captioned + " captioned";
+    } else {
+      dsEl.textContent = "Not saved yet";
+    }
+  }
 }
 
 function setVaeMode(val) {
@@ -656,6 +734,160 @@ function setVaeMode(val) {
   });
   $("vaeFixPanel").classList.toggle("hidden", val !== "sdxl_fp16_fix");
   $("vaeCustomPanel").classList.toggle("hidden", val !== "custom");
+  updateTrainerSetupSummary();
+}
+
+async function computeUniqueRestartProjectName() {
+  let projects = Array.isArray(state.projects) ? state.projects : [];
+  try {
+    const res = await api("/api/projects");
+    if (res && Array.isArray(res.projects)) {
+      state.projects = res.projects;
+      projects = res.projects;
+    }
+  } catch {
+    // fallback to cached state.projects; never write on Restart
+  }
+  const taken = new Set();
+  for (const p of projects) {
+    if (p && p.name) taken.add(String(p.name).trim().toLowerCase());
+    if (p && p.slug) taken.add(String(p.slug).trim().toLowerCase());
+  }
+  let n = 1;
+  while (taken.has("my_sdxl_lora_" + n)) n++;
+  return "my_sdxl_lora_" + n;
+}
+
+function openTrainerRestartModal() {
+  if (Array.isArray(state.activeTraining) && state.activeTraining.length > 0) {
+    showToast("Stop training before restarting.");
+    return;
+  }
+  const modal = $("trainerRestartModal");
+  if (modal) modal.classList.remove("hidden");
+}
+
+function closeTrainerRestartModal() {
+  const modal = $("trainerRestartModal");
+  if (modal) modal.classList.add("hidden");
+}
+
+async function restartTrainerScreen() {
+  closeTrainerRestartModal();
+  if (Array.isArray(state.activeTraining) && state.activeTraining.length > 0) {
+    showToast("Stop training before restarting.");
+    return;
+  }
+
+  const nextName = await computeUniqueRestartProjectName();
+
+  clearTimeout(state.trainPollTimer);
+  clearTimeout(state.captionPollTimer);
+  state.project = null;
+  state.plan = null;
+  state.readiness = null;
+  state.selectedImageId = null;
+  state.selectedCaptionId = null;
+  state.cropImgEl = null;
+  state.cropDrawRect = null;
+  state.pendingCropSpecs.clear();
+
+  if ($("projectSwitcher")) $("projectSwitcher").value = "";
+  if ($("projectName")) $("projectName").value = nextName;
+  if ($("triggerWord")) $("triggerWord").value = "ohwx woman";
+  if ($("focusNote")) $("focusNote").value = "";
+  if ($("localCheckpointSelect")) $("localCheckpointSelect").value = "";
+  if ($("baseModelPath")) $("baseModelPath").value = "";
+  if ($("civitaiVersionId")) $("civitaiVersionId").value = "";
+  if ($("civitaiFilename")) $("civitaiFilename").value = "";
+  if ($("localVaeSelect")) $("localVaeSelect").value = "";
+  if ($("customVaePath")) $("customVaePath").value = "";
+  if ($("targetWidth")) $("targetWidth").value = "832";
+  if ($("targetHeight")) $("targetHeight").value = "1152";
+  if ($("keepFullResToggle")) $("keepFullResToggle").checked = false;
+  if ($("stripGoalTagsToggle")) $("stripGoalTagsToggle").checked = true;
+  if ($("tagsOnlyCaptionsToggle")) $("tagsOnlyCaptionsToggle").checked = false;
+  if ($("ponyScoreTagsToggle")) $("ponyScoreTagsToggle").checked = false;
+  if ($("bulkValueInput")) $("bulkValueInput").value = "";
+  if ($("bulkReplaceInput")) $("bulkReplaceInput").value = "";
+
+  setModelFamily("sdxl");
+  setTrainingGoal("person");
+  setVaeMode("baked");
+  updateStep1FamilyDetected("");
+
+  // Reset Step 2 & Step 3 views
+  renderGuideAndReadiness();
+  renderPhotoGallery();
+  renderCropper();
+  renderCaptionGallery();
+  renderCaptionInspector();
+  if ($("captionStatusText")) $("captionStatusText").textContent = "Ready to caption cropped images";
+  if ($("cropErrorBanner")) $("cropErrorBanner").classList.add("hidden");
+
+  // Reset Step 4 plan, prompts, progress, epochs, previews & log
+  if ($("planSummaryText")) $("planSummaryText").textContent = "Configure project and upload photos to calculate training math.";
+  if ($("planStatPills")) $("planStatPills").innerHTML = "";
+  if ($("gpuProfileNote")) $("gpuProfileNote").textContent = "";
+  if ($("advancedDrawer")) $("advancedDrawer").classList.add("hidden");
+  if ($("toggleAdvancedBtn")) $("toggleAdvancedBtn").setAttribute("aria-expanded", "false");
+  for (const id of ["advRepeats", "advEpochs", "advBatchSize", "advUnetLr", "advTeLr", "advDim", "advAlpha", "advKeepTokens"]) {
+    if ($(id)) $(id).value = "";
+  }
+  if ($("advTrainingRoutine")) $("advTrainingRoutine").value = "auto";
+  if ($("advOptimizer")) $("advOptimizer").value = "";
+  if ($("advLrScheduler")) $("advLrScheduler").value = "cosine";
+  if ($("advLossType")) $("advLossType").value = "mse";
+  if ($("advGradCkpt")) $("advGradCkpt").value = "auto";
+  if ($("advNoiseOffset")) $("advNoiseOffset").value = "0";
+  if ($("advTagDropout")) $("advTagDropout").value = "0";
+  if ($("advLocon")) $("advLocon").checked = false;
+  if ($("advBucket")) $("advBucket").checked = false;
+  if ($("advShuffleTags")) $("advShuffleTags").checked = false;
+  updateTrainingRoutineHint();
+
+  if ($("samplePromptCards")) $("samplePromptCards").innerHTML = "";
+  if ($("samplePromptCount")) $("samplePromptCount").textContent = "";
+  if ($("samplePromptsDetails")) $("samplePromptsDetails").open = false;
+
+  if ($("trainStatusBadge")) {
+    $("trainStatusBadge").textContent = "Idle";
+    $("trainStatusBadge").className = "badge slate";
+  }
+  if ($("trainStageBadge")) {
+    $("trainStageBadge").textContent = "";
+    $("trainStageBadge").classList.add("hidden");
+  }
+  if ($("trainMetricsText")) $("trainMetricsText").textContent = "Step 0 / 0 · Epoch 0 / 0";
+  if ($("trainProgressBar")) $("trainProgressBar").style.width = "0%";
+  if ($("trainSparklineWrap")) $("trainSparklineWrap").classList.add("hidden");
+  if ($("trainLossSparkline")) $("trainLossSparkline").innerHTML = "";
+  if ($("trainErrorAlert")) $("trainErrorAlert").classList.add("hidden");
+  if ($("startTrainingBtn")) {
+    $("startTrainingBtn").classList.remove("hidden");
+    $("startTrainingBtn").disabled = false;
+  }
+  if ($("stopTrainingBtn")) $("stopTrainingBtn").classList.add("hidden");
+  if ($("trainFromRatingsStep4Btn")) $("trainFromRatingsStep4Btn").classList.add("hidden");
+  if ($("openEvalLabFromEpochsBtn")) $("openEvalLabFromEpochsBtn").classList.add("hidden");
+  if ($("epochsList")) {
+    $("epochsList").innerHTML = '<div class="empty-state">Finished epoch .safetensors files will appear here as soon as Epoch 1 completes.</div>';
+  }
+  if ($("samplesGrid")) {
+    $("samplesGrid").innerHTML = '<div class="empty-state">Preview renders appear automatically after each epoch.</div>';
+  }
+  if ($("rawLogOutput")) $("rawLogOutput").textContent = "No training output yet.";
+  if ($("logDrawer")) $("logDrawer").open = false;
+  if ($("downloadDatasetZipBtn")) $("downloadDatasetZipBtn").href = "#";
+
+  goToStep(1);
+  try {
+    localStorage.setItem(UI_LOCATION_KEY, JSON.stringify({ mode: "trainer", step: 1, project: "" }));
+  } catch {
+    // ignore storage errors
+  }
+  updateTrainerSetupSummary();
+  showToast("LoRA Trainer reset to a fresh setup.");
 }
 
 async function saveSetup(advance = true) {
@@ -690,6 +922,7 @@ async function saveSetup(advance = true) {
     state.plan = res.plan;
     $("downloadDatasetZipBtn").href = "/api/projects/" + encodeURIComponent(state.project.slug) + "/dataset.zip";
     await refreshProjectsList();
+    updateTrainerSetupSummary();
     showToast("Project setup saved!");
     if (advance) goToStep(2);
   } catch (err) {
@@ -1395,6 +1628,7 @@ function renderCaptionInspector() {
     $("captionInspectorBody").classList.add("hidden");
     $("captionInspectorEmpty").classList.remove("hidden");
     $("saveCaptionBtn").disabled = true;
+    updateCaptionInspectorNav();
     return;
   }
 
@@ -2218,7 +2452,29 @@ function wireEvents() {
   };
   $("localVaeSelect").onchange = (e) => {
     if (e.target.value) $("customVaePath").value = e.target.value;
+    updateTrainerSetupSummary();
   };
+  for (const id of ["projectName", "triggerWord", "focusNote", "baseModelPath", "customVaePath", "targetWidth", "targetHeight"]) {
+    if ($(id)) {
+      $(id).addEventListener("input", updateTrainerSetupSummary);
+      $(id).addEventListener("change", updateTrainerSetupSummary);
+    }
+  }
+  if ($("trainerRestartBtn")) $("trainerRestartBtn").onclick = openTrainerRestartModal;
+  if ($("trainerRestartCancelBtn")) $("trainerRestartCancelBtn").onclick = closeTrainerRestartModal;
+  if ($("trainerRestartOkBtn")) $("trainerRestartOkBtn").onclick = () => restartTrainerScreen();
+  if ($("trainerRestartModal")) {
+    $("trainerRestartModal").addEventListener("click", (e) => {
+      if (e.target === $("trainerRestartModal")) closeTrainerRestartModal();
+    });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && $("trainerRestartModal") && !$("trainerRestartModal").classList.contains("hidden")) {
+      closeTrainerRestartModal();
+    }
+  });
+  syncTrainerRestartButton();
+  updateTrainerSetupSummary();
   $("saveSetupBtn").onclick = () => saveSetup(true);
 
   $("targetWidth").onchange = () => updateGlobalResolution($("targetWidth").value, $("targetHeight").value);
@@ -2458,6 +2714,8 @@ function wireEvents() {
 
   $("toggleAdvancedBtn").onclick = () => {
     $("advancedDrawer").classList.toggle("hidden");
+    const isOpen = !$("advancedDrawer").classList.contains("hidden");
+    $("toggleAdvancedBtn").setAttribute("aria-expanded", String(isOpen));
   };
 
   if ($("advTrainingRoutine")) {
