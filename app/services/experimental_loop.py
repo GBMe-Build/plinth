@@ -1359,6 +1359,27 @@ def build_experimental_train_round_config(
     return worker_cfg, pref_manifest
 
 
+
+def _decode_latents_fp32(pipe: Any, latents: Any) -> Image.Image:
+    """Decode bf16 UNet latents with the fp32 VAE and return a PIL image."""
+    import torch
+
+    vae = pipe.vae
+    lat = latents.to(device=vae.device, dtype=vae.dtype)
+    cfg = vae.config
+    mean = getattr(cfg, "latents_mean", None)
+    std = getattr(cfg, "latents_std", None)
+    if mean is not None and std is not None:
+        m = torch.tensor(mean).view(1, -1, 1, 1).to(lat.device, lat.dtype)
+        sd = torch.tensor(std).view(1, -1, 1, 1).to(lat.device, lat.dtype)
+        lat = lat * sd / cfg.scaling_factor + m
+    else:
+        lat = lat / cfg.scaling_factor
+    with torch.no_grad():
+        img = vae.decode(lat, return_dict=False)[0]
+    return pipe.image_processor.postprocess(img.float(), output_type="pil")[0]
+
+
 class ExperimentalWorkerAdapter:
     """Single-worker adapter combining diffusers generation and native_train_worker.py training.
 
@@ -1457,7 +1478,7 @@ class ExperimentalWorkerAdapter:
                             pipe.set_adapters(["default_0"], adapter_weights=[float(lora_weight)])
 
             gen = torch.Generator(device="cuda").manual_seed(int(spec["seed"]))
-            out = pipe(
+            latents = pipe(
                 prompt=spec["prompt"],
                 negative_prompt=spec["negative_prompt"],
                 width=int(spec["width"]),
@@ -1465,7 +1486,9 @@ class ExperimentalWorkerAdapter:
                 num_inference_steps=int(spec["steps"]),
                 guidance_scale=float(spec["cfg"]),
                 generator=gen,
-            ).images[0]
+                output_type="latent",
+            ).images
+            out = _decode_latents_fp32(pipe, latents)
         finally:
             if lora_fused and hasattr(pipe, "unfuse_lora"):
                 try:
