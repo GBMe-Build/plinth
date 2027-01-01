@@ -1352,3 +1352,202 @@ def test_cpu_hf_tiny_clip_and_diffusers_smoke():
     assert t_emb.shape[1] == i_emb.shape[1]
     assert hasattr(StableDiffusionXLPipeline, "from_single_file")
     assert hasattr(DPMSolverMultistepScheduler, "from_config")
+
+
+# ---------------------------------------------------------------------------
+# Gate calibration: variety band floor, relative identity margin, background faces,
+# real-only fallback rounds
+# ---------------------------------------------------------------------------
+
+def _gate_candidate(cid: str, angle: float, *, boxes=None, sface=None) -> dict[str, Any]:
+    centroid = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    v = np.array([np.cos(angle), np.sin(angle), 0.0, 0.0], dtype=np.float32)
+    return {
+        "id": cid,
+        "face_boxes": boxes if boxes is not None else [(0, 0, 40, 40)],
+        "image_area": 10000,
+        "sface_emb": centroid if sface is None else sface,
+        "clip_emb": v,
+        "latent_16x16": v,
+        "clip_aesthetic": 0.5,
+    }
+
+
+def _run_gates(cands: list[dict[str, Any]], real_cosines=None) -> dict[str, Any]:
+    centroid = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    buf = [el.build_mixed_embedding(centroid, centroid, centroid)]
+    return el.evaluate_candidates_gates(
+        cands,
+        real_centroid=centroid,
+        real_cosines=real_cosines if real_cosines is not None else [0.80, 0.85, 0.90],
+        buffer_embeddings=buf,
+        pref_strength="low",
+        accept_max=12,
+    )
+
+
+def _spread_candidates(n: int) -> list[dict[str, Any]]:
+    return [_gate_candidate(f"c{i}", (i / max(1, n - 1)) * 1.4) for i in range(n)]
+
+
+def test_variety_band_skipped_for_small_candidate_groups():
+    # Every candidate matches the subject; with fewer than 8 reaching the band, all are kept.
+    for n in (1, 2, 4, 7):
+        out = _run_gates(_spread_candidates(n))
+        assert out["surprise_band_applied"] is False, n
+        assert out["passed_gates_count"] == n, (n, out["reason_counts"])
+        assert out["accepted_count"] == n
+        assert "too_similar" not in out["reason_counts"]
+        assert "too_different" not in out["reason_counts"]
+
+
+def test_variety_band_applies_from_eight_candidates_and_keeps_floor():
+    out = _run_gates(_spread_candidates(8))
+    assert out["surprise_band_applied"] is True
+    assert out["passed_gates_count"] >= el.EARLY_STOP_MIN_PASSED
+    assert out["reason_counts"].get("too_similar", 0) + out["reason_counts"].get("too_different", 0) >= 1
+
+    out12 = _run_gates(_spread_candidates(12))
+    assert out12["surprise_band_applied"] is True
+    assert out12["passed_gates_count"] >= el.EARLY_STOP_MIN_PASSED
+
+
+def test_relative_identity_gate_uses_soft_margin_and_cap():
+    assert el.IDENTITY_REL_MARGIN == pytest.approx(0.15)
+    # p10 of real cosines = 0.72 -> 0.57
+    out = _run_gates([_gate_candidate("a", 0.1)], real_cosines=[0.70, 0.75, 0.80, 0.85, 0.90])
+    assert out["rel_threshold"] == pytest.approx(0.57, abs=1e-3)
+    # Very self-similar real set: p10 0.90 -> 0.75, capped at 0.60
+    out_cap = _run_gates([_gate_candidate("a", 0.1)], real_cosines=[0.90, 0.92, 0.95])
+    assert out_cap["rel_threshold"] == pytest.approx(el.IDENTITY_REL_THRESHOLD_CAP)
+
+    # Cosine 0.60 passes the softened relative gate (old margin 0.03 gave 0.67)
+    mid = np.array([0.60, 0.80, 0.0, 0.0], dtype=np.float32)
+    out_mid = _run_gates([_gate_candidate("mid", 0.1, sface=mid)], real_cosines=[0.70, 0.75, 0.80, 0.85, 0.90])
+    assert out_mid["results"][0]["reason"] == "accepted"
+    # Hard 0.45 gate still rejects low identity
+    low = np.array([0.30, 0.954, 0.0, 0.0], dtype=np.float32)
+    out_low = _run_gates([_gate_candidate("low", 0.1, sface=low)])
+    assert out_low["results"][0]["reason"] == "low_identity"
+
+
+def test_background_faces_do_not_count_as_multiple_faces():
+    main = (0, 0, 40, 40)  # area 1600
+    small_bg = (60, 0, 20, 20)  # area 400 = 25% of main
+    half_bg = (60, 0, 30, 26)  # area 780 < 50%
+    similar = (60, 0, 36, 36)  # area 1296 = 81%
+
+    largest, sig = el.significant_face_indices([small_bg, main])
+    assert largest == 1 and sig == [1]
+
+    out = _run_gates([
+        _gate_candidate("bg", 0.2, boxes=[main, small_bg]),
+        _gate_candidate("bg2", 0.3, boxes=[half_bg, main]),
+        _gate_candidate("two", 0.4, boxes=[main, similar]),
+        _gate_candidate("one", 0.5),
+    ])
+    by_id = {r["id"]: r for r in out["results"]}
+    assert by_id["bg"]["reason"] == "accepted"
+    assert by_id["bg2"]["reason"] == "accepted"
+    assert by_id["two"]["reason"] == "multiple_faces"
+    assert by_id["one"]["reason"] == "accepted"
+
+    # Face size uses the largest face: a small main face is still rejected as too small
+    out_small = _run_gates([_gate_candidate("tiny", 0.2, boxes=[(0, 0, 12, 12), (50, 0, 5, 5)])])
+    assert out_small["results"][0]["reason"] == "face_too_small"
+    assert el.FACE_MIN_AREA_RATIO == pytest.approx(0.03)
+
+
+def test_gate_summary_lists_reasons_and_relative_threshold():
+    out = _run_gates([
+        _gate_candidate("nf", 0.1, boxes=[]),
+        _gate_candidate("ok", 0.2),
+    ])
+    text = el.format_gate_summary(out)
+    assert "1 passed the gates" in text
+    assert "no face 1" in text
+    assert "relative identity threshold" in text
+
+
+class _NoMatchAdapter(FakeExperimentalAdapter):
+    """Generated candidates never contain a face, so no candidate passes the gates."""
+
+    def generate_image(self, **kwargs):
+        img = super().generate_image(**kwargs)
+        self._last_generated = True
+        return img
+
+    def analyze_image(self, img: Image.Image) -> dict[str, Any]:
+        feat = super().analyze_image(img)
+        if getattr(self, "_in_generate", False):
+            feat["face_boxes"] = []
+            feat["sface_emb"] = None
+        return feat
+
+
+def _loop_cfg(ckpt: Path, lora: Path, rounds: int) -> dict[str, Any]:
+    return {
+        "checkpoint_path": str(ckpt),
+        "model_family": "sdxl",
+        "trigger_word": "ohwx person",
+        "start_mode": "continue",
+        "starting_lora": str(lora),
+        "lora_base_name": "ohwx_exp",
+        "rounds": rounds,
+        "candidates_per_round": 8,
+        "accept_max": 6,
+        "resolution": "832x1152",
+        "synthetic_cap_pct": 35,
+        "pref_source": "auto",
+        "pref_strength": "low",
+        "offload_unet": False,
+    }
+
+
+def test_real_only_fallback_and_two_zero_rounds_finish(temp_workspace: Path):
+    _create_fake_project("fallback_subj", num_photos=12)
+    ckpt = _create_fake_ckpt("fallback_sdxl.safetensors")
+    lora = _create_fake_lora("fallback_v1.safetensors")
+    ds = el.resolve_dataset_items("project", "fallback_subj")
+
+    class Adapter(_NoMatchAdapter):
+        def generate_image(self, **kwargs):
+            self._in_generate = True
+            return super().generate_image(**kwargs)
+
+        def analyze_image(self, img):
+            feat = super().analyze_image(img)
+            self._in_generate = False
+            return feat
+
+    adapter = Adapter()
+    events: list[dict[str, Any]] = []
+    run_dir = temp_workspace / "experimental_runs" / "fallback_01"
+    el.run_experimental_loop_core(
+        run_id="fallback_01",
+        run_dir=run_dir,
+        cfg=_loop_cfg(Path(ckpt), Path(lora), rounds=3),
+        real_items=ds["items"],
+        rated_pairs=[],
+        adapter=adapter,
+        stop_event=__import__("threading").Event(),
+        emit_event=events.append,
+    )
+    finished = [e for e in events if e.get("event") == "finished"]
+    assert finished, events[-3:]
+    banner = finished[-1]["banner"]
+    assert "two rounds in a row accepted 0 candidates" in banner
+    assert "relative identity threshold" in banner
+    assert "no face" in banner
+    # Round 1 trained on real photos only instead of ending the run
+    assert len(adapter.train_calls) == 1
+    assert adapter.train_calls[0]["round"] == 1
+    assert adapter.train_calls[0]["synthetic_count"] == 0
+    m1 = json.loads((run_dir / "round_01" / "manifest.json").read_text(encoding="utf-8"))
+    assert m1["real_only"] is True
+    assert m1["synthetic_used"] == 0
+    assert "relative identity threshold" in m1["gate_summary"]
+    m2 = json.loads((run_dir / "round_02" / "manifest.json").read_text(encoding="utf-8"))
+    assert m2["stopped_reason"] == "two_consecutive_rounds_zero_accepted"
+    assert "gate_summary" in m2
+    assert not (run_dir / "round_03").exists()

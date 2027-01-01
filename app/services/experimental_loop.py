@@ -95,7 +95,15 @@ MAX_DATASET_PHOTOS = 50
 
 FACE_MIN_AREA_RATIO = 0.03
 IDENTITY_ABS_THRESHOLD = 0.45
-IDENTITY_REL_MARGIN = 0.03
+IDENTITY_REL_MARGIN = 0.15
+# The relative identity threshold never exceeds this value, so it stays below the
+# cosine that real photos of the subject typically reach against their centroid.
+IDENTITY_REL_THRESHOLD_CAP = 0.60
+# A detected face counts as a separate subject only if its area is at least this
+# fraction of the largest face's area; smaller detections are treated as background.
+SECONDARY_FACE_MIN_AREA_RATIO = 0.50
+# The surprise percentile band is applied only when at least this many candidates reach it.
+SURPRISE_BAND_MIN_CANDIDATES = 8
 SURPRISE_KNN_K = 8
 SURPRISE_PCT_LOW = 35.0
 SURPRISE_PCT_HIGH = 90.0
@@ -636,6 +644,50 @@ def compute_effective_pref_weight(
     return float(base_w)
 
 
+def significant_face_indices(
+    boxes: Sequence[Sequence[float]],
+    min_ratio: float = SECONDARY_FACE_MIN_AREA_RATIO,
+) -> tuple[int, list[int]]:
+    """Return (index of the largest face, indices of faces at least min_ratio of its area).
+
+    Boxes are (x, y, w, h). Smaller detections are treated as background faces.
+    """
+    if not boxes:
+        return -1, []
+    areas = [max(0.0, float(b[2])) * max(0.0, float(b[3])) for b in boxes]
+    largest = max(range(len(areas)), key=lambda i: areas[i])
+    if areas[largest] <= 0.0:
+        return largest, [largest]
+    keep = [i for i, a in enumerate(areas) if a >= float(min_ratio) * areas[largest] - 1e-9]
+    return largest, keep
+
+
+def format_gate_summary(gate_out: dict[str, Any]) -> str:
+    """Plain-English per-reason counts and the relative identity threshold for one round."""
+    counts = dict(gate_out.get("reason_counts") or {})
+    parts = [
+        f"{int(gate_out.get('passed_gates_count') or 0)} passed the gates",
+        f"{int(gate_out.get('accepted_count') or 0)} accepted",
+    ]
+    labels = {
+        "no_face": "no face",
+        "multiple_faces": "multiple faces",
+        "face_too_small": "face too small",
+        "low_identity": "low identity",
+        "below_real_p10": "below relative identity threshold",
+        "too_similar": "too similar",
+        "too_different": "too different",
+        "below_top_n": "below top cap",
+    }
+    rejected = [f"{labels.get(k, k)} {int(v)}" for k, v in counts.items() if k != "accepted" and int(v) > 0]
+    text = ", ".join(parts)
+    if rejected:
+        text += "; rejected: " + ", ".join(rejected)
+    if gate_out.get("rel_threshold") is not None:
+        text += f"; relative identity threshold {float(gate_out['rel_threshold']):.3f}"
+    return text
+
+
 def evaluate_candidates_gates(
     candidates: Sequence[dict[str, Any]],
     *,
@@ -659,6 +711,7 @@ def evaluate_candidates_gates(
         if real_cosines
         else IDENTITY_ABS_THRESHOLD
     )
+    rel_threshold = min(rel_threshold, IDENTITY_REL_THRESHOLD_CAP)
 
     results: list[dict[str, Any]] = []
     survivors_g3: list[dict[str, Any]] = []
@@ -684,18 +737,20 @@ def evaluate_candidates_gates(
         boxes = list(cand.get("face_boxes") or [])
         img_area = max(1.0, float(cand.get("image_area") or 1.0))
 
-        # Gate 1: exactly 1 face covering >= 3% of image area
+        # Gate 1: exactly 1 significant face covering >= 3% of image area.
+        # Faces smaller than SECONDARY_FACE_MIN_AREA_RATIO of the largest face are background.
         if len(boxes) == 0:
             rec["reason"] = "no_face"
             rec["reason_label"] = REJECT_REASON_LABELS["no_face"]
             results.append(rec)
             continue
-        if len(boxes) > 1:
+        largest_idx, significant = significant_face_indices(boxes)
+        if len(significant) > 1:
             rec["reason"] = "multiple_faces"
             rec["reason_label"] = REJECT_REASON_LABELS["multiple_faces"]
             results.append(rec)
             continue
-        _, _, fw, fh = boxes[0]
+        _, _, fw, fh = boxes[largest_idx]
         area_ratio = max(0.0, float(fw) * float(fh)) / img_area
         rec["face_area_ratio"] = round(area_ratio, 4)
         if area_ratio < FACE_MIN_AREA_RATIO:
@@ -714,7 +769,7 @@ def evaluate_candidates_gates(
             results.append(rec)
             continue
 
-        # Gate 3: cosine >= (10th percentile of real cosines - 0.03)
+        # Gate 3: cosine >= min(10th percentile of real cosines - IDENTITY_REL_MARGIN, cap)
         if cos < rel_threshold:
             rec["reason"] = "below_real_p10"
             rec["reason_label"] = REJECT_REASON_LABELS["below_real_p10"]
@@ -732,23 +787,43 @@ def evaluate_candidates_gates(
         results.append(rec)
         survivors_g3.append(rec)
 
-    # Gate 4: Surprise 35th-90th percentile band
+    # Gate 4: Surprise 35th-90th percentile band.
+    # Applied only when at least SURPRISE_BAND_MIN_CANDIDATES candidates reach it; with
+    # fewer, every candidate is kept and ranked by score in Gate 5. The band never
+    # reduces the survivors below min(EARLY_STOP_MIN_PASSED, number that reached it).
     surprise_p35 = 0.0
     surprise_p90 = 1.0
     survivors_g4: list[dict[str, Any]] = []
-    if survivors_g3:
+    band_applied = len(survivors_g3) >= SURPRISE_BAND_MIN_CANDIDATES
+    if survivors_g3 and not band_applied:
         s_vals = np.asarray([float(r["surprise"]) for r in survivors_g3], dtype=np.float64)
         surprise_p35 = float(np.percentile(s_vals, SURPRISE_PCT_LOW))
         surprise_p90 = float(np.percentile(s_vals, SURPRISE_PCT_HIGH))
+        survivors_g4 = list(survivors_g3)
+    elif survivors_g3:
+        s_vals = np.asarray([float(r["surprise"]) for r in survivors_g3], dtype=np.float64)
+        surprise_p35 = float(np.percentile(s_vals, SURPRISE_PCT_LOW))
+        surprise_p90 = float(np.percentile(s_vals, SURPRISE_PCT_HIGH))
+        band_rejected: list[dict[str, Any]] = []
         for rec in survivors_g3:
             s = float(rec["surprise"])
             if s < surprise_p35 - 1e-12:
                 rec["reason"] = "too_similar"
                 rec["reason_label"] = REJECT_REASON_LABELS["too_similar"]
+                band_rejected.append(rec)
             elif s > surprise_p90 + 1e-12:
                 rec["reason"] = "too_different"
                 rec["reason_label"] = REJECT_REASON_LABELS["too_different"]
+                band_rejected.append(rec)
             else:
+                survivors_g4.append(rec)
+        floor_n = min(EARLY_STOP_MIN_PASSED, len(survivors_g3))
+        if len(survivors_g4) < floor_n and band_rejected:
+            median_s = float(np.median(s_vals))
+            band_rejected.sort(key=lambda r: abs(float(r["surprise"]) - median_s))
+            for rec in band_rejected[: floor_n - len(survivors_g4)]:
+                rec["reason"] = ""
+                rec["reason_label"] = ""
                 survivors_g4.append(rec)
 
     # Gate 5: Preference scoring, z-scoring, damping, top-N selection
@@ -814,6 +889,7 @@ def evaluate_candidates_gates(
         "rel_threshold": round(rel_threshold, 4),
         "surprise_p35": round(surprise_p35, 4),
         "surprise_p90": round(surprise_p90, 4),
+        "surprise_band_applied": bool(band_applied),
     }
 
 
@@ -1101,10 +1177,11 @@ class AuxModelsAdapter:
         if faces is not None and len(faces) > 0:
             for row in faces:
                 boxes.append((int(row[0]), int(row[1]), int(row[2]), int(row[3])))
-            if len(faces) == 1:
-                aligned = self._sface.alignCrop(bgr, faces[0])
-                feat = self._sface.feature(aligned)
-                sface_emb = _l2_normalize(feat)
+            # Identity embedding comes from the largest face; smaller background faces are ignored.
+            largest_idx, _ = significant_face_indices(boxes)
+            aligned = self._sface.alignCrop(bgr, faces[largest_idx])
+            feat = self._sface.feature(aligned)
+            sface_emb = _l2_normalize(feat)
 
         if torch.cuda.is_available():
             cur_dev = next(self._clip_model.parameters()).device
@@ -2455,7 +2532,7 @@ def run_experimental_loop_core(
         real_sat.append(float(feat["saturation"]))
         if feat.get("clip_emb") is not None:
             real_clip.append(_l2_normalize(feat["clip_emb"]))
-        if feat.get("sface_emb") is not None:
+        if feat.get("sface_emb") is not None and len(feat.get("face_boxes") or []) > 0:
             sf = _l2_normalize(feat["sface_emb"])
             real_sface.append(sf)
             real_mixed.append(
@@ -2591,6 +2668,8 @@ def run_experimental_loop_core(
     history_rounds: list[dict[str, Any]] = []
     accepted_synthetic_pool: list[dict[str, Any]] = []
     active_round = 0
+    zero_accepted_streak = 0
+    last_gate_summary = ""
 
     for r_idx in range(1, total_rounds + 1):
         if stop_event.is_set():
@@ -2689,24 +2768,35 @@ def run_experimental_loop_core(
                         "prompt": c["prompt"],
                         "loss_weight": res["loss_weight"],
                         "identity_cosine": res["identity_cosine"],
+                        "_mixed": build_mixed_embedding(c["clip_emb"], c["sface_emb"], c["latent_16x16"]),
                     }
-                )
-                buffer_embs.append(
-                    build_mixed_embedding(c["clip_emb"], c["sface_emb"], c["latent_16x16"])
                 )
 
         emit_event({"event": "candidates", "candidates": cand_ui_records})
 
-        stop_early_pre, pre_reason = check_early_stop(
-            history_rounds, gate_out["passed_gates_count"]
+        gate_summary = format_gate_summary(gate_out)
+        passed_count = int(gate_out["passed_gates_count"])
+        accepted_count = int(gate_out["accepted_count"])
+        real_only_round = passed_count < EARLY_STOP_MIN_PASSED
+        zero_accepted_streak = zero_accepted_streak + 1 if accepted_count == 0 else 0
+        emit_progress(
+            round_idx=r_idx,
+            phase="checking",
+            phase_label="Checking images",
+            progress=0.55,
+            progress_text=f"Round {r_idx} checks · {gate_summary}",
         )
-        if stop_early_pre and pre_reason == "fewer_than_4_candidates":
+        logger.info("Round %s gate results: %s", r_idx, gate_summary)
+
+        if zero_accepted_streak >= 2:
             manifest = {
                 "run_id": run_id,
                 "round": r_idx,
                 "gate_stats": gate_out,
-                "early_stop": True,
-                "early_stop_reason": pre_reason,
+                "gate_summary": gate_summary,
+                "candidates": cand_ui_records,
+                "real_only": True,
+                "stopped_reason": "two_consecutive_rounds_zero_accepted",
                 "created_at": _utc_now_iso(),
             }
             (round_dir / "manifest.json").write_text(
@@ -2717,7 +2807,8 @@ def run_experimental_loop_core(
                     "event": "finished",
                     "status": "completed",
                     "banner": (
-                        f"Stopped early in Round {r_idx}: fewer than 4 candidates passed the identity and variety checks."
+                        f"Finished after Round {r_idx}: two rounds in a row accepted 0 candidates. "
+                        f"Round {r_idx}: {gate_summary}. Pick a saved round to use."
                     ),
                 }
             )
@@ -2726,16 +2817,39 @@ def run_experimental_loop_core(
         if stop_event.is_set():
             break
 
-        accepted_synthetic_pool.extend(accepted_this_round)
-        max_syn = max_synthetic_count_for_mix(len(real_imgs), int(cfg["synthetic_cap_pct"]))
-        active_synthetic = accepted_synthetic_pool[-max_syn:] if max_syn > 0 else []
+        if real_only_round:
+            logger.info(
+                "Round %s: %s candidates passed the gates (minimum %s); training on real photos only.",
+                r_idx,
+                passed_count,
+                EARLY_STOP_MIN_PASSED,
+            )
+            accepted_this_round = []
+        else:
+            for item in accepted_this_round:
+                buffer_embs.append(item["_mixed"])
+        for item in accepted_this_round:
+            item.pop("_mixed", None)
 
+        if real_only_round:
+            active_synthetic = []
+        else:
+            accepted_synthetic_pool.extend(accepted_this_round)
+            max_syn = max_synthetic_count_for_mix(len(real_imgs), int(cfg["synthetic_cap_pct"]))
+            active_synthetic = accepted_synthetic_pool[-max_syn:] if max_syn > 0 else []
+        last_gate_summary = gate_summary
+
+        train_note = (
+            f" · fewer than {EARLY_STOP_MIN_PASSED} candidates passed, training on real photos only"
+            if real_only_round
+            else ""
+        )
         emit_progress(
             round_idx=r_idx,
             phase="training",
             phase_label="Training",
             progress=0.60,
-            progress_text=f"Training · Round {r_idx} of {total_rounds}",
+            progress_text=f"Training · Round {r_idx} of {total_rounds}{train_note} · {gate_summary}",
         )
         manifest_hash = hashlib.sha256(
             json.dumps(
@@ -2836,6 +2950,9 @@ def run_experimental_loop_core(
                 "surprise_p90": gate_out["surprise_p90"],
             },
             "candidates": cand_ui_records,
+            "gate_summary": gate_summary,
+            "real_only": bool(real_only_round),
+            "synthetic_used": len(active_synthetic),
             "probes_w10": curr_w10,
             "probes_w07": curr_w07,
             "rolled_back": should_rb,
@@ -2860,8 +2977,10 @@ def run_experimental_loop_core(
                     "identity_pass_rate": curr_w10["identity_pass_rate"],
                     "diversity": curr_w10["diversity"],
                     "probes_w07": curr_w07,
-                    "kept": gate_out["accepted_count"],
+                    "kept": 0 if real_only_round else gate_out["accepted_count"],
                     "rejected": gate_out["rejected_count"],
+                    "gate_summary": gate_summary,
+                    "real_only": bool(real_only_round),
                     "rolled_back": should_rb,
                     "rollback_reasons": rb_reasons,
                     "is_current": not should_rb,
@@ -2875,6 +2994,9 @@ def run_experimental_loop_core(
         stop_early, stop_reason = check_early_stop(
             history_rounds, gate_out["passed_gates_count"]
         )
+        # Too few passing candidates no longer ends the run; that round trains on real photos only.
+        if stop_early and stop_reason == "fewer_than_4_candidates":
+            stop_early = False
         if stop_early:
             emit_event(
                 {
@@ -2882,7 +3004,7 @@ def run_experimental_loop_core(
                     "status": "completed",
                     "banner": (
                         f"Stopped early after Round {r_idx} ({stop_reason.replace('_', ' ')}). "
-                        f"Pick a round to use."
+                        f"Round {r_idx}: {gate_summary}. Pick a round to use."
                     ),
                 }
             )
@@ -2893,7 +3015,10 @@ def run_experimental_loop_core(
             {
                 "event": "finished",
                 "status": "stopped",
-                "banner": f"Stopped after Round {active_round}.",
+                "banner": (
+                    f"Stopped after Round {active_round}."
+                    + (f" Last round: {last_gate_summary}." if last_gate_summary else "")
+                ),
             }
         )
     else:
@@ -2901,7 +3026,11 @@ def run_experimental_loop_core(
             {
                 "event": "finished",
                 "status": "completed",
-                "banner": f"Finished {total_rounds} rounds. Pick a round to use.",
+                "banner": (
+                    f"Finished {total_rounds} rounds."
+                    + (f" Last round: {last_gate_summary}." if last_gate_summary else "")
+                    + " Pick a round to use."
+                ),
             }
         )
 

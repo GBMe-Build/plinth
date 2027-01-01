@@ -493,7 +493,9 @@
           '<div class="' + rowCls + '">' +
           '<div class="xt-snapshot-meta">' +
           "<span>Round " + s.round + " · Likeness " + idStr + " · Variety " + divStr + " · " +
-          (s.kept || 0) + " kept / " + (s.rejected || 0) + " rejected</span>" +
+          (s.kept || 0) + " kept / " + (s.rejected || 0) + " rejected" +
+          (s.real_only ? " · real photos only" : "") +
+          (s.gate_summary ? " · " + esc(s.gate_summary) : "") + "</span>" +
           badges.join(" ") +
           "</div>" +
           '<div class="xt-snapshot-actions">' +
